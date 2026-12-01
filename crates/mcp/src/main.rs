@@ -16,8 +16,9 @@ use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
+mod keepalive;
 mod store;
 
 use qqfarm_api::{catalog, DeviceProfile, GameClient};
@@ -88,6 +89,8 @@ struct ServerState {
     client: Option<GameClient>,
     /// 最近一次凭证。
     credentials: Option<Credentials>,
+    /// 后台保活（心跳 + 反作弊）。
+    keepalive: Option<keepalive::Keepalive>,
 }
 
 impl ServerState {
@@ -98,6 +101,7 @@ impl ServerState {
             login: None,
             client: None,
             credentials: None,
+            keepalive: None,
         }
     }
 
@@ -159,6 +163,11 @@ fn tool_definitions() -> Value {
         json!({
             "name": "status",
             "description": "查当前会话状态：是否已连接、玩家信息、可用接口数量。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "disconnect",
+            "description": "断开游戏连接并停止心跳/反作弊上报。",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -229,6 +238,7 @@ async fn call_tool(state: &Arc<Mutex<ServerState>>, name: &str, args: Value) -> 
         "login_confirm" => login_confirm(state).await,
         "connect" => connect(state, args).await,
         "status" => status(state),
+        "disconnect" => disconnect(state),
         "accounts" => list_accounts(state),
         "accounts_remove" => remove_account(state, args),
         "endpoints" => endpoints(args),
@@ -440,7 +450,21 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
         }
     }
 
+    // 6. 启动后台保活：心跳 + 反作弊，这是防封的关键
+    let keepalive = keepalive::Keepalive::spawn(client.clone());
+    // 先跑一次反作弊，让服务器立刻收到第一份环境数据
+    match keepalive::ace_once_public(&client).await {
+        Ok(true) => info!(target: "mcp", "首轮反作弊上报完成"),
+        Ok(false) => debug!(target: "mcp", "首轮反作弊无待上报数据"),
+        Err(error) => warn!(target: "mcp", "首轮反作弊上报失败: {error}"),
+    }
+
     let mut guard = state.lock();
+    // 重连时先停掉旧的保活，避免两个循环同时跑
+    if let Some(previous) = guard.keepalive.take() {
+        previous.stop();
+    }
+    guard.keepalive = Some(keepalive);
     guard.client = Some(client);
 
     info!(target: "mcp", "已连接游戏网关，玩家: {} (gid={})", user.name, user.gid);
@@ -465,13 +489,36 @@ fn status(state: &Arc<Mutex<ServerState>>) -> Result<Value> {
     services.sort_unstable();
     services.dedup();
 
+    let keepalive = guard.keepalive.as_ref().map(|handle| {
+        json!({
+            "running": handle.is_running(),
+            "ace_uploads": handle.ace_upload_count(),
+            "heartbeats": handle.heartbeat_count(),
+        })
+    });
+
     Ok(json!({
         "connected": connected,
         "login_in_progress": guard.login.is_some(),
         "has_credentials": guard.credentials.is_some(),
         "user": user,
+        "keepalive": keepalive,
         "endpoint_count": catalog().len(),
         "service_count": services.len(),
+    }))
+}
+
+fn disconnect(state: &Arc<Mutex<ServerState>>) -> Result<Value> {
+    let mut guard = state.lock();
+    let was_connected = guard.client.is_some();
+    if let Some(keepalive) = guard.keepalive.take() {
+        keepalive.stop();
+    }
+    guard.client = None;
+    info!(target: "mcp", "已断开连接并停止保活");
+    Ok(json!({
+        "disconnected": was_connected,
+        "hint": "心跳与反作弊已停止；重新 connect 会自动恢复"
     }))
 }
 
@@ -1189,8 +1236,8 @@ mod tests {
     fn tool_list_shape() {
         let value = tool_definitions();
         let tools = value.get("tools").unwrap().as_array().unwrap();
-        // 6 个会话工具 + 2 个账号工具 + 7 个分类工具
-        assert_eq!(tools.len(), 15, "工具数应为 15，实际 {}", tools.len());
+        // 6 个会话工具 + 1 个断开 + 2 个账号 + 7 个分类
+        assert_eq!(tools.len(), 16, "工具数应为 16，实际 {}", tools.len());
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool.get("name").unwrap().as_str().unwrap())
@@ -1199,6 +1246,7 @@ mod tests {
         assert!(names.contains(&"connect"));
         assert!(names.contains(&"farm_call"));
         assert!(names.contains(&"ranch_call"));
+        assert!(names.contains(&"disconnect"));
         assert!(names.contains(&"accounts"));
         assert!(names.contains(&"accounts_remove"));
     }
