@@ -1,0 +1,27 @@
+[package]
+name = "qqfarm-login"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qqfarm-proto = { path = "../proto" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+sha2.workspace = true
+md-5 = "0.10"
+hex.workspace = true
+qrcode.workspace = true
+image.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

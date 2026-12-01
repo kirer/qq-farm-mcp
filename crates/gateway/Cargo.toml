@@ -1,0 +1,25 @@
+[package]
+name = "qqfarm-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qqfarm-proto = { path = "../proto" }
+qqfarm-tsdk = { path = "../tsdk" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+rand.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

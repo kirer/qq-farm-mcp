@@ -1,0 +1,18 @@
+[package]
+name = "qqfarm-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# proto 注释里含 protobuf 字段片段，会被 rustdoc 当成代码块；
+# 生成代码无需文档测试。
+doctest = false
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+
+[build-dependencies]
+prost-build = "0.13"

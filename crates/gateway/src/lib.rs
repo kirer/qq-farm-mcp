@@ -1,0 +1,480 @@
+//! WebSocket 网关通道
+//!
+//! 所有游戏请求都是同一条 WebSocket 上的 `gatepb.Message` 帧：
+//!
+//! ```text
+//! Meta { service_name, method_name, message_type, client_seq, server_seq, error_code }
+//! body: bytes   ← 必须经 TSDK WASM 加密
+//! auth_token    ← 首帧带随机 token
+//! ```
+//!
+//! 三条硬约束，来自原实现的线上观察：
+//!
+//! 1. **body 必须加密**。明文 body 服务器直接断开。
+//! 2. **client_seq 只能对真正发出去的请求递增**。发送前就失败（限流、暂停、
+//!    编码错误）绝不能消耗序号，否则后续所有响应都对不上号。
+//! 3. **响应靠 client_seq 配对**，Notify 是单向推送、不消耗序号。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tracing::{debug, info, warn};
+
+use qqfarm_proto::gatepb;
+use qqfarm_proto::Message as _;
+use qqfarm_tsdk::TsdkRuntime;
+
+/// 官方生产网关地址。
+pub const DEFAULT_SERVER_URL: &str = "wss://gate-obt.nqf.qq.com/prod/ws";
+
+/// 帧类型。
+pub mod message_type {
+    pub const REQUEST: i32 = 1;
+    pub const RESPONSE: i32 = 2;
+    pub const NOTIFY: i32 = 3;
+}
+
+/// 服务器推送事件（解码后的 Notify body）。
+#[derive(Debug, Clone)]
+pub struct ServerEvent {
+    pub message_type: String,
+    pub body: Vec<u8>,
+}
+
+/// 业务响应。
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub body: Vec<u8>,
+    pub service: String,
+    pub method: String,
+    pub server_seq: i64,
+}
+
+/// 服务器返回的业务错误。
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{service}.{method} 错误: code={code} {message}")]
+pub struct ServerError {
+    pub service: String,
+    pub method: String,
+    pub code: i64,
+    pub message: String,
+}
+
+impl ServerError {
+    /// 是否为服务器业务错误（相对于本地网络/编码错误）。
+    pub fn is_business_error(&self) -> bool {
+        true
+    }
+}
+
+/// 网关配置。
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub server_url: String,
+    /// 单次请求默认超时。
+    pub request_timeout: Duration,
+    /// WebSocket 握手附带的 User-Agent。
+    pub user_agent: Option<String>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_SERVER_URL.to_string(),
+            request_timeout: Duration::from_secs(20),
+            user_agent: None,
+        }
+    }
+}
+
+/// 待配对请求表。
+type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Reply, ServerError>>>>>;
+
+/// 网关连接。
+///
+/// 内部持有 WebSocket 写半部与一个独立接收任务；请求方通过 `call` 拿到
+/// 一次性响应。`TsdkRuntime` 用互斥锁保护，因为 WASM 本身不可重入。
+pub struct Gateway {
+    outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pending: Pending,
+    tsdk: Arc<Mutex<TsdkRuntime>>,
+    next_seq: AtomicI64,
+    server_seq: Arc<AtomicI64>,
+    auth_token: String,
+    events: tokio::sync::broadcast::Sender<ServerEvent>,
+    closed: Arc<Mutex<Option<String>>>,
+    config: GatewayConfig,
+    _reader: tokio::task::JoinHandle<()>,
+    _writer: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gateway")
+            .field("next_seq", &self.next_seq.load(Ordering::Relaxed))
+            .field("server_seq", &self.server_seq.load(Ordering::Relaxed))
+            .field("closed", &self.closed.lock().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gateway {
+    /// 建立连接。`tsdk` 用于请求体加密，必须已初始化。
+    pub async fn connect(
+        config: GatewayConfig,
+        tsdk: Arc<Mutex<TsdkRuntime>>,
+    ) -> Result<Self> {
+        let mut request = config
+            .server_url
+            .clone()
+            .into_client_request()
+            .context("构造 WebSocket 请求失败")?;
+        if let Some(agent) = &config.user_agent {
+            request
+                .headers_mut()
+                .insert("User-Agent", agent.parse().context("UA 非法")?);
+        }
+
+        let (stream, _response) = tokio_tungstenite::connect_async(request)
+            .await
+            .context("连接游戏网关失败")?;
+        info!(target: "gateway", "网关已连接: {}", config.server_url);
+
+        let (mut sink, mut source) = stream.split();
+
+        // 写任务：只负责把已编码的帧推出去，序号在编码前已经确定。
+        let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = outgoing_rx.recv().await {
+                if let Err(error) = sink.send(WsMessage::Binary(frame.into())).await {
+                    warn!(target: "gateway", "网关写入失败: {error}");
+                    break;
+                }
+            }
+        });
+
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let server_seq = Arc::new(AtomicI64::new(0));
+        let closed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (events, _) = tokio::sync::broadcast::channel(256);
+
+        // 读任务：解帧、配对响应、广播 Notify。
+        let reader = {
+            let pending = pending.clone();
+            let server_seq = server_seq.clone();
+            let closed = closed.clone();
+            let events = events.clone();
+            tokio::spawn(async move {
+                while let Some(message) = source.next().await {
+                    let frame = match message {
+                        Ok(WsMessage::Binary(data)) => data,
+                        Ok(WsMessage::Close(frame)) => {
+                            let reason = frame
+                                .map(|f| format!("code={} {}", f.code, f.reason))
+                                .unwrap_or_else(|| "close".into());
+                            *closed.lock() = Some(reason.clone());
+                            warn!(target: "gateway", "网关关闭: {reason}");
+                            break;
+                        }
+                        Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => continue,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            *closed.lock() = Some(error.to_string());
+                            warn!(target: "gateway", "网关读取失败: {error}");
+                            break;
+                        }
+                    };
+                    if let Err(error) = dispatch_frame(&frame, &pending, &server_seq, &events) {
+                        debug!(target: "gateway", "丢弃无法解析的帧: {error}");
+                    }
+                }
+                // 连接结束：唤醒所有等待者，避免调用方永久挂起。
+                let waiting: Vec<_> = pending.lock().drain().map(|(_, tx)| tx).collect();
+                for tx in waiting {
+                    let _ = tx.send(Err(ServerError {
+                        service: String::new(),
+                        method: String::new(),
+                        code: -1,
+                        message: "网关连接已断开".to_string(),
+                    }));
+                }
+                if closed.lock().is_none() {
+                    *closed.lock() = Some("连接已断开".to_string());
+                }
+            })
+        };
+
+        Ok(Self {
+            outgoing,
+            pending,
+            tsdk,
+            next_seq: AtomicI64::new(1),
+            server_seq,
+            auth_token: create_gateway_token(),
+            events,
+            closed,
+            config,
+            _reader: reader,
+            _writer: writer,
+        })
+    }
+
+    /// 订阅服务器推送事件。
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ServerEvent> {
+        self.events.subscribe()
+    }
+
+    /// 连接是否仍然可用。
+    pub fn is_alive(&self) -> bool {
+        self.closed.lock().is_none()
+    }
+
+    /// 关闭原因（若已断开）。
+    pub fn close_reason(&self) -> Option<String> {
+        self.closed.lock().clone()
+    }
+
+    /// 发一个请求并等待响应。
+    ///
+    /// 序号只在真正写入 socket 前才分配，保证不会因为本地失败而跳号。
+    pub async fn call(&self, service: &str, method: &str, body: &[u8]) -> Result<Reply> {
+        self.call_with_timeout(service, method, body, self.config.request_timeout)
+            .await
+    }
+
+    /// 带自定义超时的请求。
+    pub async fn call_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Reply> {
+        if let Some(reason) = self.close_reason() {
+            bail!("网关连接已断开: {reason}");
+        }
+
+        // 1. 先加密。加密失败不消耗序号。
+        let encrypted = {
+            let mut tsdk = self.tsdk.lock();
+            tsdk.encrypt(body).context("加密请求体失败")?
+        };
+
+        // 2. 再分配序号并编码。
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let frame = encode_frame(
+            service,
+            method,
+            &encrypted,
+            seq,
+            self.server_seq.load(Ordering::Relaxed),
+            &self.auth_token,
+        )?;
+
+        // 3. 注册等待者，然后发送。
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(seq, tx);
+        if self.outgoing.send(frame).is_err() {
+            self.pending.lock().remove(&seq);
+            bail!("网关写入通道已关闭");
+        }
+
+        // 4. 等待配对响应。
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(reply))) => Ok(reply),
+            Ok(Ok(Err(server_error))) => Err(anyhow!(server_error)),
+            Ok(Err(_)) => bail!("等待响应时连接中断（seq={seq}）"),
+            Err(_) => {
+                self.pending.lock().remove(&seq);
+                bail!("请求超时: {service}.{method} (seq={seq})")
+            }
+        }
+    }
+
+    /// 发一个不需要响应的请求（心跳等）。
+    pub fn send_fire_and_forget(&self, service: &str, method: &str, body: &[u8]) -> Result<i64> {
+        let encrypted = {
+            let mut tsdk = self.tsdk.lock();
+            tsdk.encrypt(body).context("加密请求体失败")?
+        };
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let frame = encode_frame(
+            service,
+            method,
+            &encrypted,
+            seq,
+            self.server_seq.load(Ordering::Relaxed),
+            &self.auth_token,
+        )?;
+        self.outgoing
+            .send(frame)
+            .map_err(|_| anyhow!("网关写入通道已关闭"))?;
+        Ok(seq)
+    }
+
+    /// 当前服务器序号。
+    pub fn server_seq(&self) -> i64 {
+        self.server_seq.load(Ordering::Relaxed)
+    }
+
+    /// 已分配的客户端序号（下一个可用值）。
+    pub fn next_seq(&self) -> i64 {
+        self.next_seq.load(Ordering::Relaxed)
+    }
+
+    /// 取 TSDK 运行时（用于 ACE 上报等）。
+    pub fn tsdk(&self) -> Arc<Mutex<TsdkRuntime>> {
+        self.tsdk.clone()
+    }
+}
+
+/// 解一帧并分发。
+fn dispatch_frame(
+    frame: &[u8],
+    pending: &Pending,
+    server_seq: &Arc<AtomicI64>,
+    events: &tokio::sync::broadcast::Sender<ServerEvent>,
+) -> Result<()> {
+    let message = gatepb::Message::decode(frame).context("解析 GateMessage 失败")?;
+    let Some(meta) = message.meta else {
+        return Ok(());
+    };
+
+    if meta.server_seq > 0 {
+        let current = server_seq.load(Ordering::Relaxed);
+        if meta.server_seq > current {
+            server_seq.store(meta.server_seq, Ordering::Relaxed);
+        }
+    }
+
+    match meta.message_type {
+        message_type::NOTIFY => {
+            if let Ok(event) = qqfarm_proto::gatepb::EventMessage::decode(&message.body[..]) {
+                let _ = events.send(ServerEvent {
+                    message_type: event.message_type,
+                    body: event.body.to_vec(),
+                });
+            }
+        }
+        message_type::RESPONSE => {
+            let Some(tx) = pending.lock().remove(&meta.client_seq) else {
+                if meta.error_code != 0 {
+                    warn!(
+                        target: "gateway",
+                        "{}.{} code={} {}",
+                        meta.service_name, meta.method_name, meta.error_code, meta.error_message
+                    );
+                }
+                return Ok(());
+            };
+            if meta.error_code != 0 {
+                let _ = tx.send(Err(ServerError {
+                    service: meta.service_name,
+                    method: meta.method_name,
+                    code: meta.error_code,
+                    message: meta.error_message,
+                }));
+            } else {
+                let _ = tx.send(Ok(Reply {
+                    body: message.body.to_vec(),
+                    service: meta.service_name,
+                    method: meta.method_name,
+                    server_seq: meta.server_seq,
+                }));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 编码一帧 GateMessage。
+pub fn encode_frame(
+    service: &str,
+    method: &str,
+    encrypted_body: &[u8],
+    client_seq: i64,
+    server_seq: i64,
+    auth_token: &str,
+) -> Result<Vec<u8>> {
+    let message = gatepb::Message {
+        meta: Some(gatepb::Meta {
+            service_name: service.to_string(),
+            method_name: method.to_string(),
+            message_type: message_type::REQUEST,
+            client_seq,
+            server_seq,
+            error_code: 0,
+            error_message: String::new(),
+            metadata: Default::default(),
+        }),
+        body: encrypted_body.to_vec().into(),
+        auth_token: auth_token.to_string(),
+    };
+    let mut buffer = Vec::with_capacity(message.encoded_len());
+    message
+        .encode(&mut buffer)
+        .context("编码 GateMessage 失败")?;
+    Ok(buffer)
+}
+
+/// 生成网关 token：官方 AceManager.randomStr() 的等价实现，
+/// 64~127 个字母数字字符，末尾追加 `=`。
+pub fn create_gateway_token() -> String {
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    let length = rng.gen_range(64..128);
+    let mut token = String::with_capacity(length + 1);
+    for _ in 0..length {
+        token.push(ALPHABET[rng.gen_range(0..ALPHABET.len())] as char);
+    }
+    token.push('=');
+    token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_token_shape() {
+        for _ in 0..32 {
+            let token = create_gateway_token();
+            assert!(token.ends_with('='));
+            let body = &token[..token.len() - 1];
+            assert!((64..128).contains(&body.len()), "长度越界: {}", body.len());
+            assert!(body.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn frame_roundtrip() {
+        let frame = encode_frame(
+            qqfarm_proto::service::USER,
+            "Heartbeat",
+            b"\x01\x02\x03",
+            7,
+            42,
+            "token=",
+        )
+        .unwrap();
+        let decoded = gatepb::Message::decode(&frame[..]).unwrap();
+        let meta = decoded.meta.unwrap();
+        assert_eq!(meta.service_name, qqfarm_proto::service::USER);
+        assert_eq!(meta.method_name, "Heartbeat");
+        assert_eq!(meta.message_type, message_type::REQUEST);
+        assert_eq!(meta.client_seq, 7);
+        assert_eq!(meta.server_seq, 42);
+        assert_eq!(&decoded.body[..], b"\x01\x02\x03");
+        assert_eq!(decoded.auth_token, "token=");
+    }
+}

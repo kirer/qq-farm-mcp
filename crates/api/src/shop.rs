@@ -1,0 +1,74 @@
+//! 商店接口：ShopService / MallService（7 个方法）
+
+use anyhow::Result;
+
+use qqfarm_proto::gamepb::{mallpb, shoppb};
+use qqfarm_proto::service;
+
+use crate::GameClient;
+
+/// 查商店列表。
+pub async fn shop_profiles(client: &GameClient) -> Result<shoppb::ShopProfilesReply> {
+    let request = shoppb::ShopProfilesRequest {};
+    client
+        .call(service::SHOP, "ShopProfiles", &request)
+        .await
+}
+
+/// 查某商店详情。
+pub async fn shop_info(client: &GameClient, shop_id: i64) -> Result<shoppb::ShopInfoReply> {
+    let request = shoppb::ShopInfoRequest { shop_id };
+    client.call(service::SHOP, "ShopInfo", &request).await
+}
+
+/// 购买商品。
+pub async fn buy_goods(
+    client: &GameClient,
+    goods_id: i64,
+    num: i64,
+    price: i64,
+) -> Result<shoppb::BuyGoodsReply> {
+    let request = shoppb::BuyGoodsRequest {
+        goods_id,
+        num,
+        price,
+    };
+    client.call(service::SHOP, "BuyGoods", &request).await
+}
+
+/// 查商城货架。
+pub async fn mall_list(
+    client: &GameClient,
+    slot_type: i32,
+) -> Result<mallpb::GetMallListBySlotTypeResponse> {
+    let request = mallpb::GetMallListBySlotTypeRequest { slot_type };
+    client
+        .call(service::MALL, "GetMallListBySlotType", &request)
+        .await
+}
+
+/// 商城购买。
+pub async fn mall_purchase(
+    client: &GameClient,
+    request: mallpb::PurchaseRequest,
+) -> Result<mallpb::PurchaseResponse> {
+    client.call(service::MALL, "Purchase", &request).await
+}
+
+/// 查月卡信息。
+pub async fn month_card_infos(client: &GameClient) -> Result<mallpb::GetMonthCardInfosReply> {
+    client
+        .call_empty(service::MALL, "GetMonthCardInfos")
+        .await
+}
+
+/// 领月卡奖励。
+pub async fn claim_month_card_reward(
+    client: &GameClient,
+    goods_id: i32,
+) -> Result<mallpb::ClaimMonthCardRewardReply> {
+    let request = mallpb::ClaimMonthCardRewardRequest { goods_id };
+    client
+        .call(service::MALL, "ClaimMonthCardReward", &request)
+        .await
+}
