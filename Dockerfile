@@ -1,0 +1,49 @@
+# QQ 农场常驻服务
+#
+# 多阶段构建：先在 Rust 镜像里编译，再把二进制拷进精简运行镜像。
+
+FROM docker.m.daocloud.io/library/rust:1-slim AS builder
+
+WORKDIR /build
+
+# protoc 用于编译 .proto
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        protobuf-compiler \
+        pkg-config \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin qqfarm-daemon
+
+# ---- 运行镜像 ----
+FROM docker.m.daocloud.io/library/debian:bookworm-slim
+
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY --from=builder /build/target/release/qqfarm-daemon /usr/local/bin/qqfarm-daemon
+COPY --from=builder /build/crates/tsdk/assets/tsdk.wasm /app/tsdk.wasm
+
+ENV QQFARM_TSDK_WASM=/app/tsdk.wasm
+ENV QQFARM_DATA_DIR=/data
+ENV QQFARM_LISTEN=0.0.0.0:9527
+
+VOLUME ["/data"]
+EXPOSE 9527
+
+# 数据目录必须持久化，否则重启要重新扫码。
+# 健康检查直接探控制端口，不依赖 curl（运行镜像里没装）。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/9527 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q 200"]
+
+CMD ["/usr/local/bin/qqfarm-daemon"]

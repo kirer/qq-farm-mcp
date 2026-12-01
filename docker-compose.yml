@@ -1,0 +1,19 @@
+services:
+  qqfarm-daemon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: qqfarm-daemon
+    restart: unless-stopped
+    ports:
+      # 只监听本机，不对外暴露
+      - "127.0.0.1:9527:9527"
+    volumes:
+      # 账号数据必须持久化，否则重启要重新扫码
+      - ./data:/data
+    environment:
+      TZ: Asia/Shanghai
+      QQFARM_DATA_DIR: /data
+      QQFARM_LISTEN: 0.0.0.0:9527
+      QQFARM_TSDK_WASM: /app/tsdk.wasm
+      RUST_LOG: "info,manager=debug,keepalive=info"

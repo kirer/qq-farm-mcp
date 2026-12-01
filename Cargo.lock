@@ -1831,6 +1831,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "qqfarm-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "parking_lot",
+ "prost",
+ "qqfarm-api",
+ "qqfarm-gateway",
+ "qqfarm-login",
+ "qqfarm-proto",
+ "qqfarm-tsdk",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "qqfarm-gateway"
 version = "0.1.0"
 dependencies = [
@@ -1891,18 +1915,9 @@ name = "qqfarm-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
- "parking_lot",
- "prost",
  "qqfarm-api",
- "qqfarm-gateway",
- "qqfarm-login",
- "qqfarm-proto",
- "qqfarm-tsdk",
- "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",

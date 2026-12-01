@@ -29,8 +29,8 @@ pub struct Account {
     pub id: String,
     #[serde(default)]
     pub nickname: String,
-    /// 游戏内 ID。原项目存的是字符串，这里两种都接受。
-    #[serde(default, deserialize_with = "de_i64_lenient")]
+    /// 游戏内 ID。
+    #[serde(default)]
     pub gid: i64,
     /// 登录凭证（换码用）。
     pub login_buffer: String,
@@ -42,7 +42,7 @@ pub struct Account {
     #[serde(default)]
     pub login_type: String,
     /// 凭证到期时间（Unix 秒）。
-    #[serde(default, deserialize_with = "de_i64_lenient")]
+    #[serde(default)]
     pub expires_at: i64,
     /// 最后成功登录时间（Unix 秒）。
     #[serde(default)]
@@ -230,35 +230,6 @@ impl AccountStore {
             last_login_at: now,
             updated_at: now,
         }
-    }
-}
-
-/// 宽松地把数字或数字字符串读成 i64。
-///
-/// 原项目把 gid、时间戳存成字符串，直接按 i64 读会解析失败。
-fn de_i64_lenient<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    let value = serde_json::Value::deserialize(deserializer)?;
-    match value {
-        serde_json::Value::Number(number) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|value| value as i64))
-            .ok_or_else(|| D::Error::custom("数字超出范围")),
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Ok(0);
-            }
-            trimmed
-                .parse::<i64>()
-                .or_else(|_| trimmed.parse::<f64>().map(|value| value as i64))
-                .map_err(|_| D::Error::custom(format!("无法解析为数字: {trimmed}")))
-        }
-        serde_json::Value::Null => Ok(0),
-        other => Err(D::Error::custom(format!("期望数字，实际是 {other}"))),
     }
 }
 
@@ -466,26 +437,6 @@ mod tests {
         assert_eq!(mode, 0o600, "含令牌的文件必须仅本人可读");
     }
 
-    #[test]
-    fn accepts_string_encoded_numbers() {
-        // 原项目把 gid / 时间戳存成字符串，必须能读进来
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = r#"{
-          "version": 1,
-          "accounts": [{
-            "id": "openid-legacy",
-            "nickname": "老账号",
-            "gid": "1218430980",
-            "login_buffer": "buf",
-            "expires_at": "1796113545"
-          }]
-        }"#;
-        std::fs::write(store_path(dir.path()), legacy).unwrap();
-        let store = AccountStore::load(dir.path()).unwrap();
-        let account = store.find("openid-legacy").unwrap();
-        assert_eq!(account.gid, 1218430980);
-        assert_eq!(account.expires_at, 1796113545);
-    }
 
     #[test]
     fn tolerates_missing_optional_fields() {
@@ -498,6 +449,8 @@ mod tests {
         assert_eq!(account.expires_at, 0);
         assert!(account.is_usable(), "未知到期时间按可用处理");
     }
+
+
 
     #[test]
     fn corrupt_file_reports_error() {

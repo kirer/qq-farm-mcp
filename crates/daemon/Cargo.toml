@@ -1,0 +1,32 @@
+[package]
+name = "qqfarm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "qqfarm-daemon"
+path = "src/main.rs"
+
+[dependencies]
+qqfarm-proto = { path = "../proto" }
+qqfarm-tsdk = { path = "../tsdk" }
+qqfarm-gateway = { path = "../gateway" }
+qqfarm-login = { path = "../login" }
+qqfarm-api = { path = "../api" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+base64.workspace = true
+prost.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rand.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

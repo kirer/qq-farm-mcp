@@ -1,0 +1,445 @@
+//! 游戏接口分发
+//!
+//! 把 `(分类, 方法名, 参数)` 翻译成具体的游戏请求。MCP server 和常驻服务
+//! 共用这一套，避免两边逻辑走偏。
+
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use qqfarm_api::GameClient;
+
+fn parse_animal_refs(params: &Value) -> Result<Vec<qqfarm_proto::gamepb::ranchpb::AnimalRef>> {
+    let items = params
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("缺少 targets 数组"))?;
+    let mut refs = Vec::new();
+    for item in items {
+        refs.push(qqfarm_proto::gamepb::ranchpb::AnimalRef {
+            ranch_inst_id: item
+                .get("ranch_inst_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("targets 缺 ranch_inst_id"))?,
+            animal_inst_id: item
+                .get("animal_inst_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("targets 缺 animal_inst_id"))? as i32,
+        });
+    }
+    Ok(refs)
+}
+fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
+    let items = params
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("缺少 items 数组"))?;
+    let mut result = Vec::new();
+    for item in items {
+        result.push(qqfarm_proto::corepb::Item {
+            id: item.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+            count: item.get("count").and_then(|v| v.as_i64()).unwrap_or(1),
+            ..Default::default()
+        });
+    }
+    Ok(result)
+}
+fn base64_encode(data: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(data)
+}
+fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
+    let mut bytes = Vec::new();
+    message.encode(&mut bytes).context("编码响应失败")?;
+    let text = format!("{message:?}");
+    // 从 debug 输出里数出非空字段，给 AI 一个"这次有没有数据"的判断依据
+    let non_empty = count_non_empty_fields(&text);
+    Ok(json!({
+        "ok": true,
+        "fields": non_empty,
+        "bytes": bytes.len(),
+        "raw_base64": base64_encode(&bytes),
+    }))
+}
+fn count_non_empty_fields(debug: &str) -> usize {
+    debug
+        .split(", ")
+        .filter(|segment| {
+            let value = segment.split(": ").nth(1).unwrap_or("");
+            !value.is_empty()
+                && value != "None"
+                && value != "[]"
+                && value != "\"\""
+                && value != "0"
+                && value != "false"
+        })
+        .count()
+}
+
+pub async fn dispatch(
+    client: &GameClient,
+    category: &str,
+    action: &str,
+    params: &Value,
+) -> Result<Value> {
+    use qqfarm_api::{activity, farm, misc, ranch, shop, social, task};
+
+    // 参数提取辅助
+    let i64_of = |key: &str| params.get(key).and_then(|v| v.as_i64());
+    let i32_of = |key: &str| params.get(key).and_then(|v| v.as_i64()).map(|v| v as i32);
+    let str_of = |key: &str| params.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let i64_list = |key: &str| -> Vec<i64> {
+        params
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default()
+    };
+    let need_i64 = |key: &str| i64_of(key).ok_or_else(|| anyhow!("缺少参数 {key}"));
+
+    match (category, action) {
+        // ── 农场 ──
+        ("farm", "AllLands") => json_of(farm::all_lands(client).await?),
+        ("farm", "Plant") => {
+            let items = params
+                .get("plantings")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("缺少 plantings 数组"))?;
+            let mut plantings = Vec::new();
+            for item in items {
+                plantings.push((
+                    item.get("land_id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("plantings 缺 land_id"))?,
+                    item.get("seed_id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("plantings 缺 seed_id"))?,
+                ));
+            }
+            json_of(farm::plant(client, &plantings).await?)
+        }
+        ("farm", "Harvest") => {
+            let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            json_of(farm::harvest(client, &i64_list("land_ids"), all).await?)
+        }
+        ("farm", "WaterLand") => json_of(farm::water_land(client, &i64_list("land_ids")).await?),
+        ("farm", "WeedOut") => json_of(farm::weed_out(client, &i64_list("land_ids")).await?),
+        ("farm", "Insecticide") => json_of(farm::insecticide(client, &i64_list("land_ids")).await?),
+        ("farm", "Fertilize") => {
+            let fertilizer_id = i64_of("fertilizer_id").unwrap_or(1011);
+            json_of(farm::fertilize(client, &i64_list("land_ids"), fertilizer_id).await?)
+        }
+        ("farm", "RemovePlant") => json_of(farm::remove_plant(client, &i64_list("land_ids")).await?),
+        ("farm", "UpgradeLand") => json_of(farm::upgrade_land(client, need_i64("land_id")?).await?),
+        ("farm", "UnlockLand") => {
+            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            json_of(farm::unlock_land(client, need_i64("land_id")?, do_shared).await?)
+        }
+        ("farm", "CheckCanOperate") => {
+            json_of(farm::check_can_operate(client, need_i64("host_gid")?, need_i64("operation_id")?).await?)
+        }
+        ("farm", "PutSocialItem") => {
+            json_of(
+                farm::put_social_item(
+                    client,
+                    need_i64("host_gid")?,
+                    &i64_list("land_ids"),
+                    need_i64("item_id")?,
+                    i64_of("social_type").unwrap_or(0),
+                )
+                .await?,
+            )
+        }
+        ("farm", "PutInsects") => {
+            json_of(farm::put_insects(client, need_i64("host_gid")?, &i64_list("land_ids")).await?)
+        }
+        ("farm", "PutWeeds") => {
+            json_of(farm::put_weeds(client, need_i64("host_gid")?, &i64_list("land_ids")).await?)
+        }
+        ("farm", "Farming") => json_of(farm::farming(client, &i64_list("land_ids")).await?),
+        ("farm", "Bag") | ("farm", "GetBag") => json_of(farm::bag(client).await?),
+        ("farm", "Use") | ("farm", "BatchUse") | ("farm", "Sell") => {
+            let items = parse_items(params)?;
+            match action {
+                "Use" => {
+                    let item = items.into_iter().next().ok_or_else(|| anyhow!("缺少 item"))?;
+                    json_of(farm::use_item(client, item).await?)
+                }
+                "BatchUse" => json_of(farm::batch_use(client, items).await?),
+                _ => json_of(farm::sell(client, items).await?),
+            }
+        }
+        ("farm", "Heartbeat") => json_of(farm::heartbeat(client).await?),
+        ("farm", "GetBriefInfo") => json_of(farm::get_brief_info(client).await?),
+        ("farm", "BatchGetBasicInfo") => {
+            json_of(farm::batch_get_basic_info(client, &i64_list("gids")).await?)
+        }
+        ("farm", "ReportArkClick") => json_of(farm::report_ark_click(client).await?),
+        ("farm", "Login") => Ok(json!({ "already_connected": true, "user": client.user() })),
+
+        // ── 商店 ──
+        ("shop", "ShopProfiles") => json_of(shop::shop_profiles(client).await?),
+        ("shop", "ShopInfo") => json_of(shop::shop_info(client, need_i64("shop_id")?).await?),
+        ("shop", "BuyGoods") => {
+            json_of(
+                shop::buy_goods(
+                    client,
+                    need_i64("goods_id")?,
+                    i64_of("num").unwrap_or(1),
+                    i64_of("price").unwrap_or(0),
+                )
+                .await?,
+            )
+        }
+        ("shop", "GetMallListBySlotType") => {
+            json_of(shop::mall_list(client, i32_of("slot_type").unwrap_or(0)).await?)
+        }
+        ("shop", "Purchase") => {
+            let request = qqfarm_proto::gamepb::mallpb::PurchaseRequest {
+                goods_id: i32_of("goods_id").ok_or_else(|| anyhow!("缺少 goods_id"))?,
+                count: i32_of("count").unwrap_or(1),
+            };
+            json_of(shop::mall_purchase(client, request).await?)
+        }
+        ("shop", "GetMonthCardInfos") => json_of(shop::month_card_infos(client).await?),
+        ("shop", "ClaimMonthCardReward") => {
+            json_of(shop::claim_month_card_reward(client, i32_of("goods_id").unwrap_or(0)).await?)
+        }
+
+        // ── 社交 ──
+        ("social", "GetAll") => json_of(social::get_all_friends(client).await?),
+        ("social", "GetGameFriends") => {
+            json_of(social::get_game_friends(client, &i64_list("gids")).await?)
+        }
+        ("social", "GetApplications") => json_of(social::get_applications(client).await?),
+        ("social", "AcceptFriends") => {
+            json_of(social::accept_friends(client, &i64_list("friend_gids")).await?)
+        }
+        ("social", "DelFriend") => json_of(social::del_friend(client, need_i64("friend_gid")?).await?),
+        ("social", "SyncAll") => {
+            let ids: Vec<String> = params
+                .get("open_ids")
+                .and_then(|v| v.as_array())
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            json_of(social::sync_all_friends(client, &ids).await?)
+        }
+        ("social", "Enter") => {
+            json_of(social::enter_farm(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0)).await?)
+        }
+        ("social", "Leave") => json_of(social::leave_farm(client, need_i64("host_gid")?).await?),
+        ("social", "EnterHomestead") => {
+            json_of(social::enter_homestead(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0)).await?)
+        }
+        ("social", "LeaveHomestead") => {
+            json_of(social::leave_homestead(client, need_i64("host_gid")?).await?)
+        }
+        ("social", "InteractRecords") => json_of(social::interact_records(client).await?),
+
+        // ── 任务 ──
+        ("task", "TaskInfo") => json_of(task::task_info(client).await?),
+        ("task", "ClaimTaskReward") => {
+            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            json_of(task::claim_task_reward(client, need_i64("id")?, do_shared).await?)
+        }
+        ("task", "BatchClaimTaskReward") => {
+            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            json_of(task::batch_claim_task_reward(client, &i64_list("ids"), do_shared).await?)
+        }
+        ("task", "ClaimDailyReward") => {
+            json_of(task::claim_daily_reward(client, i32_of("type").unwrap_or(0), &i64_list("point_ids")).await?)
+        }
+        ("task", "ClientReportProgress") => {
+            let request = qqfarm_proto::gamepb::ranchpb::RanchClientReportProgressRequest {
+                task_id: need_i64("task_id")?,
+                progress: i64_of("progress").unwrap_or(0),
+            };
+            json_of(task::report_task_progress(client, request).await?)
+        }
+        ("task", "GetEmailList") => {
+            json_of(task::get_email_list(client, i32_of("box_type").unwrap_or(0)).await?)
+        }
+        ("task", "ClaimEmail") => {
+            json_of(task::claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?)
+        }
+        ("task", "BatchClaimEmail") => {
+            json_of(task::batch_claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?)
+        }
+        ("task", "CareerInfoGet") => json_of(task::career_info(client).await?),
+
+        // ── 活动 ──
+        ("activity", "List") => json_of(activity::activity_list(client).await?),
+        ("activity", "GetGroup") => json_of(activity::activity_group(client, need_i64("id")?).await?),
+        ("activity", "Operate") => {
+            let request = qqfarm_proto::gamepb::activitypb::OperateRequest {
+                id: need_i64("id")?,
+                cmd: need_i64("cmd")?,
+                ..Default::default()
+            };
+            json_of(activity::activity_operate(client, request).await?)
+        }
+        ("activity", "GetSeasonInfo") => Ok(json!({ "raw_base64": base64_encode(&activity::season_info(client).await?) })),
+        ("activity", "ClaimBattlePassRewards") => Ok(json!({ "raw_base64": base64_encode(&activity::claim_battle_pass(client).await?) })),
+        ("activity", "GetSolarTerms") => Ok(json!({ "raw_base64": base64_encode(&activity::solar_terms(client).await?) })),
+        ("activity", "ClaimSolarTerms") => {
+            let term_id = i64_of("term_id").unwrap_or(0) as u32;
+            Ok(json!({ "raw_base64": base64_encode(&activity::claim_solar_terms(client, term_id).await?) }))
+        }
+        ("activity", "GetSolarTermsV2") => json_of(activity::solar_terms_v2(client).await?),
+        ("activity", "ClaimSolarTermsV2") => {
+            let request = qqfarm_proto::gamepb::solartermspb::ClaimSolarTermsV2Request {
+                id: need_i64("id")?,
+                ..Default::default()
+            };
+            json_of(activity::claim_solar_terms_v2(client, request).await?)
+        }
+        ("activity", "AnswerSolarTerms") => {
+            let request = qqfarm_proto::gamepb::solartermspb::AnswerSolarTermsRequest {
+                id: need_i64("id")?,
+                option_index: i32_of("option_index").unwrap_or(0),
+                ..Default::default()
+            };
+            json_of(activity::answer_solar_terms(client, request).await?)
+        }
+        ("activity", "ClaimSolarSeason") => {
+            let request = qqfarm_proto::gamepb::solartermspb::ClaimSolarSeasonRequest {
+                id: need_i64("id")?,
+                ..Default::default()
+            };
+            json_of(activity::claim_solar_season(client, request).await?)
+        }
+        ("activity", "CheckCanShare") => json_of(activity::check_can_share(client).await?),
+        ("activity", "ReportShare") => json_of(activity::report_share(client).await?),
+        ("activity", "ClaimShareReward") => json_of(activity::claim_share_reward(client).await?),
+
+        // ── 牧场 ──
+        ("ranch", "GetRanchDetail") => {
+            json_of(ranch::get_ranch_detail(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids")).await?)
+        }
+        ("ranch", "PlaceAnimal") => {
+            let items = params
+                .get("items")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("缺少 items 数组"))?;
+            let mut parsed = Vec::new();
+            for item in items {
+                parsed.push(qqfarm_proto::gamepb::ranchpb::PlaceAnimalItem {
+                    ranch_inst_id: item
+                        .get("ranch_inst_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("items 缺 ranch_inst_id"))?,
+                    animal_id: item
+                        .get("animal_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("items 缺 animal_id"))?,
+                    giant_cub_item_id: i64_of("giant_cub_item_id").unwrap_or(0),
+                });
+            }
+            json_of(ranch::place_animal(client, parsed).await?)
+        }
+        ("ranch", "FeedAnimal") => {
+            let targets = parse_animal_refs(params)?;
+            json_of(ranch::feed_animal(client, targets, i32_of("bucket_type").unwrap_or(0)).await?)
+        }
+        ("ranch", "TriggerProduce") => {
+            let targets = parse_animal_refs(params)?;
+            let host_gid = i64_of("host_gid").unwrap_or(0);
+            json_of(ranch::trigger_produce(client, host_gid, targets).await?)
+        }
+        ("ranch", "HarvestRanch") => {
+            json_of(
+                ranch::harvest_ranch(
+                    client,
+                    &i64_list("ranch_inst_ids"),
+                    i32_of("op").unwrap_or(0),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .await?,
+            )
+        }
+        ("ranch", "StealProduce") => {
+            json_of(ranch::steal_produce(client, need_i64("host_gid")?, Vec::new()).await?)
+        }
+        ("ranch", "GetRanchOpTimes") => {
+            json_of(ranch::get_ranch_op_times(client, &i64_list("op_ids")).await?)
+        }
+        ("ranch", "CleanAllRanch") => {
+            json_of(ranch::clean_all_ranch(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids")).await?)
+        }
+        ("ranch", "StrokeAnimal") => {
+            json_of(ranch::stroke_animal(client, need_i64("host_gid")?, None).await?)
+        }
+        ("ranch", "PutHazard") => {
+            json_of(
+                ranch::put_hazard(
+                    client,
+                    need_i64("ranch_inst_id")?,
+                    need_i64("host_gid")?,
+                    i64_of("op_id").unwrap_or(11003),
+                    i64_of("count").unwrap_or(1),
+                )
+                .await?,
+            )
+        }
+        ("ranch", "AllCells") => json_of(ranch::all_cells(client).await?),
+        ("ranch", "GetFacilityDetail") => {
+            json_of(ranch::facility_detail(client, need_i64("instance_id")?, need_i64("host_gid")?).await?)
+        }
+        ("ranch", "UpgradeBuilding") => {
+            json_of(ranch::upgrade_building(client, need_i64("inst_id")?).await?)
+        }
+        ("ranch", "CompleteBuildingUpgrade") => {
+            json_of(ranch::complete_building_upgrade(client, need_i64("inst_id")?).await?)
+        }
+        ("ranch", "AddFeed") => {
+            json_of(
+                ranch::add_feed(
+                    client,
+                    need_i64("instance_id")?,
+                    i32_of("add_count").unwrap_or(1),
+                    params.get("use_gold").and_then(|v| v.as_bool()).unwrap_or(false),
+                    need_i64("host_gid")?,
+                )
+                .await?,
+            )
+        }
+        ("ranch", "PlayerSceneLogin") => {
+            json_of(ranch::player_scene_login(client, i32_of("global_scene_id").unwrap_or(2)).await?)
+        }
+
+        // ── 其他 ──
+        ("misc", "GetIllustratedListV2") => json_of(misc::illustrated_list(client).await?),
+        ("misc", "ClaimAllRewardsV2") => json_of(misc::claim_illustrated_rewards(client).await?),
+        ("misc", "GetQQVipRewardsStatus") => json_of(misc::qq_vip_status(client).await?),
+        ("misc", "ClaimQQVipRewards") => json_of(misc::claim_qq_vip(client).await?),
+        ("misc", "RefreshVipInfo") => json_of(misc::refresh_vip_info(client).await?),
+        ("misc", "GetDogInfo") => json_of(misc::dog_info(client).await?),
+        ("misc", "AddFood") => {
+            let request = qqfarm_proto::gamepb::dogpb::AddFoodRequest {
+                item_id: need_i64("item_id")?,
+                count: i64_of("count").unwrap_or(1),
+            };
+            json_of(misc::dog_add_food(client, request).await?)
+        }
+        ("misc", "ClaimSkillGifts") => json_of(misc::claim_dog_skill_gifts(client).await?),
+        ("misc", "GetCollections") => Ok(json!({ "raw_base64": base64_encode(&misc::collections(client).await?) })),
+        ("misc", "GetActiveNPC") => json_of(misc::mystery_shop_npc(client).await?),
+        ("misc", "Buy") => {
+            let request = qqfarm_proto::gamepb::mysteryshoppb::BuyRequest {
+                npc_id: i32_of("npc_id").ok_or_else(|| anyhow!("缺少 npc_id"))?,
+            };
+            json_of(misc::mystery_shop_buy(client, request).await?)
+        }
+        ("misc", "Abandon") => json_of(misc::mystery_shop_abandon(client).await?),
+        ("misc", "GetBulletinList") => json_of(misc::bulletin_list(client).await?),
+        ("misc", "GetBulletinDetail") => {
+            let request = qqfarm_proto::gamepb::bulletinboardpb::GetBulletinDetailRequest {
+                id: need_i64("id")?,
+            };
+            json_of(misc::bulletin_detail(client, request).await?)
+        }
+        ("misc", "GetTodayClaimStatus") => json_of(misc::red_packet_status(client).await?),
+        ("misc", "ClaimRedPacket") => json_of(misc::claim_red_packet(client).await?),
+        ("misc", "AntiData") | ("misc", "Login") => {
+            Ok(json!({ "note": "底层通道方法，由客户端内部自动调用" }))
+        }
+
+        _ => Err(anyhow!("未实现的接口: {category}.{action}")),
+    }
+}
