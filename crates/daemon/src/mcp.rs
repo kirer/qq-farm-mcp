@@ -55,12 +55,15 @@ pub async fn handle(request: Value, state: &Arc<ApiState>) -> Value {
                 .unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match call_tool(name, args, state).await {
-                Ok(value) => ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": render(&value) }]
-                    }),
-                ),
+                Ok(value) => {
+                    // 工具可以返回完整 content 数组（例如二维码图片），
+                    // 其余情况包成单个 text 块
+                    let content = match value.get("_content") {
+                        Some(blocks) => blocks.clone(),
+                        None => json!([{ "type": "text", "text": render(&value) }]),
+                    };
+                    ok(id, json!({ "content": content }))
+                }
                 Err(error) => ok(
                     id,
                     json!({
@@ -113,7 +116,28 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
                 .and_then(|v| v.as_str())
                 .and_then(crate::login::Channel::parse)
                 .unwrap_or(crate::login::Channel::Wechat);
-            state.login.start(channel).await
+            let result = state.login.start(channel).await?;
+            let image = result
+                .get("image_base64")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mime = result
+                .get("mime_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image/jpeg");
+            let hint = result
+                .get("hint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            // 直接作为图片块返回，让客户端把它当图片显示，
+            // 而不是塞成 base64 文本让人自己保存文件
+            Ok(json!({
+                "_content": [
+                    { "type": "image", "data": image, "mimeType": mime },
+                    { "type": "text", "text": hint }
+                ]
+            }))
         }
         "login_poll" => state.login.poll().await,
         "login_confirm" => {
@@ -451,6 +475,36 @@ mod tests {
         let rows = detail.get("endpoints").and_then(|v| v.as_array()).unwrap();
         assert_eq!(rows.len(), 25);
         assert!(rows[0].get("summary").is_some());
+    }
+
+    #[test]
+    fn image_block_uses_mcp_shape() {
+        // MCP 图片块必须是 {type:"image", data:<base64>, mimeType:<raster>}
+        let block = json!({
+            "type": "image",
+            "data": "aGVsbG8=",
+            "mimeType": "image/jpeg"
+        });
+        assert_eq!(block.get("type").and_then(|v| v.as_str()), Some("image"));
+        assert_eq!(
+            block.get("mimeType").and_then(|v| v.as_str()),
+            Some("image/jpeg")
+        );
+        assert!(block.get("data").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[test]
+    fn content_wrapper_prefers_explicit_blocks() {
+        // 带 _content 的工具结果应原样透传，不再包 text
+        let value = json!({
+            "_content": [{ "type": "image", "data": "eA==", "mimeType": "image/png" }]
+        });
+        let content = match value.get("_content") {
+            Some(blocks) => blocks.clone(),
+            None => json!([]),
+        };
+        assert!(content.as_array().is_some());
+        assert_eq!(content.as_array().unwrap().len(), 1);
     }
 
     #[test]

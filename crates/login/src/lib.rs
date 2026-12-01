@@ -477,19 +477,19 @@ impl WechatLogin {
         if code != 0 {
             bail!("获取微信 loginBuffer 被拒绝（code={code}）");
         }
-        let buffer = parsed
-            .get("data")
-            .and_then(|data| data.get("loginBuffer").or_else(|| data.get("login_buffer")))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let data = parsed.get("data").cloned().unwrap_or_default();
+        let buffer = pick_login_buffer(&data);
         if buffer.is_empty() {
-            bail!("loginBuffer 响应为空");
+            let keys: Vec<String> = data
+                .as_object()
+                .map(|obj| obj.keys().cloned().collect())
+                .unwrap_or_default();
+            bail!("loginBuffer 为空；data 字段: {keys:?}");
         }
         Ok(buffer)
     }
 
-    /// 用 refresh token 续期。
+/// 用 refresh token 续期。
     pub async fn refresh(&mut self) -> Result<Credentials> {
         let current = self
             .credentials
@@ -976,8 +976,72 @@ pub async fn refresh_credentials(current: &Credentials) -> Result<Credentials> {
     Ok(updated)
 }
 
+/// 从响应里取出 loginBuffer。
+///
+/// 真实结构是嵌套的：`data.extInfo.listS.loginBuffer.value[0]`，
+/// 不是顶层的 `data.loginBuffer`。接口同时存在下划线命名，两种都试。
+fn pick_login_buffer(data: &serde_json::Value) -> String {
+    let snake = data
+        .get("ext_info")
+        .and_then(|v| v.get("list_s"))
+        .and_then(|v| v.get("login_buffer"))
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.first())
+        .and_then(|v| v.as_str());
+    let camel = data
+        .get("extInfo")
+        .and_then(|v| v.get("listS"))
+        .and_then(|v| v.get("loginBuffer"))
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.first())
+        .and_then(|v| v.as_str());
+    snake.or(camel).unwrap_or_default().to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_login_buffer_from_nested_camel_case() {
+        // 真实响应结构：data.extInfo.listS.loginBuffer.value[0]
+        let data = serde_json::json!({
+            "extInfo": {
+                "listS": {
+                    "loginBuffer": { "value": ["Cq4BMV9CZ0FB"] }
+                }
+            }
+        });
+        assert_eq!(pick_login_buffer(&data), "Cq4BMV9CZ0FB");
+    }
+
+    #[test]
+    fn picks_login_buffer_from_snake_case() {
+        let data = serde_json::json!({
+            "ext_info": {
+                "list_s": {
+                    "login_buffer": { "value": ["snake_buffer"] }
+                }
+            }
+        });
+        assert_eq!(pick_login_buffer(&data), "snake_buffer");
+    }
+
+    #[test]
+    fn returns_empty_when_structure_differs() {
+        // 顶层直接放 loginBuffer 是错误的假设，必须返回空
+        let data = serde_json::json!({ "loginBuffer": "wrong" });
+        assert_eq!(pick_login_buffer(&data), "");
+    }
+
+    #[test]
+    fn returns_empty_on_missing_data() {
+        assert_eq!(pick_login_buffer(&serde_json::json!({})), "");
+        assert_eq!(pick_login_buffer(&serde_json::Value::Null), "");
+    }
+
     use super::*;
 
     #[test]
