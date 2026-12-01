@@ -35,6 +35,12 @@ use qqfarm_tsdk::TsdkRuntime;
 /// 官方生产网关地址。
 pub const DEFAULT_SERVER_URL: &str = "wss://gate-obt.nqf.qq.com/prod/ws";
 
+/// 已验证的官方客户端版本。握手 Referer 会取它的主版本号。
+pub const DEFAULT_CLIENT_VERSION: &str = "1.17.0.4_20261117";
+
+/// QQ 农场小程序 AppID。
+pub const FARM_APP_ID: &str = "1112386029";
+
 /// 帧类型。
 pub mod message_type {
     pub const REQUEST: i32 = 1;
@@ -83,6 +89,16 @@ pub struct GatewayConfig {
     pub request_timeout: Duration,
     /// WebSocket 握手附带的 User-Agent。
     pub user_agent: Option<String>,
+    /// 官方客户端版本，格式 `1.17.0.4_20261117`。
+    pub client_version: String,
+    /// 平台标识，官方为 `qq`。
+    pub platform: String,
+    /// 系统标识，官方为 `iOS`。
+    pub os: String,
+    /// 登录凭证（loginBuffer / 授权码），拼进 URL 的 `code`。
+    pub code: String,
+    /// 微信 openid，拼进 URL 的 `openID`。
+    pub open_id: String,
 }
 
 impl Default for GatewayConfig {
@@ -91,6 +107,11 @@ impl Default for GatewayConfig {
             server_url: DEFAULT_SERVER_URL.to_string(),
             request_timeout: Duration::from_secs(20),
             user_agent: None,
+            client_version: DEFAULT_CLIENT_VERSION.to_string(),
+            platform: "qq".to_string(),
+            os: "iOS".to_string(),
+            code: String::new(),
+            open_id: String::new(),
         }
     }
 }
@@ -103,7 +124,7 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Reply,
 /// 内部持有 WebSocket 写半部与一个独立接收任务；请求方通过 `call` 拿到
 /// 一次性响应。`TsdkRuntime` 用互斥锁保护，因为 WASM 本身不可重入。
 pub struct Gateway {
-    outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: tokio::sync::mpsc::UnboundedSender<WsMessage>,
     pending: Pending,
     tsdk: Arc<Mutex<TsdkRuntime>>,
     next_seq: AtomicI64,
@@ -132,29 +153,58 @@ impl Gateway {
         config: GatewayConfig,
         tsdk: Arc<Mutex<TsdkRuntime>>,
     ) -> Result<Self> {
-        let mut request = config
-            .server_url
-            .clone()
+        // 服务器靠 URL 上的 ver / code / platform / os 判断客户端身份。
+        // 缺这些参数会被直接推送 KickoutNotify（reason=10 客户端版本过低）。
+        // 注意：code 是 base64 凭证，官方客户端**不做 URL 编码**直接拼接。
+        // 编码反而会导致 400 Bad Request。
+        let url = format!(
+            "{base}?platform={platform}&os={os}&ver={ver}&code={code}&openID={open_id}",
+            base = config.server_url,
+            platform = config.platform,
+            os = config.os,
+            ver = config.client_version,
+            code = config.code,
+            open_id = config.open_id,
+        );
+        let mut request = url
             .into_client_request()
             .context("构造 WebSocket 请求失败")?;
-        if let Some(agent) = &config.user_agent {
-            request
-                .headers_mut()
-                .insert("User-Agent", agent.parse().context("UA 非法")?);
+
+        // 服务器会校验 Origin / Referer，缺失会被直接重置连接。
+        let resource_version = config
+            .client_version
+            .split('_')
+            .next()
+            .unwrap_or(DEFAULT_CLIENT_VERSION);
+        let origin = origin_of(&config.server_url);
+        let referer = format!("https://appservice.qq.com/{FARM_APP_ID}/{resource_version}/page-frame.html");
+        {
+            let headers = request.headers_mut();
+            headers.insert(
+                "Origin",
+                origin.parse().context("Origin 头非法")?,
+            );
+            headers.insert(
+                "Referer",
+                referer.parse().context("Referer 头非法")?,
+            );
+            if let Some(agent) = &config.user_agent {
+                headers.insert("User-Agent", agent.parse().context("UA 非法")?);
+            }
         }
 
         let (stream, _response) = tokio_tungstenite::connect_async(request)
             .await
             .context("连接游戏网关失败")?;
-        info!(target: "gateway", "网关已连接: {}", config.server_url);
+        info!(target: "gateway", "网关已连接: {} (ver={})", config.server_url, config.client_version);
 
         let (mut sink, mut source) = stream.split();
 
         // 写任务：只负责把已编码的帧推出去，序号在编码前已经确定。
-        let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
         let writer = tokio::spawn(async move {
-            while let Some(frame) = outgoing_rx.recv().await {
-                if let Err(error) = sink.send(WsMessage::Binary(frame.into())).await {
+            while let Some(message) = outgoing_rx.recv().await {
+                if let Err(error) = sink.send(message).await {
                     warn!(target: "gateway", "网关写入失败: {error}");
                     break;
                 }
@@ -172,6 +222,7 @@ impl Gateway {
             let server_seq = server_seq.clone();
             let closed = closed.clone();
             let events = events.clone();
+            let pong_tx = outgoing.clone();
             tokio::spawn(async move {
                 while let Some(message) = source.next().await {
                     let frame = match message {
@@ -184,7 +235,12 @@ impl Gateway {
                             warn!(target: "gateway", "网关关闭: {reason}");
                             break;
                         }
-                        Ok(WsMessage::Ping(_)) | Ok(WsMessage::Pong(_)) => continue,
+                        // 服务器靠 Ping 判断存活，不回 Pong 会在几秒后被强制断开。
+                        Ok(WsMessage::Ping(payload)) => {
+                            let _ = pong_tx.send(WsMessage::Pong(payload));
+                            continue;
+                        }
+                        Ok(WsMessage::Pong(_)) => continue,
                         Ok(_) => continue,
                         Err(error) => {
                             *closed.lock() = Some(error.to_string());
@@ -282,7 +338,7 @@ impl Gateway {
         // 3. 注册等待者，然后发送。
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(seq, tx);
-        if self.outgoing.send(frame).is_err() {
+        if self.outgoing.send(WsMessage::Binary(frame.into())).is_err() {
             self.pending.lock().remove(&seq);
             bail!("网关写入通道已关闭");
         }
@@ -315,7 +371,7 @@ impl Gateway {
             &self.auth_token,
         )?;
         self.outgoing
-            .send(frame)
+            .send(WsMessage::Binary(frame.into()))
             .map_err(|_| anyhow!("网关写入通道已关闭"))?;
         Ok(seq)
     }
@@ -426,6 +482,19 @@ pub fn encode_frame(
     Ok(buffer)
 }
 
+/// 从 wss URL 推导 Origin（wss -> https，ws -> http）。
+fn origin_of(server_url: &str) -> String {
+    if let Some(rest) = server_url.strip_prefix("wss://") {
+        let host = rest.split('/').next().unwrap_or(rest);
+        return format!("https://{host}");
+    }
+    if let Some(rest) = server_url.strip_prefix("ws://") {
+        let host = rest.split('/').next().unwrap_or(rest);
+        return format!("http://{host}");
+    }
+    server_url.to_string()
+}
+
 /// 生成网关 token：官方 AceManager.randomStr() 的等价实现，
 /// 64~127 个字母数字字符，末尾追加 `=`。
 pub fn create_gateway_token() -> String {
@@ -454,6 +523,15 @@ mod tests {
             assert!((64..128).contains(&body.len()), "长度越界: {}", body.len());
             assert!(body.chars().all(|c| c.is_ascii_alphanumeric()));
         }
+    }
+
+    #[test]
+    fn origin_derivation() {
+        assert_eq!(
+            origin_of("wss://gate-obt.nqf.qq.com/prod/ws"),
+            "https://gate-obt.nqf.qq.com"
+        );
+        assert_eq!(origin_of("ws://127.0.0.1:8080/x"), "http://127.0.0.1:8080");
     }
 
     #[test]

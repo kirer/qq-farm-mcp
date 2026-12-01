@@ -19,6 +19,8 @@
 //! 2. GET  ssl.ptlogin2.qq.com/ptqrlogin → 轮询扫码状态，成功后拿到跳转 URL
 //! ```
 
+pub mod mmtls;
+
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

@@ -307,6 +307,18 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
         (guard.tsdk_path.clone(), guard.data_dir.clone())
     };
 
+    // 0. loginBuffer → 短时效 code（这是进网关前必须的一步）
+    info!(target: "mcp", "换码中（loginBuffer → 短时效 code）...");
+    let farm_code = qqfarm_login::mmtls::issue_farm_code(&login_buffer, qqfarm_login::FARM_APP_ID)
+        .await
+        .context("用 loginBuffer 换取游戏 code 失败（凭证可能已过期，需重新扫码）")?;
+    let code = farm_code.code;
+    let resolved_open_id = if open_id.is_empty() {
+        String::new()
+    } else {
+        open_id.clone()
+    };
+
     // 1. 起 TSDK 运行时
     let tsdk = TsdkRuntime::with_options(
         &tsdk_path,
@@ -320,8 +332,13 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
     .context("初始化 TSDK 运行时失败")?;
     let tsdk = Arc::new(Mutex::new(tsdk));
 
-    // 2. 连网关
-    let gateway = Gateway::connect(GatewayConfig::default(), tsdk)
+    // 2. 连网关（URL 要带 code / platform / os / ver，否则被判定版本过低踢下线）
+    let gateway_config = GatewayConfig {
+        code: code.clone(),
+        open_id: resolved_open_id.clone(),
+        ..Default::default()
+    };
+    let gateway = Gateway::connect(gateway_config, tsdk)
         .await
         .context("连接游戏网关失败")?;
 
@@ -331,12 +348,16 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
     let client = GameClient::new(gateway, device);
 
     // 4. 游戏登录
-    let user = qqfarm_api::farm::login(&client, &login_buffer).await?;
+    let user = qqfarm_api::farm::login(&client, &code).await?;
+    // 登录后把 openId 绑到 TSDK，后续 ACE 校验依赖它
+    if !user.open_id.is_empty() {
+        let _ = client.tsdk().lock().bind_user(&user.open_id);
+    }
 
     let mut guard = state.lock();
     guard.client = Some(client);
     guard.credentials = Some(Credentials {
-        open_id,
+        open_id: resolved_open_id,
         login_buffer,
         access_token: String::new(),
         refresh_token: String::new(),
