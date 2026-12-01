@@ -5,7 +5,6 @@
 //!
 //! 流程：start 出二维码 → poll 轮询状态 → confirm 换凭证并存盘。
 
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::sync::Mutex;
@@ -104,10 +103,6 @@ impl LoginFlow {
         Ok(credentials)
     }
 
-    /// 是否正在登录。
-    pub async fn in_progress(&self) -> bool {
-        self.session.lock().await.is_some()
-    }
 }
 
 impl Default for LoginFlow {
@@ -115,9 +110,6 @@ impl Default for LoginFlow {
         Self::new()
     }
 }
-
-/// 共享的登录状态。
-pub type SharedLogin = Arc<LoginFlow>;
 
 #[cfg(test)]
 mod tests {
@@ -143,6 +135,6 @@ mod tests {
     #[tokio::test]
     async fn poll_without_start_errors() {
         let flow = LoginFlow::new();
-        assert!(!flow.in_progress().await);
+        assert!(flow.poll().await.is_err(), "未开始就轮询应报错");
     }
 }

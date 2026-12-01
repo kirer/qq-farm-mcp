@@ -220,20 +220,6 @@ impl Manager {
         results
     }
 
-    /// 把当前在线账号的凭证写回存储（续期后调用）。
-    pub fn persist_session(&self, session: &Session) -> Result<()> {
-        let mut store = AccountStore::load(&self.data_dir)?;
-        if let Some(account) = store.find(&session.account_id).cloned() {
-            let mut updated = account;
-            updated.gid = session.gid;
-            updated.nickname = session.nickname.clone();
-            updated.last_login_at = crate::store::now_secs();
-            updated.updated_at = crate::store::now_secs();
-            store.upsert(updated);
-            store.save(&self.data_dir)?;
-        }
-        Ok(())
-    }
 
     /// 保存一个新账号的凭证。
     pub fn save_credentials(&self, credentials: &Credentials, gid: i64) -> Result<String> {

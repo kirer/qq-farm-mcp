@@ -224,7 +224,6 @@ pub async fn ace_once_public(client: &GameClient) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
     use qqfarm_tsdk::TsdkRuntime;
 
     #[test]

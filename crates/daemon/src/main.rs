@@ -10,6 +10,7 @@ mod api;
 mod dispatch;
 mod keepalive;
 mod login;
+mod mcp;
 mod manager;
 mod store;
 mod tasks;

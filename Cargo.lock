@@ -1911,19 +1911,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qqfarm-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "qqfarm-api",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "qqfarm-proto"
 version = "0.1.0"
 dependencies = [

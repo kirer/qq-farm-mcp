@@ -1,0 +1,465 @@
+//! MCP 协议端点（streamable-http）
+//!
+//! 让常驻服务直接说 MCP 协议，agent 填个 URL 就能连，不需要额外的转发进程。
+//!
+//! 只实现 MCP 里实际用到的部分：`initialize`、`tools/list`、`tools/call`、`ping`。
+//! 通知（没有 id 的请求）直接忽略。
+//!
+//! 会话管理：MCP 规范里 `Mcp-Session-Id` 用于绑定有状态会话。这里所有状态
+//! 本来就在常驻服务里，会话 ID 只做形式上的回应，不承载真实状态——
+//! 所以客户端不传也能用。
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tracing::debug;
+
+use qqfarm_api::catalog;
+
+use crate::api::ApiState;
+
+/// MCP 协议版本。
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// 处理一个 MCP 请求，返回响应体。
+pub async fn handle(request: Value, state: &Arc<ApiState>) -> Value {
+    // 通知不需要响应
+    let id = match request.get("id") {
+        Some(id) => id.clone(),
+        None => return Value::Null,
+    };
+
+    let method = request
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let params = request.get("params").cloned().unwrap_or(json!({}));
+
+    match method {
+        "initialize" => ok(
+            id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "qqfarm",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "tools/list" => ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call_tool(name, args, state).await {
+                Ok(value) => ok(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": render(&value) }]
+                    }),
+                ),
+                Err(error) => ok(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": format!("{error:#}") }],
+                        "isError": true
+                    }),
+                ),
+            }
+        }
+        "ping" => ok(id, json!({})),
+        other => error(id, -32601, &format!("未知方法: {other}")),
+    }
+}
+
+fn ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// 二维码这类超长内容优先给纯文本，避免二次转义。
+fn render(value: &Value) -> String {
+    if let Some(text) = value.get("_text").and_then(|v| v.as_str()) {
+        return text.to_string();
+    }
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 执行工具调用。
+async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    match name {
+        "status" => Ok(crate::api::status(state)),
+        "accounts" => list_accounts(state),
+        "connect" => {
+            let account_id = args.get("account_id").and_then(|v| v.as_str());
+            let session = state.manager.connect(account_id).await?;
+            Ok(json!({
+                "connected": true,
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "gid": session.gid,
+            }))
+        }
+        "disconnect" => disconnect(&args, state),
+        "login_start" => {
+            let channel = args
+                .get("channel")
+                .and_then(|v| v.as_str())
+                .and_then(crate::login::Channel::parse)
+                .unwrap_or(crate::login::Channel::Wechat);
+            state.login.start(channel).await
+        }
+        "login_poll" => state.login.poll().await,
+        "login_confirm" => {
+            let credentials = state.login.confirm().await?;
+            let id = state.manager.save_credentials(&credentials, 0)?;
+            Ok(json!({
+                "account_id": id,
+                "nickname": credentials.nickname,
+                "next": "调用 connect 上线"
+            }))
+        }
+        "tasks" => Ok(json!(state.scheduler.config())),
+        "tasks_update" => {
+            let config: crate::tasks::TaskConfig = serde_json::from_value(args)?;
+            state.scheduler.update_config(config.clone())?;
+            Ok(json!(config))
+        }
+        "endpoints" => Ok(endpoints(args)),
+        _ => {
+            let Some(category) = name.strip_suffix("_call") else {
+                anyhow::bail!("未知工具: {name}");
+            };
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 action"))?;
+            let params = args.get("params").cloned().unwrap_or(json!({}));
+            let account_id = args.get("account_id").and_then(|v| v.as_str());
+
+            let session = match account_id {
+                Some(id) => state
+                    .manager
+                    .session(id)
+                    .ok_or_else(|| anyhow::anyhow!("账号 {id} 未在线"))?,
+                None => state
+                    .manager
+                    .first_session()
+                    .ok_or_else(|| anyhow::anyhow!("没有在线账号，请先 connect"))?,
+            };
+
+            debug!(target: "mcp", "调用 {category}.{action}");
+            crate::dispatch::dispatch(&session.client, category, action, &params).await
+        }
+    }
+}
+
+/// 列出已保存账号。
+fn list_accounts(state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let store = crate::store::AccountStore::load(state.manager.data_dir())?;
+    let now = crate::store::now_secs();
+    let rows: Vec<Value> = store
+        .accounts
+        .iter()
+        .map(|account| {
+            json!({
+                "id": account.id,
+                "nickname": account.nickname,
+                "gid": account.gid,
+                "usable": account.is_usable(),
+                "can_refresh": account.can_refresh(),
+                "online": state.manager.session(&account.id).is_some(),
+                "expires_in_seconds": if account.expires_at > 0 {
+                    (account.expires_at - now).max(0)
+                } else {
+                    -1
+                },
+            })
+        })
+        .collect();
+    Ok(json!({ "count": rows.len(), "accounts": rows }))
+}
+
+/// 断开账号。
+fn disconnect(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    if all {
+        let count = state.manager.disconnect_all();
+        return Ok(json!({ "disconnected": count }));
+    }
+    let account_id = args
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("缺少 account_id"))?;
+    let removed = state.manager.disconnect(account_id);
+    Ok(json!({ "disconnected": removed, "account_id": account_id }))
+}
+
+/// 接口清单。
+fn endpoints(args: Value) -> Value {
+    let filter = args.get("category").and_then(|v| v.as_str());
+    let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let matched: Vec<_> = catalog()
+        .iter()
+        .filter(|entry| filter.is_none_or(|value| entry.category == value))
+        .collect();
+
+    if !detail {
+        let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for entry in &matched {
+            grouped.entry(entry.category).or_default().push(entry.method);
+        }
+        let groups: serde_json::Map<String, Value> = grouped
+            .into_iter()
+            .map(|(category, methods)| (category.to_string(), json!(methods)))
+            .collect();
+        return json!({
+            "count": matched.len(),
+            "actions": groups,
+            "hint": "需要参数说明时加 detail=true 并按 category 过滤"
+        });
+    }
+
+    let rows: Vec<Value> = matched
+        .iter()
+        .map(|entry| {
+            json!({
+                "method": entry.method,
+                "category": entry.category,
+                "service": entry.service,
+                "summary": entry.summary,
+                "writes": entry.writes,
+            })
+        })
+        .collect();
+    json!({ "count": rows.len(), "endpoints": rows })
+}
+
+/// 工具定义。
+fn tool_definitions() -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "name": "status",
+            "description": "查看农场状态：哪些账号在线、心跳与反作弊是否正常、定时任务配置。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "accounts",
+            "description": "列出已保存的账号（是否可用、是否在线、剩余有效期）。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "connect",
+            "description": "让指定账号上线。不传 account_id 则用第一个可用账号。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "账号 ID，留空用第一个" }
+                }
+            }
+        }),
+        json!({
+            "name": "disconnect",
+            "description": "让账号下线并停止心跳/反作弊。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "账号 ID" },
+                    "all": { "type": "boolean", "description": "是否断开全部" }
+                }
+            }
+        }),
+        json!({
+            "name": "login_start",
+            "description": "开始扫码登录，返回二维码图片（base64）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": {
+                        "type": "string",
+                        "enum": ["wechat", "qq"],
+                        "description": "登录渠道，默认 wechat"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "login_poll",
+            "description": "轮询扫码状态。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "login_confirm",
+            "description": "扫码确认后换凭证并存盘。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "tasks",
+            "description": "查看定时任务配置（收菜周期、领奖周期、错峰间隔等）。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "tasks_update",
+            "description": "修改定时任务配置。只传要改的字段即可。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "总开关" },
+                    "farm_interval_seconds": { "type": "integer", "description": "收菜周期（秒）" },
+                    "reward_interval_seconds": { "type": "integer", "description": "领奖周期（秒）" },
+                    "auto_replant": { "type": "boolean", "description": "是否自动补种" },
+                    "auto_claim_rewards": { "type": "boolean", "description": "是否自动领任务奖励" },
+                    "auto_claim_email": { "type": "boolean", "description": "是否自动领邮件" },
+                    "stagger_seconds": { "type": "integer", "description": "多账号错峰间隔（秒）" }
+                }
+            }
+        }),
+        json!({
+            "name": "endpoints",
+            "description": "列出接口清单。默认只给按分类分组的方法名；加 detail=true 返回完整说明。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "description": "只列某个分类" },
+                    "detail": { "type": "boolean", "description": "是否返回完整说明" }
+                }
+            }
+        }),
+    ];
+
+    for (category, description) in [
+        ("farm", "农场：地块、播种、收获、浇水、除草、杀虫、施肥、背包、用户信息"),
+        ("shop", "商店：商店列表、商品详情、购买、商城、月卡"),
+        ("social", "社交：好友列表、好友申请、串门、互动记录"),
+        ("task", "任务：任务列表、领奖励、邮件、生涯"),
+        ("activity", "活动：活动列表与操作、赛季、节气、分享"),
+        ("ranch", "牧场：牧场详情、喂食、产出、收获、偷取、家园建筑"),
+        ("misc", "其他：图鉴、QQ会员、狗、收集、神秘商店、公告、红包"),
+    ] {
+        let actions: Vec<&str> = catalog()
+            .iter()
+            .filter(|entry| entry.category == category)
+            .map(|entry| entry.method)
+            .collect();
+        tools.push(json!({
+            "name": format!("{category}_call"),
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": actions,
+                        "description": "要调用的接口"
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "接口参数，字段见 endpoints 详情"
+                    },
+                    "account_id": {
+                        "type": "string",
+                        "description": "指定账号，留空用第一个在线账号"
+                    }
+                },
+                "required": ["action"]
+            }
+        }));
+    }
+
+    tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_list_is_complete() {
+        let tools = tool_definitions();
+        // 10 个管理工具 + 7 个业务分类
+        assert_eq!(tools.len(), 17, "工具数应为 17，实际 {}", tools.len());
+
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(|v| v.as_str()))
+            .collect();
+        for expected in [
+            "status",
+            "accounts",
+            "connect",
+            "disconnect",
+            "login_start",
+            "login_poll",
+            "login_confirm",
+            "tasks",
+            "tasks_update",
+            "endpoints",
+        ] {
+            assert!(names.contains(&expected), "缺少工具 {expected}");
+        }
+        for category in ["farm", "shop", "social", "task", "activity", "ranch", "misc"] {
+            let expected = format!("{category}_call");
+            assert!(names.contains(&expected.as_str()), "缺少工具 {expected}");
+        }
+    }
+
+    #[test]
+    fn business_tools_expose_all_actions() {
+        for tool in tool_definitions() {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let Some(category) = name.strip_suffix("_call") else {
+                continue;
+            };
+            let expected = catalog()
+                .iter()
+                .filter(|entry| entry.category == category)
+                .count();
+            let actual = tool
+                .pointer("/inputSchema/properties/action/enum")
+                .and_then(|v| v.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            assert_eq!(
+                actual, expected,
+                "{category} 的 action 数量应为 {expected}，实际 {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoints_compact_mode_is_small() {
+        let compact = endpoints(json!({}));
+        let text = serde_json::to_string(&compact).unwrap();
+        assert!(
+            text.len() < 4000,
+            "精简模式应小于 4000 字节，实际 {}",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn endpoints_detail_has_summaries() {
+        let detail = endpoints(json!({"category": "farm", "detail": true}));
+        let rows = detail.get("endpoints").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(rows.len(), 25);
+        assert!(rows[0].get("summary").is_some());
+    }
+
+    #[test]
+    fn initialize_reports_protocol_version() {
+        // 只测不依赖状态的路径
+        let response = ok(json!(1), json!({"protocolVersion": PROTOCOL_VERSION}));
+        assert_eq!(
+            response.pointer("/result/protocolVersion").and_then(|v| v.as_str()),
+            Some("2024-11-05")
+        );
+    }
+}

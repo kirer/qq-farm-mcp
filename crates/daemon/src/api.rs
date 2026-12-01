@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::manager::Manager;
-use crate::tasks::{Scheduler, TaskConfig};
+use crate::tasks::Scheduler;
 
 /// 请求上限，防止超大 body 打爆内存。
 const MAX_BODY: usize = 1024 * 1024;
@@ -74,114 +74,21 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>) -> Result<()> {
 
 async fn route(method: &str, path: &str, body: &[u8], state: &Arc<ApiState>) -> Result<Value> {
     match (method, path) {
+        // 运维用：一眼看账号在不在线
         ("GET", "/status") => Ok(status(state)),
-        ("POST", "/accounts/connect") => {
-            let args = parse_body(body)?;
-            let account_id = args.get("account_id").and_then(|v| v.as_str());
-            let session = state.manager.connect(account_id).await?;
-            Ok(json!({
-                "connected": true,
-                "account_id": session.account_id,
-                "nickname": session.nickname,
-                "gid": session.gid,
-            }))
-        }
-        ("POST", "/accounts/disconnect") => {
-            let args = parse_body(body)?;
-            let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-            if all {
-                let count = state.manager.disconnect_all();
-                return Ok(json!({"disconnected": count}));
-            }
-            let account_id = args
-                .get("account_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 account_id"))?;
-            let removed = state.manager.disconnect(account_id);
-            Ok(json!({"disconnected": removed, "account_id": account_id}))
-        }
-        ("POST", "/login/start") => {
-            let args = parse_body(body)?;
-            let channel = args
-                .get("channel")
-                .and_then(|v| v.as_str())
-                .and_then(crate::login::Channel::parse)
-                .unwrap_or(crate::login::Channel::Wechat);
-            state.login.start(channel).await
-        }
-        ("POST", "/login/poll") => state.login.poll().await,
-        ("POST", "/login/confirm") => {
-            let credentials = state.login.confirm().await?;
-            // 存盘后再连，保证重启能恢复
-            let id = state.manager.save_credentials(&credentials, 0)?;
-            Ok(json!({
-                "account_id": id,
-                "nickname": credentials.nickname,
-                "login_buffer_length": credentials.login_buffer.len(),
-                "next": "调用 /accounts/connect 上线"
-            }))
-        }
-        ("GET", "/accounts") => {
-            let store = crate::store::AccountStore::load(state.manager.data_dir())?;
-            let now = crate::store::now_secs();
-            let rows: Vec<Value> = store
-                .accounts
-                .iter()
-                .map(|account| {
-                    json!({
-                        "id": account.id,
-                        "nickname": account.nickname,
-                        "gid": account.gid,
-                        "usable": account.is_usable(),
-                        "can_refresh": account.can_refresh(),
-                        "online": state.manager.session(&account.id).is_some(),
-                        "expires_in_seconds": if account.expires_at > 0 {
-                            (account.expires_at - now).max(0)
-                        } else {
-                            -1
-                        },
-                    })
-                })
-                .collect();
-            Ok(json!({"count": rows.len(), "accounts": rows}))
-        }
-        ("GET", "/tasks") => Ok(json!(state.scheduler.config())),
-        ("POST", "/tasks") => {
-            let config: TaskConfig = serde_json::from_slice(body)?;
-            state.scheduler.update_config(config.clone())?;
-            Ok(json!(config))
-        }
-        ("POST", "/call") => {
-            let args = parse_body(body)?;
-            let account_id = args.get("account_id").and_then(|v| v.as_str());
-            let category = args
-                .get("category")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 category"))?;
-            let action = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 action"))?;
-            let params = args.get("params").cloned().unwrap_or(json!({}));
-
-            let session = match account_id {
-                Some(id) => state
-                    .manager
-                    .session(id)
-                    .ok_or_else(|| anyhow::anyhow!("账号 {id} 未在线"))?,
-                None => state
-                    .manager
-                    .first_session()
-                    .ok_or_else(|| anyhow::anyhow!("没有在线账号"))?,
-            };
-
-            crate::dispatch::dispatch(&session.client, category, action, &params).await
+        // MCP 协议端点，agent 直接连这里
+        ("POST", "/mcp") => {
+            let request: Value = serde_json::from_slice(body)
+                .map_err(|error| anyhow::anyhow!("MCP 请求体不是合法 JSON: {error}"))?;
+            let response = crate::mcp::handle(request, state).await;
+            // 通知（无 id）没有响应体，返回空对象表示已处理
+            Ok(if response.is_null() { json!({}) } else { response })
         }
         _ => anyhow::bail!("未知路由: {method} {path}"),
     }
 }
 
-fn status(state: &Arc<ApiState>) -> Value {
+pub fn status(state: &Arc<ApiState>) -> Value {
     let sessions: Vec<Value> = state
         .manager
         .online_ids()
@@ -208,12 +115,6 @@ fn status(state: &Arc<ApiState>) -> Value {
     })
 }
 
-fn parse_body(body: &[u8]) -> Result<Value> {
-    if body.is_empty() {
-        return Ok(json!({}));
-    }
-    Ok(serde_json::from_slice(body)?)
-}
 
 fn authorized(header: &str, token: &str) -> bool {
     let expected = format!("Bearer {token}");
@@ -336,9 +237,4 @@ mod tests {
         assert_eq!(find_header_end(b"incomplete"), None);
     }
 
-    #[test]
-    fn parse_empty_body_as_empty_object() {
-        let value = parse_body(b"").unwrap();
-        assert_eq!(value, json!({}));
-    }
 }
