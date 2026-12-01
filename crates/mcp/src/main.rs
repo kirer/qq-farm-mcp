@@ -776,7 +776,11 @@ async fn dispatch(
             json_of(task::claim_daily_reward(client, i32_of("type").unwrap_or(0), &i64_list("point_ids")).await?)
         }
         ("task", "ClientReportProgress") => {
-            Ok(json!({ "note": "牧场任务进度上报需完整请求体，请用 ranch 分类的对应接口" }))
+            let request = qqfarm_proto::gamepb::ranchpb::RanchClientReportProgressRequest {
+                task_id: need_i64("task_id")?,
+                progress: i64_of("progress").unwrap_or(0),
+            };
+            json_of(task::report_task_progress(client, request).await?)
         }
         ("task", "GetEmailList") => {
             json_of(task::get_email_list(client, i32_of("box_type").unwrap_or(0)).await?)
@@ -839,13 +843,34 @@ async fn dispatch(
             json_of(ranch::get_ranch_detail(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids")).await?)
         }
         ("ranch", "PlaceAnimal") => {
-            Ok(json!({ "note": "需要 items 数组，字段见 proto gamepb.ranchpb.PlaceAnimalItem" }))
+            let items = params
+                .get("items")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("缺少 items 数组"))?;
+            let mut parsed = Vec::new();
+            for item in items {
+                parsed.push(qqfarm_proto::gamepb::ranchpb::PlaceAnimalItem {
+                    ranch_inst_id: item
+                        .get("ranch_inst_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("items 缺 ranch_inst_id"))?,
+                    animal_id: item
+                        .get("animal_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("items 缺 animal_id"))?,
+                    giant_cub_item_id: i64_of("giant_cub_item_id").unwrap_or(0),
+                });
+            }
+            json_of(ranch::place_animal(client, parsed).await?)
         }
         ("ranch", "FeedAnimal") => {
-            Ok(json!({ "note": "需要 targets 数组（ranch_inst_id + animal_inst_id）" }))
+            let targets = parse_animal_refs(params)?;
+            json_of(ranch::feed_animal(client, targets, i32_of("bucket_type").unwrap_or(0)).await?)
         }
         ("ranch", "TriggerProduce") => {
-            Ok(json!({ "note": "需要 targets 数组（ranch_inst_id + animal_inst_id）" }))
+            let targets = parse_animal_refs(params)?;
+            let host_gid = i64_of("host_gid").unwrap_or(0);
+            json_of(ranch::trigger_produce(client, host_gid, targets).await?)
         }
         ("ranch", "HarvestRanch") => {
             json_of(
@@ -916,15 +941,29 @@ async fn dispatch(
         ("misc", "ClaimQQVipRewards") => json_of(misc::claim_qq_vip(client).await?),
         ("misc", "RefreshVipInfo") => json_of(misc::refresh_vip_info(client).await?),
         ("misc", "GetDogInfo") => json_of(misc::dog_info(client).await?),
-        ("misc", "AddFood") => Ok(json!({ "note": "需要完整 AddFoodRequest，字段见 proto" })),
+        ("misc", "AddFood") => {
+            let request = qqfarm_proto::gamepb::dogpb::AddFoodRequest {
+                item_id: need_i64("item_id")?,
+                count: i64_of("count").unwrap_or(1),
+            };
+            json_of(misc::dog_add_food(client, request).await?)
+        }
         ("misc", "ClaimSkillGifts") => json_of(misc::claim_dog_skill_gifts(client).await?),
         ("misc", "GetCollections") => Ok(json!({ "raw_base64": base64_encode(&misc::collections(client).await?) })),
         ("misc", "GetActiveNPC") => json_of(misc::mystery_shop_npc(client).await?),
-        ("misc", "Buy") => Ok(json!({ "note": "需要完整 BuyRequest，字段见 proto" })),
+        ("misc", "Buy") => {
+            let request = qqfarm_proto::gamepb::mysteryshoppb::BuyRequest {
+                npc_id: i32_of("npc_id").ok_or_else(|| anyhow!("缺少 npc_id"))?,
+            };
+            json_of(misc::mystery_shop_buy(client, request).await?)
+        }
         ("misc", "Abandon") => json_of(misc::mystery_shop_abandon(client).await?),
         ("misc", "GetBulletinList") => json_of(misc::bulletin_list(client).await?),
         ("misc", "GetBulletinDetail") => {
-            Ok(json!({ "note": "需要 bulletin_id，字段见 proto" }))
+            let request = qqfarm_proto::gamepb::bulletinboardpb::GetBulletinDetailRequest {
+                id: need_i64("id")?,
+            };
+            json_of(misc::bulletin_detail(client, request).await?)
         }
         ("misc", "GetTodayClaimStatus") => json_of(misc::red_packet_status(client).await?),
         ("misc", "ClaimRedPacket") => json_of(misc::claim_red_packet(client).await?),
@@ -934,6 +973,28 @@ async fn dispatch(
 
         _ => Err(anyhow!("未实现的接口: {category}.{action}")),
     }
+}
+
+/// 解析牧场动物引用列表。
+fn parse_animal_refs(params: &Value) -> Result<Vec<qqfarm_proto::gamepb::ranchpb::AnimalRef>> {
+    let items = params
+        .get("targets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("缺少 targets 数组"))?;
+    let mut refs = Vec::new();
+    for item in items {
+        refs.push(qqfarm_proto::gamepb::ranchpb::AnimalRef {
+            ranch_inst_id: item
+                .get("ranch_inst_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("targets 缺 ranch_inst_id"))?,
+            animal_inst_id: item
+                .get("animal_inst_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("targets 缺 animal_inst_id"))? as i32,
+        });
+    }
+    Ok(refs)
 }
 
 fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
