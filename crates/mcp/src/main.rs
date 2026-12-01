@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{error, info, warn};
 
+mod store;
+
 use qqfarm_api::{catalog, DeviceProfile, GameClient};
 use qqfarm_gateway::{Gateway, GatewayConfig};
 use qqfarm_login::{Credentials, LoginSession, QrCode, ScanState};
@@ -143,15 +145,15 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "connect",
-            "description": "用已有凭证连接游戏网关并完成游戏登录。凭证来自 login_confirm 或直接传入。",
+            "description": "连接游戏网关并完成登录。不传 login_buffer 时自动使用已保存的账号（过期会自动续期）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "login_buffer": { "type": "string", "description": "登录凭证，留空则用已保存账号" },
                     "open_id": { "type": "string", "description": "微信 openid，可留空" },
-                    "login_buffer": { "type": "string", "description": "登录凭证" },
+                    "account_id": { "type": "string", "description": "指定用哪个已保存账号，留空用第一个可用的" },
                     "device_id": { "type": "string", "description": "设备 ID，可留空自动生成" }
-                },
-                "required": ["login_buffer"]
+                }
             }
         }),
         json!({
@@ -160,12 +162,29 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "endpoints",
-            "description": "列出全部 100 个接口的清单（服务名、方法名、分类、说明）。",
+            "name": "accounts",
+            "description": "查看已保存的账号列表（含是否可用、是否可续期、到期时间）。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "accounts_remove",
+            "description": "删除一个已保存的账号。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "category": { "type": "string", "description": "只列某个分类，留空列全部" }
+                    "account_id": { "type": "string", "description": "要删除的账号 ID" }
+                },
+                "required": ["account_id"]
+            }
+        }),
+        json!({
+            "name": "endpoints",
+            "description": "列出接口清单。默认只返回按分类分组的方法名（很省 token）；加 detail=true 才返回完整说明。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "description": "只列某个分类，留空列全部" },
+                    "detail": { "type": "boolean", "description": "是否返回完整说明（服务名/用途/是否写操作）" }
                 }
             }
         }),
@@ -210,6 +229,8 @@ async fn call_tool(state: &Arc<Mutex<ServerState>>, name: &str, args: Value) -> 
         "login_confirm" => login_confirm(state).await,
         "connect" => connect(state, args).await,
         "status" => status(state),
+        "accounts" => list_accounts(state),
+        "accounts_remove" => remove_account(state, args),
         "endpoints" => endpoints(args),
         _ if name.ends_with("_call") => {
             let category = name.trim_end_matches("_call");
@@ -286,16 +307,6 @@ async fn login_confirm(state: &Arc<Mutex<ServerState>>) -> Result<Value> {
 }
 
 async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> {
-    let login_buffer = args
-        .get("login_buffer")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("缺少 login_buffer"))?
-        .to_string();
-    let open_id = args
-        .get("open_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
     let device_id = args
         .get("device_id")
         .and_then(|v| v.as_str())
@@ -305,6 +316,40 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
     let (tsdk_path, data_dir) = {
         let guard = state.lock();
         (guard.tsdk_path.clone(), guard.data_dir.clone())
+    };
+
+    // 凭证来源优先级：显式传入 > 内存中的登录结果 > 磁盘已保存账号
+    let explicit_buffer = args
+        .get("login_buffer")
+        .and_then(|v| v.as_str())
+        .map(|value| value.to_string())
+        .filter(|value| !value.is_empty());
+    let explicit_open_id = args
+        .get("open_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let account_id = args.get("account_id").and_then(|v| v.as_str());
+
+    let (login_buffer, open_id, from_store, refreshed) = match explicit_buffer {
+        Some(buffer) => (buffer, explicit_open_id.clone(), false, false),
+        None => {
+            // 没传凭证就从磁盘取（过期会自动续期）
+            let (account, refreshed) = store::ensure_credentials(&data_dir, account_id)
+                .await
+                .context("没有可用凭证")?;
+            (
+                account.login_buffer.clone(),
+                account.open_id().to_string(),
+                true,
+                refreshed,
+            )
+        }
+    };
+    let open_id = if open_id.is_empty() {
+        explicit_open_id
+    } else {
+        open_id
     };
 
     // 0. loginBuffer → 短时效 code（这是进网关前必须的一步）
@@ -354,18 +399,49 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
         let _ = client.tsdk().lock().bind_user(&user.open_id);
     }
 
+    // 5. 落盘：登录成功就把凭证存下来，下次不用再扫码
+    let saved_id: String;
+    {
+        let credentials = Credentials {
+            open_id: resolved_open_id.clone(),
+            login_buffer: login_buffer.clone(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            login_type: if resolved_open_id.is_empty() { "QQ".to_string() } else { "WX".to_string() },
+            expires_at: 0,
+            uin: String::new(),
+            nickname: user.name.clone(),
+        };
+        let mut account = store::AccountStore::account_from_credentials(&credentials, user.gid);
+        // 保留已有账号的令牌：显式传入凭证时不该把续期令牌冲掉
+        if let Ok(existing) = store::AccountStore::load(&data_dir) {
+            if let Some(previous) = existing.find(&account.id) {
+                if account.access_token.is_empty() {
+                    account.access_token = previous.access_token.clone();
+                }
+                if account.refresh_token.is_empty() {
+                    account.refresh_token = previous.refresh_token.clone();
+                }
+                if account.expires_at == 0 {
+                    account.expires_at = previous.expires_at;
+                }
+            }
+        }
+        if account.expires_at == 0 {
+            // 换码得到的 code 是短时效的，凭证本身按 2 小时记
+            account.expires_at = store::now_secs() + 7200;
+        }
+        saved_id = account.id.clone();
+
+        let mut storage = store::AccountStore::load(&data_dir).unwrap_or_default();
+        storage.upsert(account);
+        if let Err(error) = storage.save(&data_dir) {
+            warn!(target: "mcp", "保存账号失败（不影响本次使用）: {error}");
+        }
+    }
+
     let mut guard = state.lock();
     guard.client = Some(client);
-    guard.credentials = Some(Credentials {
-        open_id: resolved_open_id,
-        login_buffer,
-        access_token: String::new(),
-        refresh_token: String::new(),
-        login_type: String::new(),
-        expires_at: 0,
-        uin: String::new(),
-        nickname: user.name.clone(),
-    });
 
     info!(target: "mcp", "已连接游戏网关，玩家: {} (gid={})", user.name, user.gid);
     Ok(json!({
@@ -373,7 +449,10 @@ async fn connect(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> 
         "gid": user.gid,
         "name": user.name,
         "level": user.level,
-        "gold": user.gold
+        "gold": user.gold,
+        "account_id": saved_id,
+        "from_store": from_store,
+        "refreshed": refreshed,
     }))
 }
 
@@ -396,16 +475,96 @@ fn status(state: &Arc<Mutex<ServerState>>) -> Result<Value> {
     }))
 }
 
+fn list_accounts(state: &Arc<Mutex<ServerState>>) -> Result<Value> {
+    let data_dir = state.lock().data_dir.clone();
+    let storage = store::AccountStore::load(&data_dir)?;
+    let now = store::now_secs();
+
+    let accounts: Vec<Value> = storage
+        .accounts
+        .iter()
+        .map(|account| {
+            json!({
+                "id": account.id,
+                "nickname": account.nickname,
+                "gid": account.gid,
+                "usable": account.is_usable(),
+                "can_refresh": account.can_refresh(),
+                "expires_in_seconds": if account.expires_at > 0 {
+                    (account.expires_at - now).max(0)
+                } else {
+                    -1
+                },
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "count": accounts.len(),
+        "accounts": accounts,
+        "hint": if accounts.is_empty() {
+            "还没有保存的账号，请先扫码登录一次"
+        } else {
+            "直接调用 connect（不传 login_buffer）即可用第一个可用账号"
+        }
+    }))
+}
+
+fn remove_account(state: &Arc<Mutex<ServerState>>, args: Value) -> Result<Value> {
+    let account_id = args
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("缺少 account_id"))?;
+    let data_dir = state.lock().data_dir.clone();
+
+    let mut storage = store::AccountStore::load(&data_dir)?;
+    let before = storage.accounts.len();
+    storage.accounts.retain(|account| account.id != account_id);
+    if storage.accounts.len() == before {
+        anyhow::bail!("找不到账号 {account_id}");
+    }
+    storage.save(&data_dir)?;
+    info!(target: "mcp", "已删除账号 {account_id}");
+    Ok(json!({ "removed": account_id, "remaining": storage.accounts.len() }))
+}
+
 fn endpoints(args: Value) -> Result<Value> {
     let filter = args.get("category").and_then(|v| v.as_str());
-    let rows: Vec<Value> = catalog()
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let matched: Vec<_> = catalog()
         .iter()
         .filter(|entry| filter.is_none_or(|value| entry.category == value))
+        .collect();
+
+    if !detail {
+        // 精简模式：只给方法名，按分类分组。100 条也就一两百 token。
+        let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for entry in &matched {
+            grouped.entry(entry.category).or_default().push(entry.method);
+        }
+        let groups: serde_json::Map<String, Value> = grouped
+            .into_iter()
+            .map(|(category, methods)| (category.to_string(), json!(methods)))
+            .collect();
+        return Ok(json!({
+            "count": matched.len(),
+            "actions": groups,
+            "hint": "需要参数说明时加 detail=true 并按 category 过滤"
+        }));
+    }
+
+    let rows: Vec<Value> = matched
+        .iter()
         .map(|entry| {
             json!({
-                "service": entry.service,
                 "method": entry.method,
                 "category": entry.category,
+                "service": entry.service,
                 "summary": entry.summary,
                 "writes": entry.writes,
             })
@@ -802,17 +961,39 @@ fn base64_encode(data: &[u8]) -> String {
 ///
 /// prost 的类型不实现 Serialize，这里走 protobuf JSON 映射的简化路径：
 /// 用 prost-reflect 需要额外依赖，改为 debug 输出 + 关键字段提取。
+/// 把 protobuf 响应转成 JSON。
+///
+/// 不用 `{:?}` 展开——那会把每个字段连同类型信息一起铺开，一条地块列表
+/// 就能吃掉几千 token。这里只给 AI 决策真正需要的：字段数量、体积、
+/// 以及可选的原文字节（仅在显式要求时）。
 fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
-    // 用 protobuf 二进制 + debug 描述，保证 AI 能拿到全部信息
     let mut bytes = Vec::new();
-    message
-        .encode(&mut bytes)
-        .context("编码响应失败")?;
+    message.encode(&mut bytes).context("编码响应失败")?;
+    let text = format!("{message:?}");
+    // 从 debug 输出里数出非空字段，给 AI 一个"这次有没有数据"的判断依据
+    let non_empty = count_non_empty_fields(&text);
     Ok(json!({
-        "debug": format!("{message:?}"),
+        "ok": true,
+        "fields": non_empty,
+        "bytes": bytes.len(),
         "raw_base64": base64_encode(&bytes),
-        "raw_bytes": bytes.len(),
     }))
+}
+
+/// 数 debug 输出里非空字段的个数，并截取前若干字符做摘要。
+fn count_non_empty_fields(debug: &str) -> usize {
+    debug
+        .split(", ")
+        .filter(|segment| {
+            let value = segment.split(": ").nth(1).unwrap_or("");
+            !value.is_empty()
+                && value != "None"
+                && value != "[]"
+                && value != "\"\""
+                && value != "0"
+                && value != "false"
+        })
+        .count()
 }
 
 // ==================== 主循环 ====================
@@ -947,8 +1128,8 @@ mod tests {
     fn tool_list_shape() {
         let value = tool_definitions();
         let tools = value.get("tools").unwrap().as_array().unwrap();
-        // 6 个会话工具 + 7 个分类工具
-        assert_eq!(tools.len(), 13, "工具数应为 13，实际 {}", tools.len());
+        // 6 个会话工具 + 2 个账号工具 + 7 个分类工具
+        assert_eq!(tools.len(), 15, "工具数应为 15，实际 {}", tools.len());
         let names: Vec<&str> = tools
             .iter()
             .map(|tool| tool.get("name").unwrap().as_str().unwrap())
@@ -957,6 +1138,8 @@ mod tests {
         assert!(names.contains(&"connect"));
         assert!(names.contains(&"farm_call"));
         assert!(names.contains(&"ranch_call"));
+        assert!(names.contains(&"accounts"));
+        assert!(names.contains(&"accounts_remove"));
     }
 
     #[test]

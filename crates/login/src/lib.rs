@@ -904,6 +904,78 @@ impl LoginSession {
     }
 }
 
+/// 用 refresh token 续期，不依赖已存在的扫码会话。
+///
+/// 用于进程重启后恢复登录：只要 refresh token 还在，就不用重新扫码。
+pub async fn refresh_credentials(current: &Credentials) -> Result<Credentials> {
+    if current.refresh_token.is_empty() {
+        bail!("没有续期令牌，需要重新扫码");
+    }
+    let client = client()?;
+
+    let payload = serde_json::json!({
+        "userInfo": {
+            "openId": current.open_id,
+            "refreshToken": current.refresh_token,
+            "accessToken": current.access_token,
+            "loginType": if current.login_type.is_empty() { "WX" } else { &current.login_type },
+        }
+    })
+    .to_string();
+
+    let response = client
+        .post(WX_REFRESH_TOKEN_URL)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "openid={}; accesstoken={}; refreshtoken={}",
+                current.open_id, current.access_token, current.refresh_token
+            ),
+        )
+        .body(payload)
+        .send()
+        .await
+        .context("请求续期失败")?;
+
+    let status = response.status().as_u16();
+    let body = response.bytes().await?.to_vec();
+    if !(200..300).contains(&status) {
+        bail!("续期请求被拒绝（HTTP {status}）");
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).context("解析续期响应失败")?;
+    let code = parsed.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if code != 0 {
+        bail!("续期被拒绝（code={code}）");
+    }
+
+    let data = parsed.get("data").cloned().unwrap_or_default();
+    let mut updated = current.clone();
+    if let Some(token) = data.get("accessToken").and_then(|v| v.as_str()) {
+        updated.access_token = token.to_string();
+    }
+    if let Some(token) = data.get("refreshToken").and_then(|v| v.as_str()) {
+        updated.refresh_token = token.to_string();
+    }
+    if let Some(buffer) = data
+        .get("loginBuffer")
+        .or_else(|| data.get("login_buffer"))
+        .and_then(|v| v.as_str())
+    {
+        updated.login_buffer = buffer.to_string();
+    }
+    let expires_in = data
+        .get("expiresIn")
+        .or_else(|| data.get("expires_in"))
+        .and_then(|v| v.as_i64())
+        .filter(|value| *value > 0)
+        .unwrap_or(7200);
+    updated.expires_at = now_secs() + expires_in;
+    info!(target: "login", "登录凭证已续期");
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

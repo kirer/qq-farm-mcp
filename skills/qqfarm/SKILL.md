@@ -9,12 +9,22 @@ description: 操作 QQ 农场与牧场。用于查询地块、播种收获、浇
 
 ## 会话流程
 
+**第一次**（只需一次）：
+
 ```
 login_start  →  把图片给用户扫
 login_poll   →  轮询到 authorized
 login_confirm →  拿凭证
-connect      →  连网关，完成游戏登录
+connect      →  连网关，登录成功，凭证自动存盘
 ```
+
+**之后**：直接 `connect` 不带参数，会自动用已保存的账号，过期还会自动续期。
+
+```
+connect      →  直接进游戏
+```
+
+账号管理：`accounts` 查看已存账号，`accounts_remove` 删除。
 
 `status` 随时查状态。已连接时可直接用业务工具。
 
@@ -32,7 +42,13 @@ connect      →  连网关，完成游戏登录
 | `ranch_call` | 牧场详情、喂食、产出、收获、偷取、家园 |
 | `misc_call` | 图鉴、QQ会员、狗、收集、神秘商店、公告、红包 |
 
-`endpoints` 列出全部 100 个接口及其参数。
+## 查接口
+
+`endpoints` 默认只返回按分类分组的方法名（很省 token）。需要参数说明时：
+
+```
+endpoints { category: "farm", detail: true }
+```
 
 ## 常用组合
 

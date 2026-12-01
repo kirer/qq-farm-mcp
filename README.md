@@ -56,13 +56,25 @@ cargo test --workspace
 }
 ```
 
+## 账号持久化
+
+登录成功后凭证自动存到 `QQFARM_DATA_DIR/accounts.json`（权限 0600），
+进程重启不用重新扫码。
+
+- **自动续期**：凭证过期前会自动用续期令牌换新的，续期令牌是轮换的，
+  所以续期成功会先落盘再使用
+- **原子写**：先写临时文件再重命名，中途被杀不会留下半个文件
+- **多账号**：支持并存，`connect` 可指定 `account_id`
+- **兼容旧数据**：原项目把 gid、时间戳存成字符串，这里两种格式都接受
+
 ## 工具一览
 
 | 工具 | 用途 |
 |---|---|
 | `login_start` / `login_poll` / `login_confirm` | 扫码登录三步 |
 | `connect` | 换码 + 连网关 + 游戏登录 |
-| `status` / `endpoints` | 查状态 / 列 100 个接口 |
+| `status` / `endpoints` | 查状态 / 列 100 个接口（默认精简，detail 可查详情） |
+| `accounts` / `accounts_remove` | 管理已保存的账号 |
 | `farm_call` | 农场：地块、播种、收获、浇水、背包 |
 | `shop_call` | 商店、商城、月卡 |
 | `social_call` | 好友、串门、互动 |

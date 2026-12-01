@@ -1,0 +1,516 @@
+//! 账号持久化
+//!
+//! 凭证保存在 `data_dir/accounts.json`，扫一次码之后进程重启不用再扫。
+//!
+//! 几条设计约束，都是踩过坑总结的：
+//!
+//! 1. **原子写**：先写临时文件再 rename。直接覆写时进程被杀会留下半个文件，
+//!    整个账号库就废了。
+//! 2. **权限 0600**：文件里有 refresh token，等同于密码。
+//! 3. **续期令牌会轮换**：微信每次续期都返回新的 refresh token，旧的立即失效。
+//!    所以续期成功后必须**先落盘再使用**，否则中途崩溃就永久失去登录态。
+//! 4. **过期判断留余量**：提前 5 分钟视为过期，避免请求发出途中刚好过期。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info};
+
+use qqfarm_login::Credentials;
+
+/// 提前这么久就认为过期（秒）。
+const EXPIRY_MARGIN_SECONDS: i64 = 300;
+
+/// 一个账号的持久化记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Account {
+    /// 稳定标识：微信 openid 或 QQ 号。
+    pub id: String,
+    #[serde(default)]
+    pub nickname: String,
+    /// 游戏内 ID。原项目存的是字符串，这里两种都接受。
+    #[serde(default, deserialize_with = "de_i64_lenient")]
+    pub gid: i64,
+    /// 登录凭证（换码用）。
+    pub login_buffer: String,
+    #[serde(default)]
+    pub access_token: String,
+    /// 续期令牌。轮换后旧值立即失效。
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub login_type: String,
+    /// 凭证到期时间（Unix 秒）。
+    #[serde(default, deserialize_with = "de_i64_lenient")]
+    pub expires_at: i64,
+    /// 最后成功登录时间（Unix 秒）。
+    #[serde(default)]
+    pub last_login_at: i64,
+    /// 最后更新时间（Unix 秒）。
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl Account {
+    /// 是否还能直接用（未过期）。
+    pub fn is_usable(&self) -> bool {
+        if self.login_buffer.is_empty() {
+            return false;
+        }
+        if self.expires_at <= 0 {
+            // 不知道到期时间，按可用处理，失败再走续期
+            return true;
+        }
+        now_secs() + EXPIRY_MARGIN_SECONDS < self.expires_at
+    }
+
+    /// 能否续期。
+    pub fn can_refresh(&self) -> bool {
+        !self.refresh_token.is_empty() && !self.open_id().is_empty()
+    }
+
+    /// 微信 openid（QQ 渠道下为空）。
+    pub fn open_id(&self) -> &str {
+        if self.login_type == "QQ" {
+            ""
+        } else {
+            &self.id
+        }
+    }
+
+    /// 转成登录层凭证。
+    pub fn to_credentials(&self) -> Credentials {
+        Credentials {
+            open_id: self.open_id().to_string(),
+            login_buffer: self.login_buffer.clone(),
+            access_token: self.access_token.clone(),
+            refresh_token: self.refresh_token.clone(),
+            login_type: self.login_type.clone(),
+            expires_at: self.expires_at,
+            uin: if self.login_type == "QQ" {
+                self.id.clone()
+            } else {
+                String::new()
+            },
+            nickname: self.nickname.clone(),
+        }
+    }
+
+    /// 用登录层凭证更新自己。
+    pub fn apply_credentials(&mut self, credentials: &Credentials) {
+        if !credentials.login_buffer.is_empty() {
+            self.login_buffer = credentials.login_buffer.clone();
+        }
+        if !credentials.access_token.is_empty() {
+            self.access_token = credentials.access_token.clone();
+        }
+        // 续期令牌轮换：非空才覆盖，避免空值把有效令牌冲掉
+        if !credentials.refresh_token.is_empty() {
+            self.refresh_token = credentials.refresh_token.clone();
+        }
+        if !credentials.login_type.is_empty() {
+            self.login_type = credentials.login_type.clone();
+        }
+        if credentials.expires_at > 0 {
+            self.expires_at = credentials.expires_at;
+        }
+        if !credentials.nickname.is_empty() {
+            self.nickname = credentials.nickname.clone();
+        }
+        self.updated_at = now_secs();
+    }
+}
+
+/// 账号库。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountStore {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+}
+
+impl AccountStore {
+    /// 从磁盘读取。文件不存在时返回空库。
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = store_path(data_dir);
+        if !path.exists() {
+            return Ok(Self {
+                version: 1,
+                accounts: Vec::new(),
+            });
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取账号库失败: {}", path.display()))?;
+        if text.trim().is_empty() {
+            return Ok(Self {
+                version: 1,
+                accounts: Vec::new(),
+            });
+        }
+        let mut store: Self = serde_json::from_str(&text)
+            .with_context(|| format!("解析账号库失败（文件可能损坏）: {}", path.display()))?;
+        if store.version == 0 {
+            store.version = 1;
+        }
+        debug!(target: "store", "已加载 {} 个账号", store.accounts.len());
+        Ok(store)
+    }
+
+    /// 原子写入磁盘，权限 0600。
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+        let path = store_path(data_dir);
+        let temp = path.with_extension("json.tmp");
+
+        let text = serde_json::to_string_pretty(self).context("序列化账号库失败")?;
+        std::fs::write(&temp, text)
+            .with_context(|| format!("写入临时文件失败: {}", temp.display()))?;
+        set_private_permissions(&temp)?;
+
+        // rename 在同一文件系统上是原子的
+        std::fs::rename(&temp, &path)
+            .with_context(|| format!("替换账号库失败: {}", path.display()))?;
+        debug!(target: "store", "账号库已保存: {}", path.display());
+        Ok(())
+    }
+
+    /// 按 id 查找。
+    pub fn find(&self, id: &str) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.id == id)
+    }
+
+    /// 取第一个可用账号。
+    pub fn first_usable(&self) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.is_usable())
+    }
+
+    /// 取第一个能续期的账号。
+    pub fn first_refreshable(&self) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.can_refresh())
+    }
+
+    /// 插入或更新，返回是否是新增。
+    pub fn upsert(&mut self, account: Account) -> bool {
+        match self
+            .accounts
+            .iter_mut()
+            .find(|existing| existing.id == account.id)
+        {
+            Some(existing) => {
+                *existing = account;
+                false
+            }
+            None => {
+                self.accounts.push(account);
+                true
+            }
+        }
+    }
+
+    /// 从登录层凭证构造账号记录。
+    pub fn account_from_credentials(credentials: &Credentials, gid: i64) -> Account {
+        let id = if credentials.login_type == "QQ" && !credentials.uin.is_empty() {
+            credentials.uin.clone()
+        } else {
+            credentials.open_id.clone()
+        };
+        let now = now_secs();
+        Account {
+            id,
+            nickname: credentials.nickname.clone(),
+            gid,
+            login_buffer: credentials.login_buffer.clone(),
+            access_token: credentials.access_token.clone(),
+            refresh_token: credentials.refresh_token.clone(),
+            login_type: credentials.login_type.clone(),
+            expires_at: credentials.expires_at,
+            last_login_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// 宽松地把数字或数字字符串读成 i64。
+///
+/// 原项目把 gid、时间戳存成字符串，直接按 i64 读会解析失败。
+fn de_i64_lenient<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64))
+            .ok_or_else(|| D::Error::custom("数字超出范围")),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed
+                .parse::<i64>()
+                .or_else(|_| trimmed.parse::<f64>().map(|value| value as i64))
+                .map_err(|_| D::Error::custom(format!("无法解析为数字: {trimmed}")))
+        }
+        serde_json::Value::Null => Ok(0),
+        other => Err(D::Error::custom(format!("期望数字，实际是 {other}"))),
+    }
+}
+
+/// 账号库文件路径。
+pub fn store_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("accounts.json")
+}
+
+/// 限制为仅本人可读写。
+fn set_private_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, permissions)
+            .with_context(|| format!("设置文件权限失败: {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// 拿一个可用的登录凭证：优先用现有凭证，过期就续期。
+///
+/// 续期成功会**先落盘再返回**，因为 refresh token 是轮换的，
+/// 中途崩溃会永久失去登录态。
+pub async fn ensure_credentials(
+    data_dir: &Path,
+    preferred_id: Option<&str>,
+) -> Result<(Account, bool)> {
+    let mut store = AccountStore::load(data_dir)?;
+    if store.accounts.is_empty() {
+        anyhow::bail!("还没有任何已保存的账号，请先扫码登录");
+    }
+
+    let target_id = match preferred_id {
+        Some(id) => {
+            if store.find(id).is_none() {
+                anyhow::bail!("找不到账号 {id}");
+            }
+            id.to_string()
+        }
+        None => {
+            // 优先未过期的，其次能续期的
+            let account = store
+                .first_usable()
+                .or_else(|| store.first_refreshable())
+                .ok_or_else(|| anyhow::anyhow!("没有可用账号，需要重新扫码"))?;
+            account.id.clone()
+        }
+    };
+
+    let account = store
+        .find(&target_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("找不到账号 {target_id}"))?;
+
+    if account.is_usable() {
+        debug!(target: "store", "账号 {} 凭证仍有效，直接使用", target_id);
+        return Ok((account, false));
+    }
+
+    if !account.can_refresh() {
+        anyhow::bail!("账号 {target_id} 已过期且无法续期，需要重新扫码");
+    }
+
+    info!(target: "store", "账号 {} 凭证已过期，正在续期...", target_id);
+    let refreshed = qqfarm_login::refresh_credentials(&account.to_credentials()).await?;
+
+    let mut updated = account;
+    updated.apply_credentials(&refreshed);
+    // 先落盘再返回：refresh token 已轮换，不能丢
+    store.upsert(updated.clone());
+    store.save(data_dir)?;
+    info!(target: "store", "账号 {} 续期完成并已保存", target_id);
+    Ok((updated, true))
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_account(id: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            nickname: "测试".to_string(),
+            gid: 100,
+            login_buffer: "buffer".to_string(),
+            access_token: "access".to_string(),
+            refresh_token: "refresh".to_string(),
+            login_type: "WX".to_string(),
+            expires_at: now_secs() + 3600,
+            last_login_at: now_secs(),
+            updated_at: now_secs(),
+        }
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::load(dir.path()).unwrap();
+        assert!(store.accounts.is_empty());
+
+        store.upsert(sample_account("openid-1"));
+        store.upsert(sample_account("openid-2"));
+        store.save(dir.path()).unwrap();
+
+        let loaded = AccountStore::load(dir.path()).unwrap();
+        assert_eq!(loaded.accounts.len(), 2);
+        assert_eq!(loaded.find("openid-1").unwrap().nickname, "测试");
+    }
+
+    #[test]
+    fn upsert_replaces_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::load(dir.path()).unwrap();
+        assert!(store.upsert(sample_account("a")));
+        assert!(!store.upsert(sample_account("a")), "第二次应为更新");
+        assert_eq!(store.accounts.len(), 1);
+    }
+
+    #[test]
+    fn expired_detection() {
+        let mut account = sample_account("x");
+        assert!(account.is_usable());
+
+        account.expires_at = now_secs() + 60; // 剩 1 分钟，在余量内
+        assert!(!account.is_usable(), "提前 5 分钟应视为过期");
+
+        account.expires_at = now_secs() - 100;
+        assert!(!account.is_usable());
+
+        account.expires_at = 0; // 未知
+        assert!(account.is_usable(), "未知到期时间按可用处理");
+    }
+
+    #[test]
+    fn refresh_requires_token() {
+        let mut account = sample_account("x");
+        assert!(account.can_refresh());
+        account.refresh_token.clear();
+        assert!(!account.can_refresh());
+    }
+
+    #[test]
+    fn credentials_roundtrip() {
+        let account = sample_account("openid-x");
+        let credentials = account.to_credentials();
+        assert_eq!(credentials.open_id, "openid-x");
+        assert_eq!(credentials.login_buffer, "buffer");
+
+        let mut target = sample_account("openid-x");
+        let mut updated = credentials.clone();
+        updated.login_buffer = "new-buffer".to_string();
+        updated.refresh_token = "new-refresh".to_string();
+        target.apply_credentials(&updated);
+        assert_eq!(target.login_buffer, "new-buffer");
+        assert_eq!(target.refresh_token, "new-refresh");
+    }
+
+    #[test]
+    fn empty_refresh_token_does_not_overwrite() {
+        let mut account = sample_account("x");
+        let mut credentials = account.to_credentials();
+        credentials.refresh_token = String::new(); // 续期响应没带新令牌
+        account.apply_credentials(&credentials);
+        assert_eq!(account.refresh_token, "refresh", "空令牌不应覆盖原值");
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::load(dir.path()).unwrap();
+        store.upsert(sample_account("a"));
+        store.save(dir.path()).unwrap();
+
+        let temp = store_path(dir.path()).with_extension("json.tmp");
+        assert!(!temp.exists(), "临时文件应已重命名");
+        assert!(store_path(dir.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AccountStore::load(dir.path()).unwrap();
+        store.upsert(sample_account("a"));
+        store.save(dir.path()).unwrap();
+
+        let mode = std::fs::metadata(store_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "含令牌的文件必须仅本人可读");
+    }
+
+    #[test]
+    fn accepts_string_encoded_numbers() {
+        // 原项目把 gid / 时间戳存成字符串，必须能读进来
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = r#"{
+          "version": 1,
+          "accounts": [{
+            "id": "openid-legacy",
+            "nickname": "老账号",
+            "gid": "1218430980",
+            "login_buffer": "buf",
+            "expires_at": "1796113545"
+          }]
+        }"#;
+        std::fs::write(store_path(dir.path()), legacy).unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        let account = store.find("openid-legacy").unwrap();
+        assert_eq!(account.gid, 1218430980);
+        assert_eq!(account.expires_at, 1796113545);
+    }
+
+    #[test]
+    fn tolerates_missing_optional_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let minimal = r#"{"accounts":[{"id":"x","login_buffer":"buf"}]}"#;
+        std::fs::write(store_path(dir.path()), minimal).unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        let account = store.find("x").unwrap();
+        assert_eq!(account.gid, 0);
+        assert_eq!(account.expires_at, 0);
+        assert!(account.is_usable(), "未知到期时间按可用处理");
+    }
+
+    #[test]
+    fn corrupt_file_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(store_path(dir.path()), "{ 这不是 json").unwrap();
+        assert!(AccountStore::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn empty_file_is_treated_as_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(store_path(dir.path()), "  \n").unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        assert!(store.accounts.is_empty());
+    }
+}
