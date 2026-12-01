@@ -973,6 +973,24 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_covers_all_catalog_actions() {
+        // 静态检查：dispatch 的 (category, action) 分支必须覆盖 catalog 每一条。
+        let source = include_str!("main.rs");
+        let mut missing = Vec::new();
+        for entry in catalog() {
+            let needle = format!("(\"{}\", \"{}\")", entry.category, entry.method);
+            if !source.contains(&needle) {
+                missing.push(format!("{}.{}", entry.category, entry.method));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "dispatch 缺少以下接口的分支: {:?}",
+            missing
+        );
+    }
+
+    #[test]
     fn category_enums_match_catalog() {
         let value = tool_definitions();
         let tools = value.get("tools").unwrap().as_array().unwrap();

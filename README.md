@@ -1,25 +1,35 @@
 # QQ 农场 Rust 重写
 
-纯 Rust 实现，替代原 Node.js 版本。只保留核心能力：扫码登录 + 全部游戏接口 + MCP 服务。
+纯 Rust 实现，替代原 Node.js 版本。保留扫码登录、全部游戏接口，做成 MCP server + skills。
 
 ## 结构
 
 ```
 crates/
-  proto/    协议层：28 个 proto 文件 + 牧场内联协议，419 个消息类型
-  tsdk/     官方 WASM 运行时：请求体加解密、反作弊上报
-  gateway/  WebSocket 网关：GateMessage 编解码、序号管理、响应配对
-  login/    扫码登录：微信扫码 + QQ 网页扫码
+  proto/    协议层：28 个 proto + 牧场内联协议（从 JS 提取），约 520 个消息类型
+  tsdk/     官方 WASM 运行时：请求体加解密、反作弊（wasmtime 承载）
+  gateway/  WebSocket 网关：GateMessage 编解码、序号管理、Ping/Pong 保活
+  login/    扫码登录：微信扫码 + QQ 网页扫码 + MMTLS 原生换码
   api/      游戏接口：30 个服务共 100 个方法
-  mcp/      MCP server：把接口暴露给 AI 调用
+  mcp/      MCP server（stdio JSON-RPC），13 个工具
+skills/
+  qqfarm/   技能文档
 ```
 
-## 关键事实
+## 三个关键技术点
 
-- 网关地址：`wss://gate-obt.nqf.qq.com/prod/ws`
-- 请求体必须经官方 `tsdk.wasm` 加密，明文会被服务器断开
-- WASM 有固定 SHA-256，加载前校验
-- 序号只在真正发出请求时递增，否则响应配不上号
+**1. 请求体必须经官方 WASM 加密**
+服务器只认官方 `tsdk.wasm` 加密过的 body，明文会被断开。WASM 有固定 SHA-256，
+加载前校验。加密结果与官方客户端逐字节一致。
+
+**2. 微信扫码后要换码**
+`loginBuffer` 不能直接进网关，必须走一遍微信的 MMTLS 原生协议
+（TLS1.3 握手 + HybridEcdh + ManualAuth + PSK early data）换出短时效 `code`，
+这个 code 才拼进网关 URL。整套协议在 `crates/login/src/mmtls.rs` 手写实现。
+
+**3. 网关 URL 参数不能少**
+`wss://gate-obt.nqf.qq.com/prod/ws?platform=qq&os=iOS&ver=<版本>&code=<码>&openID=`
+缺 `ver` 会被服务器判定"客户端版本过低"直接踢下线（KickoutNotify reason=10）。
 
 ## 构建
 
@@ -27,3 +37,36 @@ crates/
 cargo build --release
 cargo test --workspace
 ```
+
+## 作为 MCP server 使用
+
+构建后配置到 MCP 客户端（stdio）：
+
+```json
+{
+  "mcpServers": {
+    "qqfarm": {
+      "command": "/绝对路径/rust/target/release/qqfarm-mcp",
+      "env": {
+        "QQFARM_TSDK_WASM": "/绝对路径/rust/crates/tsdk/assets/tsdk.wasm",
+        "QQFARM_DATA_DIR": "~/.qqfarm"
+      }
+    }
+  }
+}
+```
+
+## 工具一览
+
+| 工具 | 用途 |
+|---|---|
+| `login_start` / `login_poll` / `login_confirm` | 扫码登录三步 |
+| `connect` | 换码 + 连网关 + 游戏登录 |
+| `status` / `endpoints` | 查状态 / 列 100 个接口 |
+| `farm_call` | 农场：地块、播种、收获、浇水、背包 |
+| `shop_call` | 商店、商城、月卡 |
+| `social_call` | 好友、串门、互动 |
+| `task_call` | 任务、邮件、生涯 |
+| `activity_call` | 活动、赛季、节气、分享 |
+| `ranch_call` | 牧场、喂食、产出、家园 |
+| `misc_call` | 图鉴、会员、狗、神秘商店、红包 |
