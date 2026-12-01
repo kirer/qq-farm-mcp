@@ -81,10 +81,34 @@ impl ScanState {
 /// 二维码。
 #[derive(Debug, Clone)]
 pub struct QrCode {
-    /// PNG 图片字节。
-    pub png: Vec<u8>,
+    /// 图片字节。微信返回 JPEG，QQ 返回 PNG，用 `image_format` 区分。
+    pub image: Vec<u8>,
     /// 二维码内容（部分渠道可拿到）。
     pub content: String,
+}
+
+impl QrCode {
+    /// 按魔数识别图片格式。
+    pub fn image_format(&self) -> &'static str {
+        match self.image.as_slice() {
+            [0xFF, 0xD8, ..] => "jpeg",
+            [0x89, b'P', b'N', b'G', ..] => "png",
+            [b'G', b'I', b'F', ..] => "gif",
+            [b'R', b'I', b'F', b'F', ..] => "webp",
+            _ => "unknown",
+        }
+    }
+
+    /// 对应的 MIME 类型。
+    pub fn mime_type(&self) -> &'static str {
+        match self.image_format() {
+            "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "application/octet-stream",
+        }
+    }
 }
 
 /// 登录凭证。
@@ -309,7 +333,7 @@ impl WechatLogin {
         Ok((
             session,
             QrCode {
-                png,
+                image: png,
                 content: image_url,
             },
         ))
@@ -671,7 +695,7 @@ impl QqLogin {
                 qrsig,
             },
             QrCode {
-                png,
+                image: png,
                 content: url,
             },
         ))
@@ -807,7 +831,7 @@ fn extract_query_param(text: &str, key: &str) -> Option<String> {
     (!value.is_empty()).then(|| urlencoding::decode(value).map(|v| v.to_string()).unwrap_or_else(|_| value.to_string()))
 }
 
-/// 把二维码内容渲染成 PNG（部分渠道只给文本）。
+/// 把二维码内容本地渲染成 PNG（部分渠道只给文本）。
 pub fn render_qr_png(content: &str, size: u32) -> Result<Vec<u8>> {
     use image::{ImageBuffer, Luma};
     let code = qrcode::QrCode::new(content.as_bytes()).context("生成二维码失败")?;
