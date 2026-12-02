@@ -1843,6 +1843,7 @@ dependencies = [
  "qqfarm-login",
  "qqfarm-proto",
  "qqfarm-tsdk",
+ "qrcode",
  "rand 0.8.8",
  "reqwest",
  "serde",

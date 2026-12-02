@@ -33,16 +33,17 @@ pub async fn activity_operate(
     client: &GameClient,
     request: activitypb::OperateRequest,
 ) -> Result<activitypb::OperateReply> {
-    client
-        .call(service::ACTIVITY, "Operate", &request)
-        .await
+    client.call(service::ACTIVITY, "Operate", &request).await
 }
 
 // ==================== 赛季 ====================
 
 /// 查赛季信息。该服务无 proto 定义，直接返回原始字节。
 pub async fn season_info(client: &GameClient) -> Result<Vec<u8>> {
-    let reply = client.gateway().call(service::SEASON, "GetSeasonInfo", &[]).await?;
+    let reply = client
+        .gateway()
+        .call(service::SEASON, "GetSeasonInfo", &[])
+        .await?;
     Ok(reply.body)
 }
 
@@ -70,7 +71,7 @@ pub async fn solar_terms(client: &GameClient) -> Result<Vec<u8>> {
 pub async fn claim_solar_terms(client: &GameClient, term_id: u32) -> Result<Vec<u8>> {
     // 手工编码 protobuf：字段 1，varint 类型
     let mut body = Vec::with_capacity(8);
-    body.push((1 << 3) | 0);
+    body.push(1 << 3);
     let mut value = term_id;
     loop {
         let mut byte = (value & 0x7f) as u8;
@@ -131,9 +132,7 @@ pub async fn claim_solar_season(
 
 /// 查是否可分享。
 pub async fn check_can_share(client: &GameClient) -> Result<sharepb::CheckCanShareReply> {
-    client
-        .call_empty(service::SHARE, "CheckCanShare")
-        .await
+    client.call_empty(service::SHARE, "CheckCanShare").await
 }
 
 /// 上报分享完成。
@@ -143,7 +142,5 @@ pub async fn report_share(client: &GameClient) -> Result<sharepb::ReportShareRep
 
 /// 领分享奖励。
 pub async fn claim_share_reward(client: &GameClient) -> Result<sharepb::ClaimShareRewardReply> {
-    client
-        .call_empty(service::SHARE, "ClaimShareReward")
-        .await
+    client.call_empty(service::SHARE, "ClaimShareReward").await
 }

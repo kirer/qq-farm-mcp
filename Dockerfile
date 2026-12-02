@@ -42,8 +42,8 @@ VOLUME ["/data"]
 EXPOSE 9527
 
 # 数据目录必须持久化，否则重启要重新扫码。
-# 健康检查直接探控制端口，不依赖 curl（运行镜像里没装）。
+# Debian dash 不支持 /dev/tcp，使用 Bash 实现健康检查。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["/bin/sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/9527 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -1 <&3 | grep -q 200"]
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9527 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && IFS= read -r status <&3 && [[ \"$status\" == *' 200 '* ]] "]
 
 CMD ["/usr/local/bin/qqfarm-daemon"]

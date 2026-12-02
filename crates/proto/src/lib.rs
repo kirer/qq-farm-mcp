@@ -26,7 +26,10 @@ pub mod gamepb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.activitypb.rs"));
 
         pub mod sweetpotato {
-            include!(concat!(env!("OUT_DIR"), "/gamepb.activitypb.sweetpotato.rs"));
+            include!(concat!(
+                env!("OUT_DIR"),
+                "/gamepb.activitypb.sweetpotato.rs"
+            ));
         }
     }
 

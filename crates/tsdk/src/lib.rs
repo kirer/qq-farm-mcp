@@ -25,7 +25,8 @@ use wasmtime::{Caller, Engine, Extern, Instance, Linker, Memory, Module, Store};
 pub const OFFICIAL_VERSION: &str = "v3.9.0.1787057219";
 
 /// 官方 v3.9.0 WASM 的 SHA-256。
-pub const OFFICIAL_SHA256: &str = "98cc5301cff10f5b87a014d0a4af92630e4a6e91292cc7de5eb86422275f0070";
+pub const OFFICIAL_SHA256: &str =
+    "98cc5301cff10f5b87a014d0a4af92630e4a6e91292cc7de5eb86422275f0070";
 
 /// QQ 农场小程序 AppID。
 pub const DEFAULT_APP_ID: &str = "1112386029";
@@ -219,7 +220,12 @@ fn read_c_string(caller: &mut Caller<'_, HostState>, ptr: i32) -> Option<String>
     String::from_utf8(rest[..end].to_vec()).ok()
 }
 
-fn write_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, value: &[u8], capacity: usize) -> bool {
+fn write_bytes(
+    caller: &mut Caller<'_, HostState>,
+    ptr: i32,
+    value: &[u8],
+    capacity: usize,
+) -> bool {
     if value.len() > capacity {
         return false;
     }
@@ -242,7 +248,12 @@ fn write_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, value: &[u8], capac
 }
 
 /// 写入 C 字符串（含结尾 0），返回是否成功。对应 JS 的 `writeCString`。
-fn write_c_string(caller: &mut Caller<'_, HostState>, value: &str, ptr: i32, capacity: usize) -> bool {
+fn write_c_string(
+    caller: &mut Caller<'_, HostState>,
+    value: &str,
+    ptr: i32,
+    capacity: usize,
+) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() + 1 > capacity {
         return false;
@@ -250,7 +261,12 @@ fn write_c_string(caller: &mut Caller<'_, HostState>, value: &str, ptr: i32, cap
     if !write_bytes(caller, ptr, bytes, capacity) {
         return false;
     }
-    write_bytes(caller, ptr + bytes.len() as i32, &[0], capacity - bytes.len())
+    write_bytes(
+        caller,
+        ptr + bytes.len() as i32,
+        &[0],
+        capacity - bytes.len(),
+    )
 }
 
 /// TSDK 运行时封装。
@@ -706,10 +722,7 @@ impl TsdkRuntime {
             data[offset..offset + 4].copy_from_slice(&ptr.to_le_bytes());
         }
 
-        let result = check.call(
-            &mut self.store,
-            (table, functions.len() as i32, kind),
-        );
+        let result = check.call(&mut self.store, (table, functions.len() as i32, kind));
         for ptr in pointers {
             self.free(ptr);
         }
@@ -747,8 +760,14 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap(
         "a",
         "a",
-        |mut caller: Caller<'_, HostState>, expr: i32, file: i32, line: i32, func: i32| -> Result<()> {
-            let expression = read_c_string(&mut caller, expr).unwrap_or_else(|| "<unreadable>".into());
+        |mut caller: Caller<'_, HostState>,
+         expr: i32,
+         file: i32,
+         line: i32,
+         func: i32|
+         -> Result<()> {
+            let expression =
+                read_c_string(&mut caller, expr).unwrap_or_else(|| "<unreadable>".into());
             let file_name = if file != 0 {
                 read_c_string(&mut caller, file).unwrap_or_else(|| "<unknown>".into())
             } else {
@@ -779,7 +798,9 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
             let path = match caller.data().resolve_data_path(&name) {
                 Ok(path) => path,
                 Err(error) => {
-                    caller.data().warn_once("file-write", format!("TSDK 写文件被拒: {error}"));
+                    caller
+                        .data()
+                        .warn_once("file-write", format!("TSDK 写文件被拒: {error}"));
                     return 0;
                 }
             };
@@ -831,9 +852,10 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
         "a",
         "e",
         |caller: Caller<'_, HostState>, _ptr: i32| -> i32 {
-            caller
-                .data()
-                .warn_once("acevm", "TSDK 的 JS 完整性 VM 在 Rust 宿主中不可用，已按官方降级路径返回空结果");
+            caller.data().warn_once(
+                "acevm",
+                "TSDK 的 JS 完整性 VM 在 Rust 宿主中不可用，已按官方降级路径返回空结果",
+            );
             0
         },
     )?;
@@ -878,12 +900,7 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap(
         "a",
         "h",
-        |mut caller: Caller<'_, HostState>,
-         clock_id: i32,
-         low: i32,
-         high: i32,
-         out: i32|
-         -> i32 {
+        |mut caller: Caller<'_, HostState>, clock_id: i32, low: i32, high: i32, out: i32| -> i32 {
             let _ = (low, high);
             if !(0..=3).contains(&clock_id) {
                 return 28;
@@ -921,7 +938,11 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
         "a",
         "i",
         |mut caller: Caller<'_, HostState>, ptr: i32, capacity: i32| -> i32 {
-            let value = format!("{}{}", caller.data().data_dir.display(), std::path::MAIN_SEPARATOR);
+            let value = format!(
+                "{}{}",
+                caller.data().data_dir.display(),
+                std::path::MAIN_SEPARATOR
+            );
             if write_c_string(&mut caller, &value, ptr, capacity.max(0) as usize) {
                 ptr
             } else {
@@ -1043,7 +1064,9 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            typed.call(&mut caller, (mode, size, modified, modified)).unwrap_or(0)
+            typed
+                .call(&mut caller, (mode, size, modified, modified))
+                .unwrap_or(0)
         },
     )?;
 

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use qqfarm_login::Credentials;
 
@@ -67,12 +67,14 @@ impl Account {
 
     /// 能否续期。
     pub fn can_refresh(&self) -> bool {
-        !self.refresh_token.is_empty() && !self.open_id().is_empty()
+        !self.login_type.eq_ignore_ascii_case("QQ")
+            && !self.refresh_token.is_empty()
+            && !self.open_id().is_empty()
     }
 
     /// 微信 openid（QQ 渠道下为空）。
     pub fn open_id(&self) -> &str {
-        if self.login_type == "QQ" {
+        if self.login_type.eq_ignore_ascii_case("QQ") {
             ""
         } else {
             &self.id
@@ -88,7 +90,7 @@ impl Account {
             refresh_token: self.refresh_token.clone(),
             login_type: self.login_type.clone(),
             expires_at: self.expires_at,
-            uin: if self.login_type == "QQ" {
+            uin: if self.login_type.eq_ignore_ascii_case("QQ") {
                 self.id.clone()
             } else {
                 String::new()
@@ -211,14 +213,20 @@ impl AccountStore {
     }
 
     /// 从登录层凭证构造账号记录。
-    pub fn account_from_credentials(credentials: &Credentials, gid: i64) -> Account {
-        let id = if credentials.login_type == "QQ" && !credentials.uin.is_empty() {
-            credentials.uin.clone()
+    pub fn account_from_credentials(credentials: &Credentials, gid: i64) -> Result<Account> {
+        let id = if credentials.login_type.eq_ignore_ascii_case("QQ") {
+            if credentials.uin.trim().is_empty() {
+                anyhow::bail!("QQ 登录响应缺少稳定账号 UIN，未保存凭证");
+            }
+            credentials.uin.trim().to_string()
         } else {
-            credentials.open_id.clone()
+            if credentials.open_id.trim().is_empty() {
+                anyhow::bail!("微信登录响应缺少 openid，未保存凭证");
+            }
+            credentials.open_id.trim().to_string()
         };
         let now = now_secs();
-        Account {
+        Ok(Account {
             id,
             nickname: credentials.nickname.clone(),
             gid,
@@ -229,7 +237,7 @@ impl AccountStore {
             expires_at: credentials.expires_at,
             last_login_at: now,
             updated_at: now,
-        }
+        })
     }
 }
 
@@ -294,16 +302,35 @@ pub async fn ensure_credentials(
         return Ok((account, false));
     }
 
+    // QQ 渠道的登录码是短时凭证，没有 refresh token，`can_refresh()` 恒为 false。
+    // 先单独给出可操作的提示，再走通用的"无法续期"分支。
+    if account.login_type.eq_ignore_ascii_case("QQ") {
+        anyhow::bail!("QQ 登录码为短时凭证且不支持自动续期，请重新扫码登录");
+    }
+
     if !account.can_refresh() {
         anyhow::bail!("账号 {target_id} 已过期且无法续期，需要重新扫码");
     }
 
     info!(target: "store", "账号 {} 凭证已过期，正在续期...", target_id);
-    let refreshed = qqfarm_login::refresh_credentials(&account.to_credentials()).await?;
+    let refreshed = qqfarm_login::refresh_access_credentials(&account.to_credentials()).await?;
 
     let mut updated = account;
     updated.apply_credentials(&refreshed);
-    // 先落盘再返回：refresh token 已轮换，不能丢
+    // Access/refresh token 会轮换，先持久化，防止 buffer 请求失败后丢失新 refresh token。
+    store.upsert(updated.clone());
+    store.save(data_dir)?;
+
+    let mut refreshed = updated.to_credentials();
+    match qqfarm_login::refresh_login_buffer(&refreshed).await {
+        Ok(buffer) => refreshed.login_buffer = buffer,
+        Err(error) => {
+            // 已轮换的 token 已落盘；失败时保留旧 buffer，避免丢弃尚可能有效的凭证。
+            warn!(target: "store", "账号 {} 刷新 loginBuffer 失败，保留旧凭证: {error:#}", target_id);
+            return Err(error).context("刷新 loginBuffer 失败（新 token 已安全保存）");
+        }
+    }
+    updated.apply_credentials(&refreshed);
     store.upsert(updated.clone());
     store.save(data_dir)?;
     info!(target: "store", "账号 {} 续期完成并已保存", target_id);
@@ -437,7 +464,6 @@ mod tests {
         assert_eq!(mode, 0o600, "含令牌的文件必须仅本人可读");
     }
 
-
     #[test]
     fn tolerates_missing_optional_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -449,8 +475,6 @@ mod tests {
         assert_eq!(account.expires_at, 0);
         assert!(account.is_usable(), "未知到期时间按可用处理");
     }
-
-
 
     #[test]
     fn corrupt_file_reports_error() {

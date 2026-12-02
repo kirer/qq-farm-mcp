@@ -50,18 +50,41 @@ impl Manager {
         &self.data_dir
     }
 
+    fn reap_closed_sessions(&self) {
+        let closed_ids: Vec<String> = self
+            .sessions
+            .lock()
+            .iter()
+            .filter(|(_, session)| !session.client.gateway().is_alive())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if closed_ids.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.lock();
+        for id in closed_ids {
+            if let Some(session) = sessions.remove(&id) {
+                warn!(target: "manager", "账号 {id} 网关已断开，从在线会话移除（可调用 connect 重连）");
+                session.keepalive.stop();
+            }
+        }
+    }
+
     /// 当前在线账号 ID。
     pub fn online_ids(&self) -> Vec<String> {
+        self.reap_closed_sessions();
         self.sessions.lock().keys().cloned().collect()
     }
 
     /// 取指定账号的会话。
     pub fn session(&self, account_id: &str) -> Option<Arc<Session>> {
+        self.reap_closed_sessions();
         self.sessions.lock().get(account_id).cloned()
     }
 
     /// 取第一个在线账号（单账号场景用）。
     pub fn first_session(&self) -> Option<Arc<Session>> {
+        self.reap_closed_sessions();
         self.sessions.lock().values().next().cloned()
     }
 
@@ -70,7 +93,8 @@ impl Manager {
     /// 已经在线时直接返回现有会话，不重复连接——重复连会把旧连接顶掉，
     /// 反而导致心跳中断。
     pub async fn connect(&self, account_id: Option<&str>) -> Result<Arc<Session>> {
-        // 已在线就直接复用
+        // 已在线且网关仍可用时直接复用；失效会话先移除，再允许显式重连。
+        self.reap_closed_sessions();
         {
             let sessions = self.sessions.lock();
             if let Some(id) = account_id {
@@ -94,12 +118,15 @@ impl Manager {
         let account_id = account.id.clone();
         info!(target: "manager", "正在连接账号 {account_id}...");
 
-        // 1. 换码
-        let farm_code =
+        // 微信 loginBuffer 必须通过 MMTLS 换码；QQ 小程序授权已经给出游戏 code。
+        let code = if account.login_type.eq_ignore_ascii_case("QQ") {
+            account.login_buffer.clone()
+        } else {
             qqfarm_login::mmtls::issue_farm_code(&account.login_buffer, qqfarm_login::FARM_APP_ID)
                 .await
-                .context("换取游戏 code 失败（凭证可能已过期，需重新扫码）")?;
-        let code = farm_code.code;
+                .context("换取游戏 code 失败（凭证可能已过期，需重新扫码）")?
+                .code
+        };
 
         // 2. TSDK 运行时（每个账号独立数据目录，避免互相干扰）
         let tsdk_dir = self.data_dir.join("tsdk").join(sanitize(&account_id));
@@ -113,14 +140,19 @@ impl Manager {
         let tsdk = Arc::new(Mutex::new(tsdk));
         let open_id = account.open_id().to_string();
         if !open_id.is_empty() {
-            let _ = tsdk.lock().bind_user(&open_id);
+            // TSDK 身份绑定失败会让后续加密/ACE 数据全部不可用，不能静默忽略。
+            tsdk.lock()
+                .bind_user(&open_id)
+                .context("绑定 TSDK 用户身份失败")?;
         }
 
         // 3. 连网关
+        // openID 与 Node 实现保持一致：URL 上始终留空（core/src/utils/network.js:993），
+        // 身份由 code 与后续 TSDK 绑定确定。传非空 openID 会偏离已验证的线上行为。
         let gateway = Gateway::connect(
             GatewayConfig {
                 code: code.clone(),
-                open_id: open_id.clone(),
+                open_id: String::new(),
                 ..Default::default()
             },
             tsdk,
@@ -130,15 +162,20 @@ impl Manager {
 
         // 4. 游戏登录
         let client = GameClient::new(gateway, DeviceProfile::default());
-        let user = qqfarm_api::farm::login(&client, &code).await?;
-        if !user.open_id.is_empty() {
-            let _ = client.tsdk().lock().bind_user(&user.open_id);
-        }
+        let user = qqfarm_api::farm::login(&client).await?;
 
         // 5. 启动保活（心跳 + 反作弊）
+        //
+        // 只启动一次：`Keepalive::spawn` 内部会立即跑第一轮 ACE，那一帧会消耗
+        // TSDK 初始化 token（Node 里同样是一次 startAceService，network.js:865）。
+        // 再手动补一轮会和后台循环并发抢同一份待上报数据。
         let keepalive = Keepalive::spawn(client.clone());
-        if let Err(error) = crate::keepalive::ace_once_public(&client).await {
-            warn!(target: "manager", "账号 {account_id} 首轮反作弊上报失败: {error}");
+
+        // 6. 把游戏内 gid 回写账号库，`accounts` 列表和后续统计才有真实值
+        if user.gid > 0 && user.gid != account.gid {
+            if let Err(error) = self.update_account_gid(&account_id, user.gid) {
+                warn!(target: "manager", "账号 {account_id} gid 回写失败: {error:#}");
+            }
         }
 
         let session = Arc::new(Session {
@@ -151,7 +188,11 @@ impl Manager {
         });
 
         // 同一账号重连时先停掉旧的
-        if let Some(previous) = self.sessions.lock().insert(account_id.clone(), session.clone()) {
+        if let Some(previous) = self
+            .sessions
+            .lock()
+            .insert(account_id.clone(), session.clone())
+        {
             previous.keepalive.stop();
         }
 
@@ -220,11 +261,37 @@ impl Manager {
         results
     }
 
+    /// 登录成功后把游戏内 gid 写回账号库。
+    ///
+    /// 扫码阶段拿不到 gid（要等游戏 Login 回包），所以保存凭证时只能是 0，
+    /// 必须在上线后补写，否则 `accounts` 列表长期显示 gid=0。
+    pub fn update_account_gid(&self, account_id: &str, gid: i64) -> Result<()> {
+        let mut store = AccountStore::load(&self.data_dir)?;
+        let Some(account) = store.accounts.iter_mut().find(|item| item.id == account_id) else {
+            anyhow::bail!("找不到账号 {account_id}");
+        };
+        if account.gid == gid {
+            return Ok(());
+        }
+        account.gid = gid;
+        account.updated_at = crate::store::now_secs();
+        store.save(&self.data_dir)?;
+        info!(target: "manager", "账号 {account_id} 已回写 gid={gid}");
+        Ok(())
+    }
 
     /// 保存一个新账号的凭证。
+    ///
+    /// 扫码阶段拿不到 gid（要等游戏 Login 回包），调用方通常传 0。
+    /// 重新扫码时不能把已回写的真实 gid 冲成 0，否则 `accounts` 会倒退。
     pub fn save_credentials(&self, credentials: &Credentials, gid: i64) -> Result<String> {
         let mut store = AccountStore::load(&self.data_dir)?;
-        let account = AccountStore::account_from_credentials(credentials, gid);
+        let mut account = AccountStore::account_from_credentials(credentials, gid)?;
+        if account.gid == 0 {
+            if let Some(existing) = store.find(&account.id) {
+                account.gid = existing.gid;
+            }
+        }
         let id = account.id.clone();
         store.upsert(account);
         store.save(&self.data_dir)?;

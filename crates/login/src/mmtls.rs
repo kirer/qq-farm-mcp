@@ -117,7 +117,11 @@ fn pbf(data: &[u8]) -> Result<std::collections::HashMap<u64, Field>> {
     Ok(out)
 }
 
-fn field_bytes(fields: &std::collections::HashMap<u64, Field>, key: u64, name: &str) -> Result<Vec<u8>> {
+fn field_bytes(
+    fields: &std::collections::HashMap<u64, Field>,
+    key: u64,
+    name: &str,
+) -> Result<Vec<u8>> {
     match fields.get(&key) {
         Some(Field::Bytes(value)) => Ok(value.clone()),
         _ => bail!("{name} 缺失"),
@@ -214,9 +218,9 @@ mod gcm_any {
             let lsb = v[15] & 1;
             // v >>= 1
             let mut carry = 0u8;
-            for j in 0..16 {
-                let next = v[j] & 1;
-                v[j] = (v[j] >> 1) | (carry << 7);
+            for byte in v.iter_mut() {
+                let next = *byte & 1;
+                *byte = (*byte >> 1) | (carry << 7);
                 carry = next;
             }
             if lsb == 1 {
@@ -335,7 +339,14 @@ mod gcm_any {
 }
 
 /// 记录层 AES-GCM。`decrypt` 为 true 时 `data` 尾部 16 字节是认证标签。
-fn gcm(key: &[u8], iv: &[u8], seq: u64, record_type: u8, data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
+fn gcm(
+    key: &[u8],
+    iv: &[u8],
+    seq: u64,
+    record_type: u8,
+    data: &[u8],
+    decrypt: bool,
+) -> Result<Vec<u8>> {
     let mut aad = vec![0u8; 13];
     aad[0..8].copy_from_slice(&seq.to_be_bytes());
     aad[8] = record_type;
@@ -602,7 +613,11 @@ struct EcdhPair {
 
 fn ecdh_new() -> EcdhPair {
     let secret = EphemeralSecret::random(&mut rand::thread_rng());
-    let public = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+    let public = secret
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
     EcdhPair {
         secret: Some(secret),
         public,
@@ -773,9 +788,10 @@ fn hybrid(plain: &[u8]) -> Result<HybridResult> {
         .as_bytes()
         .to_vec();
 
-    let peer_key = PublicKey::from_sec1_bytes(&server_pub)
-        .map_err(|_| anyhow!("服务端公钥非法"))?;
-    let shared_secret = p256::ecdh::diffie_hellman(secret_scalar.to_nonzero_scalar(), peer_key.as_affine());
+    let peer_key =
+        PublicKey::from_sec1_bytes(&server_pub).map_err(|_| anyhow!("服务端公钥非法"))?;
+    let shared_secret =
+        p256::ecdh::diffie_hellman(secret_scalar.to_nonzero_scalar(), peer_key.as_affine());
     let secret = sha256(shared_secret.raw_secret_bytes());
 
     let mut h1_input = Vec::new();
@@ -874,7 +890,7 @@ fn parse_manual(
     let body3 = field_bytes(&manual, 3, "ManualAuthResponse field 3")?;
     let body_fields = pbf(&body3)?;
 
-    if body_fields.get(&2).is_none() {
+    if !body_fields.contains_key(&2) {
         let code = field_varint(&body_fields, 4).unwrap_or(0);
         let message = match body_fields.get(&5) {
             Some(Field::Bytes(value)) => String::from_utf8_lossy(value).to_string(),
@@ -1153,8 +1169,7 @@ impl Conn {
                 ]) as usize;
                 if self.buffer.len() - self.offset >= length + 5 {
                     let record_type = self.buffer[self.offset];
-                    let body =
-                        self.buffer[self.offset + 5..self.offset + 5 + length].to_vec();
+                    let body = self.buffer[self.offset + 5..self.offset + 5 + length].to_vec();
                     self.offset += 5 + length;
                     return Ok((record_type, body));
                 }
@@ -1255,11 +1270,7 @@ pub async fn issue_farm_code(login_buffer: &str, app_id: &str) -> Result<FarmCod
     }
 
     // 第二段：短连接 early data 取码
-    let env = envelope(
-        &session,
-        &device,
-        &js_plain(session.uin, app_id, &host),
-    )?;
+    let env = envelope(&session, &device, &js_plain(session.uin, app_id, &host))?;
 
     let mut last_error: Option<anyhow::Error> = None;
     for target in targets("short").await {
@@ -1297,9 +1308,12 @@ async fn handshake_long(
     if server_hello.len() < 40 {
         bail!("ServerHello 过短");
     }
-    let ext_length =
-        u32::from_be_bytes([server_hello[36], server_hello[37], server_hello[38], server_hello[39]])
-            as usize;
+    let ext_length = u32::from_be_bytes([
+        server_hello[36],
+        server_hello[37],
+        server_hello[38],
+        server_hello[39],
+    ]) as usize;
     let ext = &server_hello[40..(40 + ext_length).min(server_hello.len())];
     if ext.len() < 78 || ext[0] != 1 {
         bail!("ServerHello 的 key-share 扩展非法");
@@ -1368,10 +1382,7 @@ async fn handshake_long(
         if handshake_type == 20 {
             // Finished
             let hash = sha256(&transcript);
-            let verify = hmac(
-                &expand(&secret, "server finished", &[], 32),
-                &hash,
-            );
+            let verify = hmac(&expand(&secret, "server finished", &[], 32), &hash);
             let received = handshake_body.get(2..).unwrap_or(&[]);
             if received != verify.as_slice() {
                 bail!("MMTLS 服务端校验失败");
@@ -1426,11 +1437,8 @@ async fn handshake_long(
                 (29, 1),
                 (30, 0),
             ];
-            let bytes: Vec<(u64, Vec<u8>)> = vec![
-                (14, Vec::new()),
-                (24, device.to_vec()),
-                (27, Vec::new()),
-            ];
+            let bytes: Vec<(u64, Vec<u8>)> =
+                vec![(14, Vec::new()), (24, device.to_vec()), (27, Vec::new())];
             let mut auth_body = wpkg(&ints, &bytes);
             auth_body.extend_from_slice(&hybrid_wire);
 
@@ -1456,7 +1464,8 @@ async fn handshake_long(
                 true,
             )?;
             let (_, auth_body_inner) = parse_short_link(&auth_plain)?;
-            let manual = match parse_manual(&auth_body_inner, hybrid_secret, &okm_tail, &compressed) {
+            let manual = match parse_manual(&auth_body_inner, hybrid_secret, &okm_tail, &compressed)
+            {
                 Ok(value) => value,
                 Err(error) => {
                     return Err(error);
@@ -1543,7 +1552,9 @@ async fn fetch_code_short(
     payload.extend_from_slice(&body);
     conn.send(&payload).await?;
 
-    let raw = conn.read_until_idle(std::time::Duration::from_secs(8)).await;
+    let raw = conn
+        .read_until_idle(std::time::Duration::from_secs(8))
+        .await;
 
     // 剥 HTTP 头
     let header_end = raw
@@ -1598,7 +1609,9 @@ async fn fetch_code_short(
                     let Ok(inner_bytes) = field_bytes(&outer, 2, "wx.login 响应") else {
                         continue;
                     };
-                    let Ok(inner) = pbf(&inner_bytes) else { continue };
+                    let Ok(inner) = pbf(&inner_bytes) else {
+                        continue;
+                    };
                     if let Some(Field::Bytes(code)) = inner.get(&3) {
                         if !code.is_empty() {
                             return Ok(String::from_utf8_lossy(code).to_string());

@@ -11,23 +11,50 @@ use qqfarm_api::GameClient;
 
 fn parse_animal_refs(params: &Value) -> Result<Vec<qqfarm_proto::gamepb::ranchpb::AnimalRef>> {
     let items = params
-        .get("targets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("缺少 targets 数组"))?;
-    let mut refs = Vec::new();
-    for item in items {
-        refs.push(qqfarm_proto::gamepb::ranchpb::AnimalRef {
-            ranch_inst_id: item
-                .get("ranch_inst_id")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| anyhow!("targets 缺 ranch_inst_id"))?,
-            animal_inst_id: item
+        .get("animals")
+        .or_else(|| params.get("targets"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("缺少 animals/targets 数组"))?;
+    items
+        .iter()
+        .map(|item| {
+            let animal_inst_id = item
                 .get("animal_inst_id")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| anyhow!("targets 缺 animal_inst_id"))? as i32,
-        });
-    }
-    Ok(refs)
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("animals 缺 animal_inst_id"))?;
+            Ok(qqfarm_proto::gamepb::ranchpb::AnimalRef {
+                ranch_inst_id: item
+                    .get("ranch_inst_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("animals 缺 ranch_inst_id"))?,
+                animal_inst_id: i32::try_from(animal_inst_id)
+                    .context("animal_inst_id 超出 int32 范围")?,
+            })
+        })
+        .collect()
+}
+fn parse_shelf_refs(params: &Value) -> Result<Vec<qqfarm_proto::gamepb::ranchpb::ShelfRef>> {
+    let items = params
+        .get("shelves")
+        .or_else(|| params.get("targets"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("缺少 shelves/targets 数组"))?;
+    items
+        .iter()
+        .map(|item| {
+            let slot_index = item
+                .get("slot_index")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("shelves 缺 slot_index"))?;
+            Ok(qqfarm_proto::gamepb::ranchpb::ShelfRef {
+                ranch_inst_id: item
+                    .get("ranch_inst_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("shelves 缺 ranch_inst_id"))?,
+                slot_index: i32::try_from(slot_index).context("slot_index 超出 int32 范围")?,
+            })
+        })
+        .collect()
 }
 fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
     let items = params
@@ -45,20 +72,7 @@ fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
     Ok(result)
 }
 fn base64_encode(data: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(data)
-}
-fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
-    let mut bytes = Vec::new();
-    message.encode(&mut bytes).context("编码响应失败")?;
-    let text = format!("{message:?}");
-    // 从 debug 输出里数出非空字段，给 AI 一个"这次有没有数据"的判断依据
-    let non_empty = count_non_empty_fields(&text);
-    Ok(json!({
-        "ok": true,
-        "fields": non_empty,
-        "bytes": bytes.len(),
-        "raw_base64": base64_encode(&bytes),
-    }))
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 fn count_non_empty_fields(debug: &str) -> usize {
     debug
@@ -75,6 +89,121 @@ fn count_non_empty_fields(debug: &str) -> usize {
         .count()
 }
 
+fn split_debug_fields(value: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '[' | '{' | '(' => depth += 1,
+            ']' | '}' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                fields.push(value[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    fields.push(value[start..].trim());
+    fields
+}
+
+fn json_value(value: &str) -> Value {
+    let value = value.trim();
+    if value == "None" {
+        return Value::Null;
+    }
+    if value == "true" {
+        return Value::Bool(true);
+    }
+    if value == "false" {
+        return Value::Bool(false);
+    }
+    if value.starts_with('"') && value.ends_with('"') {
+        return serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
+    }
+    if let Ok(number) = value.parse::<i64>() {
+        return json!(number);
+    }
+    if let Some(inner) = value
+        .strip_prefix("Some(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return json_value(inner);
+    }
+    if let Some(inner) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.trim().is_empty() {
+            return json!([]);
+        }
+        return Value::Array(
+            split_debug_fields(inner)
+                .iter()
+                .map(|part| json_value(part))
+                .collect(),
+        );
+    }
+    if let Some(inner) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return debug_fields_to_json(inner);
+    }
+    // Named struct in Debug output: `ExampleDetail { value: 7 }`.
+    if let Some((_, inner)) = value.split_once(" { ") {
+        if let Some(inner) = inner.strip_suffix(" }") {
+            return debug_fields_to_json(inner);
+        }
+    }
+    Value::String(value.to_string())
+}
+
+fn debug_fields_to_json(fields: &str) -> Value {
+    let mut object = serde_json::Map::new();
+    for field in split_debug_fields(fields) {
+        if let Some((name, value)) = field.split_once(": ") {
+            object.insert(name.to_string(), json_value(value));
+        }
+    }
+    Value::Object(object)
+}
+
+fn debug_to_json<T: std::fmt::Debug>(message: &T) -> Value {
+    let text = format!("{message:?}");
+    let Some((_, fields)) = text.split_once(" { ") else {
+        return json!({ "debug": text });
+    };
+    let fields = fields.strip_suffix(" }").unwrap_or(fields);
+    debug_fields_to_json(fields)
+}
+fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
+    let mut bytes = Vec::new();
+    message.encode(&mut bytes).context("编码响应失败")?;
+    let mut value = debug_to_json(&message);
+    if let Value::Object(object) = &mut value {
+        object.insert("ok".to_string(), Value::Bool(true));
+        object.insert(
+            "fields".to_string(),
+            json!(count_non_empty_fields(&format!("{message:?}"))),
+        );
+        object.insert("bytes".to_string(), json!(bytes.len()));
+        object.insert(
+            "raw_base64".to_string(),
+            Value::String(base64_encode(&bytes)),
+        );
+    }
+    Ok(value)
+}
+
 pub async fn dispatch(
     client: &GameClient,
     category: &str,
@@ -86,7 +215,13 @@ pub async fn dispatch(
     // 参数提取辅助
     let i64_of = |key: &str| params.get(key).and_then(|v| v.as_i64());
     let i32_of = |key: &str| params.get(key).and_then(|v| v.as_i64()).map(|v| v as i32);
-    let str_of = |key: &str| params.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let str_of = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
     let i64_list = |key: &str| -> Vec<i64> {
         params
             .get(key)
@@ -107,8 +242,12 @@ pub async fn dispatch(
             let mut plantings = Vec::new();
             for item in items {
                 plantings.push((
-                    item.get("land_id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("plantings 缺 land_id"))?,
-                    item.get("seed_id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("plantings 缺 seed_id"))?,
+                    item.get("land_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("plantings 缺 land_id"))?,
+                    item.get("seed_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow!("plantings 缺 seed_id"))?,
                 ));
             }
             json_of(farm::plant(client, &plantings).await?)
@@ -124,27 +263,31 @@ pub async fn dispatch(
             let fertilizer_id = i64_of("fertilizer_id").unwrap_or(1011);
             json_of(farm::fertilize(client, &i64_list("land_ids"), fertilizer_id).await?)
         }
-        ("farm", "RemovePlant") => json_of(farm::remove_plant(client, &i64_list("land_ids")).await?),
+        ("farm", "RemovePlant") => {
+            json_of(farm::remove_plant(client, &i64_list("land_ids")).await?)
+        }
         ("farm", "UpgradeLand") => json_of(farm::upgrade_land(client, need_i64("land_id")?).await?),
         ("farm", "UnlockLand") => {
-            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            let do_shared = params
+                .get("do_shared")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             json_of(farm::unlock_land(client, need_i64("land_id")?, do_shared).await?)
         }
-        ("farm", "CheckCanOperate") => {
-            json_of(farm::check_can_operate(client, need_i64("host_gid")?, need_i64("operation_id")?).await?)
-        }
-        ("farm", "PutSocialItem") => {
-            json_of(
-                farm::put_social_item(
-                    client,
-                    need_i64("host_gid")?,
-                    &i64_list("land_ids"),
-                    need_i64("item_id")?,
-                    i64_of("social_type").unwrap_or(0),
-                )
+        ("farm", "CheckCanOperate") => json_of(
+            farm::check_can_operate(client, need_i64("host_gid")?, need_i64("operation_id")?)
                 .await?,
+        ),
+        ("farm", "PutSocialItem") => json_of(
+            farm::put_social_item(
+                client,
+                need_i64("host_gid")?,
+                &i64_list("land_ids"),
+                need_i64("item_id")?,
+                i64_of("social_type").unwrap_or(0),
             )
-        }
+            .await?,
+        ),
         ("farm", "PutInsects") => {
             json_of(farm::put_insects(client, need_i64("host_gid")?, &i64_list("land_ids")).await?)
         }
@@ -157,7 +300,10 @@ pub async fn dispatch(
             let items = parse_items(params)?;
             match action {
                 "Use" => {
-                    let item = items.into_iter().next().ok_or_else(|| anyhow!("缺少 item"))?;
+                    let item = items
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow!("缺少 item"))?;
                     json_of(farm::use_item(client, item).await?)
                 }
                 "BatchUse" => json_of(farm::batch_use(client, items).await?),
@@ -175,17 +321,15 @@ pub async fn dispatch(
         // ── 商店 ──
         ("shop", "ShopProfiles") => json_of(shop::shop_profiles(client).await?),
         ("shop", "ShopInfo") => json_of(shop::shop_info(client, need_i64("shop_id")?).await?),
-        ("shop", "BuyGoods") => {
-            json_of(
-                shop::buy_goods(
-                    client,
-                    need_i64("goods_id")?,
-                    i64_of("num").unwrap_or(1),
-                    i64_of("price").unwrap_or(0),
-                )
-                .await?,
+        ("shop", "BuyGoods") => json_of(
+            shop::buy_goods(
+                client,
+                need_i64("goods_id")?,
+                i64_of("num").unwrap_or(1),
+                i64_of("price").unwrap_or(0),
             )
-        }
+            .await?,
+        ),
         ("shop", "GetMallListBySlotType") => {
             json_of(shop::mall_list(client, i32_of("slot_type").unwrap_or(0)).await?)
         }
@@ -210,22 +354,31 @@ pub async fn dispatch(
         ("social", "AcceptFriends") => {
             json_of(social::accept_friends(client, &i64_list("friend_gids")).await?)
         }
-        ("social", "DelFriend") => json_of(social::del_friend(client, need_i64("friend_gid")?).await?),
+        ("social", "DelFriend") => {
+            json_of(social::del_friend(client, need_i64("friend_gid")?).await?)
+        }
         ("social", "SyncAll") => {
             let ids: Vec<String> = params
                 .get("open_ids")
                 .and_then(|v| v.as_array())
-                .map(|items| items.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
             json_of(social::sync_all_friends(client, &ids).await?)
         }
-        ("social", "Enter") => {
-            json_of(social::enter_farm(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0)).await?)
-        }
+        ("social", "Enter") => json_of(
+            social::enter_farm(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0))
+                .await?,
+        ),
         ("social", "Leave") => json_of(social::leave_farm(client, need_i64("host_gid")?).await?),
-        ("social", "EnterHomestead") => {
-            json_of(social::enter_homestead(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0)).await?)
-        }
+        ("social", "EnterHomestead") => json_of(
+            social::enter_homestead(client, need_i64("host_gid")?, i32_of("reason").unwrap_or(0))
+                .await?,
+        ),
         ("social", "LeaveHomestead") => {
             json_of(social::leave_homestead(client, need_i64("host_gid")?).await?)
         }
@@ -234,16 +387,23 @@ pub async fn dispatch(
         // ── 任务 ──
         ("task", "TaskInfo") => json_of(task::task_info(client).await?),
         ("task", "ClaimTaskReward") => {
-            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            let do_shared = params
+                .get("do_shared")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             json_of(task::claim_task_reward(client, need_i64("id")?, do_shared).await?)
         }
         ("task", "BatchClaimTaskReward") => {
-            let do_shared = params.get("do_shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            let do_shared = params
+                .get("do_shared")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             json_of(task::batch_claim_task_reward(client, &i64_list("ids"), do_shared).await?)
         }
-        ("task", "ClaimDailyReward") => {
-            json_of(task::claim_daily_reward(client, i32_of("type").unwrap_or(0), &i64_list("point_ids")).await?)
-        }
+        ("task", "ClaimDailyReward") => json_of(
+            task::claim_daily_reward(client, i32_of("type").unwrap_or(0), &i64_list("point_ids"))
+                .await?,
+        ),
         ("task", "ClientReportProgress") => {
             let request = qqfarm_proto::gamepb::ranchpb::RanchClientReportProgressRequest {
                 task_id: need_i64("task_id")?,
@@ -254,17 +414,20 @@ pub async fn dispatch(
         ("task", "GetEmailList") => {
             json_of(task::get_email_list(client, i32_of("box_type").unwrap_or(0)).await?)
         }
-        ("task", "ClaimEmail") => {
-            json_of(task::claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?)
-        }
-        ("task", "BatchClaimEmail") => {
-            json_of(task::batch_claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?)
-        }
+        ("task", "ClaimEmail") => json_of(
+            task::claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?,
+        ),
+        ("task", "BatchClaimEmail") => json_of(
+            task::batch_claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id"))
+                .await?,
+        ),
         ("task", "CareerInfoGet") => json_of(task::career_info(client).await?),
 
         // ── 活动 ──
         ("activity", "List") => json_of(activity::activity_list(client).await?),
-        ("activity", "GetGroup") => json_of(activity::activity_group(client, need_i64("id")?).await?),
+        ("activity", "GetGroup") => {
+            json_of(activity::activity_group(client, need_i64("id")?).await?)
+        }
         ("activity", "Operate") => {
             let request = qqfarm_proto::gamepb::activitypb::OperateRequest {
                 id: need_i64("id")?,
@@ -273,18 +436,25 @@ pub async fn dispatch(
             };
             json_of(activity::activity_operate(client, request).await?)
         }
-        ("activity", "GetSeasonInfo") => Ok(json!({ "raw_base64": base64_encode(&activity::season_info(client).await?) })),
-        ("activity", "ClaimBattlePassRewards") => Ok(json!({ "raw_base64": base64_encode(&activity::claim_battle_pass(client).await?) })),
-        ("activity", "GetSolarTerms") => Ok(json!({ "raw_base64": base64_encode(&activity::solar_terms(client).await?) })),
+        ("activity", "GetSeasonInfo") => {
+            Ok(json!({ "raw_base64": base64_encode(&activity::season_info(client).await?) }))
+        }
+        ("activity", "ClaimBattlePassRewards") => {
+            Ok(json!({ "raw_base64": base64_encode(&activity::claim_battle_pass(client).await?) }))
+        }
+        ("activity", "GetSolarTerms") => {
+            Ok(json!({ "raw_base64": base64_encode(&activity::solar_terms(client).await?) }))
+        }
         ("activity", "ClaimSolarTerms") => {
             let term_id = i64_of("term_id").unwrap_or(0) as u32;
-            Ok(json!({ "raw_base64": base64_encode(&activity::claim_solar_terms(client, term_id).await?) }))
+            Ok(
+                json!({ "raw_base64": base64_encode(&activity::claim_solar_terms(client, term_id).await?) }),
+            )
         }
         ("activity", "GetSolarTermsV2") => json_of(activity::solar_terms_v2(client).await?),
         ("activity", "ClaimSolarTermsV2") => {
             let request = qqfarm_proto::gamepb::solartermspb::ClaimSolarTermsV2Request {
                 id: need_i64("id")?,
-                ..Default::default()
             };
             json_of(activity::claim_solar_terms_v2(client, request).await?)
         }
@@ -292,14 +462,12 @@ pub async fn dispatch(
             let request = qqfarm_proto::gamepb::solartermspb::AnswerSolarTermsRequest {
                 id: need_i64("id")?,
                 option_index: i32_of("option_index").unwrap_or(0),
-                ..Default::default()
             };
             json_of(activity::answer_solar_terms(client, request).await?)
         }
         ("activity", "ClaimSolarSeason") => {
             let request = qqfarm_proto::gamepb::solartermspb::ClaimSolarSeasonRequest {
                 id: need_i64("id")?,
-                ..Default::default()
             };
             json_of(activity::claim_solar_season(client, request).await?)
         }
@@ -308,9 +476,10 @@ pub async fn dispatch(
         ("activity", "ClaimShareReward") => json_of(activity::claim_share_reward(client).await?),
 
         // ── 牧场 ──
-        ("ranch", "GetRanchDetail") => {
-            json_of(ranch::get_ranch_detail(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids")).await?)
-        }
+        ("ranch", "GetRanchDetail") => json_of(
+            ranch::get_ranch_detail(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids"))
+                .await?,
+        ),
         ("ranch", "PlaceAnimal") => {
             let items = params
                 .get("items")
@@ -342,66 +511,81 @@ pub async fn dispatch(
             json_of(ranch::trigger_produce(client, host_gid, targets).await?)
         }
         ("ranch", "HarvestRanch") => {
+            let animals = if params.get("animals").is_some() {
+                parse_animal_refs(params)?
+            } else {
+                Vec::new()
+            };
+            let shelves = if params.get("shelves").is_some() {
+                parse_shelf_refs(params)?
+            } else {
+                Vec::new()
+            };
             json_of(
                 ranch::harvest_ranch(
                     client,
                     &i64_list("ranch_inst_ids"),
                     i32_of("op").unwrap_or(0),
-                    Vec::new(),
-                    Vec::new(),
+                    animals,
+                    shelves,
                 )
                 .await?,
             )
         }
         ("ranch", "StealProduce") => {
-            json_of(ranch::steal_produce(client, need_i64("host_gid")?, Vec::new()).await?)
+            let targets = if params.get("targets").is_some() || params.get("shelves").is_some() {
+                parse_shelf_refs(params)?
+            } else {
+                Vec::new()
+            };
+            json_of(ranch::steal_produce(client, need_i64("host_gid")?, targets).await?)
         }
         ("ranch", "GetRanchOpTimes") => {
             json_of(ranch::get_ranch_op_times(client, &i64_list("op_ids")).await?)
         }
-        ("ranch", "CleanAllRanch") => {
-            json_of(ranch::clean_all_ranch(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids")).await?)
-        }
+        ("ranch", "CleanAllRanch") => json_of(
+            ranch::clean_all_ranch(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids"))
+                .await?,
+        ),
         ("ranch", "StrokeAnimal") => {
             json_of(ranch::stroke_animal(client, need_i64("host_gid")?, None).await?)
         }
-        ("ranch", "PutHazard") => {
-            json_of(
-                ranch::put_hazard(
-                    client,
-                    need_i64("ranch_inst_id")?,
-                    need_i64("host_gid")?,
-                    i64_of("op_id").unwrap_or(11003),
-                    i64_of("count").unwrap_or(1),
-                )
-                .await?,
+        ("ranch", "PutHazard") => json_of(
+            ranch::put_hazard(
+                client,
+                need_i64("ranch_inst_id")?,
+                need_i64("host_gid")?,
+                i64_of("op_id").unwrap_or(11003),
+                i64_of("count").unwrap_or(1),
             )
-        }
+            .await?,
+        ),
         ("ranch", "AllCells") => json_of(ranch::all_cells(client).await?),
-        ("ranch", "GetFacilityDetail") => {
-            json_of(ranch::facility_detail(client, need_i64("instance_id")?, need_i64("host_gid")?).await?)
-        }
+        ("ranch", "GetFacilityDetail") => json_of(
+            ranch::facility_detail(client, need_i64("instance_id")?, need_i64("host_gid")?).await?,
+        ),
         ("ranch", "UpgradeBuilding") => {
             json_of(ranch::upgrade_building(client, need_i64("inst_id")?).await?)
         }
         ("ranch", "CompleteBuildingUpgrade") => {
             json_of(ranch::complete_building_upgrade(client, need_i64("inst_id")?).await?)
         }
-        ("ranch", "AddFeed") => {
-            json_of(
-                ranch::add_feed(
-                    client,
-                    need_i64("instance_id")?,
-                    i32_of("add_count").unwrap_or(1),
-                    params.get("use_gold").and_then(|v| v.as_bool()).unwrap_or(false),
-                    need_i64("host_gid")?,
-                )
-                .await?,
+        ("ranch", "AddFeed") => json_of(
+            ranch::add_feed(
+                client,
+                need_i64("instance_id")?,
+                i32_of("add_count").unwrap_or(1),
+                params
+                    .get("use_gold")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                need_i64("host_gid")?,
             )
-        }
-        ("ranch", "PlayerSceneLogin") => {
-            json_of(ranch::player_scene_login(client, i32_of("global_scene_id").unwrap_or(2)).await?)
-        }
+            .await?,
+        ),
+        ("ranch", "PlayerSceneLogin") => json_of(
+            ranch::player_scene_login(client, i32_of("global_scene_id").unwrap_or(2)).await?,
+        ),
 
         // ── 其他 ──
         ("misc", "GetIllustratedListV2") => json_of(misc::illustrated_list(client).await?),
@@ -418,7 +602,9 @@ pub async fn dispatch(
             json_of(misc::dog_add_food(client, request).await?)
         }
         ("misc", "ClaimSkillGifts") => json_of(misc::claim_dog_skill_gifts(client).await?),
-        ("misc", "GetCollections") => Ok(json!({ "raw_base64": base64_encode(&misc::collections(client).await?) })),
+        ("misc", "GetCollections") => {
+            Ok(json!({ "raw_base64": base64_encode(&misc::collections(client).await?) }))
+        }
         ("misc", "GetActiveNPC") => json_of(misc::mystery_shop_npc(client).await?),
         ("misc", "Buy") => {
             let request = qqfarm_proto::gamepb::mysteryshoppb::BuyRequest {
@@ -441,5 +627,51 @@ pub async fn dispatch(
         }
 
         _ => Err(anyhow!("未实现的接口: {category}.{action}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_animal_and_shelf_targets() {
+        let params = json!({
+            "animals": [{ "ranch_inst_id": 12, "animal_inst_id": 34 }],
+            "shelves": [{ "ranch_inst_id": 56, "slot_index": 2 }]
+        });
+        let animals = parse_animal_refs(&params).unwrap();
+        let shelves = parse_shelf_refs(&params).unwrap();
+        assert_eq!(animals[0].ranch_inst_id, 12);
+        assert_eq!(animals[0].animal_inst_id, 34);
+        assert_eq!(shelves[0].ranch_inst_id, 56);
+        assert_eq!(shelves[0].slot_index, 2);
+    }
+
+    #[test]
+    fn structured_response_serializes_nested_debug_values() {
+        #[derive(Debug)]
+        #[allow(dead_code)] // 字段只用于验证 Debug 输出的解析
+        struct ExampleReply {
+            names: Vec<String>,
+            ids: Vec<i64>,
+            enabled: bool,
+            detail: Option<Box<ExampleDetail>>,
+        }
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        struct ExampleDetail {
+            value: i64,
+        }
+        let value = debug_to_json(&ExampleReply {
+            names: vec!["a, b".to_string(), "c".to_string()],
+            ids: vec![1, 2],
+            enabled: true,
+            detail: Some(Box::new(ExampleDetail { value: 7 })),
+        });
+        assert_eq!(value["names"], json!(["a, b", "c"]));
+        assert_eq!(value["ids"], json!([1, 2]));
+        assert_eq!(value["enabled"], json!(true));
+        assert_eq!(value["detail"]["value"], json!(7));
     }
 }

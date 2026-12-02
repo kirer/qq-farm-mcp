@@ -10,8 +10,8 @@ mod api;
 mod dispatch;
 mod keepalive;
 mod login;
-mod mcp;
 mod manager;
+mod mcp;
 mod store;
 mod tasks;
 
@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
     let token = load_or_create_token(&data_dir)?;
 
     let manager = Arc::new(Manager::new(tsdk_path, data_dir.clone()));
-    let config = TaskConfig::load(&data_dir);
+    let config = TaskConfig::load(&data_dir)?;
     let scheduler = Arc::new(Scheduler::new(manager.clone(), config));
 
     // 自动连上所有已保存且可用的账号
@@ -113,6 +113,16 @@ fn resolve_data_dir() -> PathBuf {
     PathBuf::from(home).join(".qqfarm")
 }
 
+/// 设置令牌文件仅当前用户可读写。
+fn set_private_permissions(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// 读控制令牌，没有就生成一个存盘。
 fn load_or_create_token(data_dir: &std::path::Path) -> Result<String> {
     if let Ok(value) = std::env::var("QQFARM_TOKEN") {
@@ -126,22 +136,32 @@ fn load_or_create_token(data_dir: &std::path::Path) -> Result<String> {
         let text = std::fs::read_to_string(&path)?;
         let trimmed = text.trim().to_string();
         if !trimmed.is_empty() {
+            set_private_permissions(&path)?;
             return Ok(trimmed);
         }
+        anyhow::bail!(
+            "控制令牌文件为空；出于安全原因拒绝自动覆盖: {}",
+            path.display()
+        );
     }
 
-    // 生成 32 字节随机令牌
+    // 生成 32 字节随机令牌并以独占创建避免并发启动产生不一致凭证。
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
-    let token = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-
-    std::fs::write(&path, &token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    let token = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("创建控制令牌文件失败: {}", path.display()))?;
+    use std::io::Write as _;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    set_private_permissions(&path)?;
     info!(target: "daemon", "已生成控制令牌: {}", path.display());
     Ok(token)
 }

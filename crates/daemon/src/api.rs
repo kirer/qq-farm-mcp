@@ -82,7 +82,11 @@ async fn route(method: &str, path: &str, body: &[u8], state: &Arc<ApiState>) -> 
                 .map_err(|error| anyhow::anyhow!("MCP 请求体不是合法 JSON: {error}"))?;
             let response = crate::mcp::handle(request, state).await;
             // 通知（无 id）没有响应体，返回空对象表示已处理
-            Ok(if response.is_null() { json!({}) } else { response })
+            Ok(if response.is_null() {
+                json!({})
+            } else {
+                response
+            })
         }
         _ => anyhow::bail!("未知路由: {method} {path}"),
     }
@@ -114,7 +118,6 @@ pub fn status(state: &Arc<ApiState>) -> Value {
         "tasks": state.scheduler.config(),
     })
 }
-
 
 fn authorized(header: &str, token: &str) -> bool {
     let expected = format!("Bearer {token}");
@@ -236,5 +239,4 @@ mod tests {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some(14));
         assert_eq!(find_header_end(b"incomplete"), None);
     }
-
 }

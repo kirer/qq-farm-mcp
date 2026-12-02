@@ -11,7 +11,7 @@ use crate::{DeviceProfile, GameClient, UserState};
 // ==================== 用户 ====================
 
 /// 登录。成功后会话状态被填充。
-pub async fn login(client: &GameClient, credentials: &str) -> Result<UserState> {
+pub async fn login(client: &GameClient) -> Result<UserState> {
     let device = client.device();
     let request = userpb::LoginRequest {
         sharer_id: 0,
@@ -30,7 +30,6 @@ pub async fn login(client: &GameClient, credentials: &str) -> Result<UserState> 
             trackid: String::new(),
         }),
     };
-    let _ = credentials;
     let reply: userpb::LoginReply = client.call(service::USER, "Login", &request).await?;
     let basic = reply
         .basic
@@ -44,6 +43,15 @@ pub async fn login(client: &GameClient, credentials: &str) -> Result<UserState> 
         open_id: basic.open_id.clone(),
     };
     client.set_user(state.clone());
+    if !state.open_id.is_empty() {
+        let tsdk = client.tsdk();
+        let mut tsdk = tsdk.lock();
+        tsdk.bind_user(&state.open_id)?;
+        let init_info = tsdk.encrypted_init_info()?;
+        if !init_info.is_empty() {
+            client.gateway().set_next_auth_token(init_info);
+        }
+    }
     Ok(state)
 }
 
@@ -229,7 +237,9 @@ pub async fn check_can_operate(
         host_gid,
         operation_id,
     };
-    client.call(service::PLANT, "CheckCanOperate", &request).await
+    client
+        .call(service::PLANT, "CheckCanOperate", &request)
+        .await
 }
 
 /// 放道具（对好友农场）。
@@ -299,10 +309,7 @@ pub async fn get_bag(client: &GameClient) -> Result<itempb::BagReply> {
 }
 
 /// 使用单个道具。
-pub async fn use_item(
-    client: &GameClient,
-    item: corepb::Item,
-) -> Result<itempb::UseReply> {
+pub async fn use_item(client: &GameClient, item: corepb::Item) -> Result<itempb::UseReply> {
     let request = itempb::UseRequest { item: Some(item) };
     client.call(service::ITEM, "Use", &request).await
 }

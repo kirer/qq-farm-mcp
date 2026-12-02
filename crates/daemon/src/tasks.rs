@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -79,15 +79,15 @@ impl TaskConfig {
         data_dir.join("tasks.json")
     }
 
-    pub fn load(data_dir: &std::path::Path) -> Self {
+    pub fn load(data_dir: &std::path::Path) -> Result<Self> {
         let path = Self::path(data_dir);
         if !path.exists() {
-            return Self::default();
+            return Ok(Self::default());
         }
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取定时任务配置失败: {}", path.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("解析定时任务配置失败: {}", path.display()))
     }
 
     pub fn save(&self, data_dir: &std::path::Path) -> Result<()> {
@@ -95,9 +95,30 @@ impl TaskConfig {
         let path = Self::path(data_dir);
         let temp = path.with_extension("json.tmp");
         std::fs::write(&temp, serde_json::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        }
         std::fs::rename(&temp, &path)?;
         Ok(())
     }
+}
+
+fn validate_config(config: &TaskConfig) -> Result<()> {
+    anyhow::ensure!(
+        (30..=86_400).contains(&config.farm_interval_seconds),
+        "farm_interval_seconds 必须在 30–86400 秒之间"
+    );
+    anyhow::ensure!(
+        (30..=86_400).contains(&config.reward_interval_seconds),
+        "reward_interval_seconds 必须在 30–86400 秒之间"
+    );
+    anyhow::ensure!(
+        config.stagger_seconds <= 3_600,
+        "stagger_seconds 不得超过 3600 秒"
+    );
+    Ok(())
 }
 
 /// 一次农场周期的执行结果。
@@ -218,6 +239,7 @@ impl Scheduler {
     }
 
     pub fn update_config(&self, config: TaskConfig) -> Result<()> {
+        validate_config(&config)?;
         config.save(self.manager.data_dir())?;
         *self.config.lock() = config;
         info!(target: "task", "定时任务配置已更新");
@@ -377,32 +399,34 @@ mod tests {
         assert_eq!(config.reward_interval_seconds, 1800);
         assert_eq!(config.stagger_seconds, 20);
         assert!(config.auto_replant);
+        assert!(validate_config(&config).is_ok());
     }
 
     #[test]
     fn config_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = TaskConfig::default();
-        config.farm_interval_seconds = 300;
+        let config = TaskConfig {
+            farm_interval_seconds: 300,
+            ..TaskConfig::default()
+        };
         config.save(dir.path()).unwrap();
 
-        let loaded = TaskConfig::load(dir.path());
+        let loaded = TaskConfig::load(dir.path()).unwrap();
         assert_eq!(loaded.farm_interval_seconds, 300);
     }
 
     #[test]
     fn missing_config_uses_default() {
         let dir = tempfile::tempdir().unwrap();
-        let loaded = TaskConfig::load(dir.path());
+        let loaded = TaskConfig::load(dir.path()).unwrap();
         assert_eq!(loaded.farm_interval_seconds, 600);
     }
 
     #[test]
-    fn corrupt_config_falls_back() {
+    fn corrupt_config_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(TaskConfig::path(dir.path()), "{ 坏的").unwrap();
-        let loaded = TaskConfig::load(dir.path());
-        assert!(loaded.enabled, "损坏时回退默认值而不是崩溃");
+        assert!(TaskConfig::load(dir.path()).is_err());
     }
 
     #[test]

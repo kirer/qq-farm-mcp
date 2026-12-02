@@ -129,7 +129,8 @@ pub struct Gateway {
     tsdk: Arc<Mutex<TsdkRuntime>>,
     next_seq: AtomicI64,
     server_seq: Arc<AtomicI64>,
-    auth_token: String,
+    /// One-shot TSDK initialization token for the next outbound frame.
+    next_auth_token: Mutex<Option<String>>,
     events: tokio::sync::broadcast::Sender<ServerEvent>,
     closed: Arc<Mutex<Option<String>>>,
     config: GatewayConfig,
@@ -149,10 +150,7 @@ impl std::fmt::Debug for Gateway {
 
 impl Gateway {
     /// 建立连接。`tsdk` 用于请求体加密，必须已初始化。
-    pub async fn connect(
-        config: GatewayConfig,
-        tsdk: Arc<Mutex<TsdkRuntime>>,
-    ) -> Result<Self> {
+    pub async fn connect(config: GatewayConfig, tsdk: Arc<Mutex<TsdkRuntime>>) -> Result<Self> {
         // 服务器靠 URL 上的 ver / code / platform / os 判断客户端身份。
         // 缺这些参数会被直接推送 KickoutNotify（reason=10 客户端版本过低）。
         // 注意：code 是 base64 凭证，官方客户端**不做 URL 编码**直接拼接。
@@ -177,17 +175,12 @@ impl Gateway {
             .next()
             .unwrap_or(DEFAULT_CLIENT_VERSION);
         let origin = origin_of(&config.server_url);
-        let referer = format!("https://appservice.qq.com/{FARM_APP_ID}/{resource_version}/page-frame.html");
+        let referer =
+            format!("https://appservice.qq.com/{FARM_APP_ID}/{resource_version}/page-frame.html");
         {
             let headers = request.headers_mut();
-            headers.insert(
-                "Origin",
-                origin.parse().context("Origin 头非法")?,
-            );
-            headers.insert(
-                "Referer",
-                referer.parse().context("Referer 头非法")?,
-            );
+            headers.insert("Origin", origin.parse().context("Origin 头非法")?);
+            headers.insert("Referer", referer.parse().context("Referer 头非法")?);
             if let Some(agent) = &config.user_agent {
                 headers.insert("User-Agent", agent.parse().context("UA 非法")?);
             }
@@ -274,7 +267,7 @@ impl Gateway {
             tsdk,
             next_seq: AtomicI64::new(1),
             server_seq,
-            auth_token: create_gateway_token(),
+            next_auth_token: Mutex::new(None),
             events,
             closed,
             config,
@@ -296,6 +289,19 @@ impl Gateway {
     /// 关闭原因（若已断开）。
     pub fn close_reason(&self) -> Option<String> {
         self.closed.lock().clone()
+    }
+
+    /// Set the TSDK-provided initialization token for exactly the next frame.
+    /// Ordinary frames continue using a fresh random gateway token.
+    pub fn set_next_auth_token(&self, token: String) {
+        *self.next_auth_token.lock() = (!token.is_empty()).then_some(token);
+    }
+
+    fn take_auth_token(&self) -> String {
+        self.next_auth_token
+            .lock()
+            .take()
+            .unwrap_or_else(create_gateway_token)
     }
 
     /// 发一个请求并等待响应。
@@ -332,13 +338,13 @@ impl Gateway {
             &encrypted,
             seq,
             self.server_seq.load(Ordering::Relaxed),
-            &self.auth_token,
+            &self.take_auth_token(),
         )?;
 
         // 3. 注册等待者，然后发送。
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(seq, tx);
-        if self.outgoing.send(WsMessage::Binary(frame.into())).is_err() {
+        if self.outgoing.send(WsMessage::Binary(frame)).is_err() {
             self.pending.lock().remove(&seq);
             bail!("网关写入通道已关闭");
         }
@@ -368,10 +374,10 @@ impl Gateway {
             &encrypted,
             seq,
             self.server_seq.load(Ordering::Relaxed),
-            &self.auth_token,
+            &self.take_auth_token(),
         )?;
         self.outgoing
-            .send(WsMessage::Binary(frame.into()))
+            .send(WsMessage::Binary(frame))
             .map_err(|_| anyhow!("网关写入通道已关闭"))?;
         Ok(seq)
     }

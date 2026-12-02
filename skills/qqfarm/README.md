@@ -2,24 +2,16 @@
 
 把 `skills/qqfarm/` 整个目录放进 DSH 的 skills 目录即可使用。
 
-需要先构建 MCP server：
+MCP 由常驻 `qqfarm-daemon` 以 Streamable HTTP 提供（不是 stdio 子进程）。
+从 `rust/` 目录启动：
 
 ```bash
-cd rust && cargo build --release -p qqfarm-mcp
+QQFARM_TSDK_WASM="$PWD/crates/tsdk/assets/tsdk.wasm" \
+QQFARM_DATA_DIR="$HOME/.qqfarm" \
+cargo run --release -p qqfarm-daemon
 ```
 
-MCP 配置（stdio）：
-
-```json
-{
-  "mcpServers": {
-    "qqfarm": {
-      "command": "/path/to/rust/target/release/qqfarm-mcp",
-      "env": {
-        "QQFARM_TSDK_WASM": "/path/to/rust/crates/tsdk/assets/tsdk.wasm",
-        "QQFARM_DATA_DIR": "~/.qqfarm"
-      }
-    }
-  }
-}
+在 MCP 客户端将服务器地址配置为 `http://127.0.0.1:9527/mcp`，并为请求
+设置 `Authorization: Bearer <数据目录中的 token 文件内容>`。请勿将 token
+写入共享日志、截图或 shell 历史。
 ```

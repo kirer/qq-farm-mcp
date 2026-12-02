@@ -47,14 +47,8 @@ impl Keepalive {
         let ace_uploads = Arc::new(AtomicU64::new(0));
         let heartbeats = Arc::new(AtomicU64::new(0));
 
-        let ace = tokio::spawn(ace_loop(
-            client.clone(),
-            ace_uploads.clone(),
-        ));
-        let heartbeat = tokio::spawn(heartbeat_loop(
-            client,
-            heartbeats.clone(),
-        ));
+        let ace = tokio::spawn(ace_loop(client.clone(), ace_uploads.clone()));
+        let heartbeat = tokio::spawn(heartbeat_loop(client, heartbeats.clone()));
 
         info!(
             target: "keepalive",
@@ -109,6 +103,9 @@ async fn ace_loop(client: GameClient, counter: Arc<AtomicU64>) {
     let mut failures: u32 = 0;
 
     loop {
+        if !client.gateway().is_alive() {
+            break;
+        }
         match ace_once(&client).await {
             Ok(true) => {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -125,6 +122,9 @@ async fn ace_loop(client: GameClient, counter: Arc<AtomicU64>) {
                 tokio::time::sleep(ACE_INTERVAL).await;
             }
             Err(error) => {
+                if !client.gateway().is_alive() {
+                    break;
+                }
                 failures = failures.saturating_add(1);
                 let delay = backoff(failures);
                 if failures >= 3 {
@@ -183,6 +183,9 @@ async fn heartbeat_loop(client: GameClient, counter: Arc<AtomicU64>) {
     let mut failures: u32 = 0;
 
     loop {
+        if !client.gateway().is_alive() {
+            break;
+        }
         match farm::heartbeat(&client).await {
             Ok(_) => {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -193,6 +196,9 @@ async fn heartbeat_loop(client: GameClient, counter: Arc<AtomicU64>) {
                 tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             }
             Err(error) => {
+                if !client.gateway().is_alive() {
+                    break;
+                }
                 failures = failures.saturating_add(1);
                 let delay = backoff(failures);
                 if failures >= 3 {
@@ -214,11 +220,6 @@ async fn heartbeat_loop(client: GameClient, counter: Arc<AtomicU64>) {
 fn backoff(failures: u32) -> Duration {
     let seconds = 2u64.saturating_pow(failures.min(5));
     Duration::from_secs(seconds).min(MAX_BACKOFF)
-}
-
-/// 手动触发一次反作弊上报，供测试与排障使用。
-pub async fn ace_once_public(client: &GameClient) -> Result<bool> {
-    ace_once(client).await
 }
 
 #[cfg(test)]

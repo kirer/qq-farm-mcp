@@ -5,7 +5,7 @@ description: 操作 QQ 农场与牧场。用于查询地块、播种收获、浇
 
 # QQ 农场 MCP
 
-通过 `qqfarm-mcp` 提供的 13 个工具操作游戏。
+通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 17 个工具）。
 
 ## 会话流程
 
@@ -24,7 +24,7 @@ connect      →  连网关，登录成功，凭证自动存盘
 connect      →  直接进游戏
 ```
 
-账号管理：`accounts` 查看已存账号，`accounts_remove` 删除。
+账号管理：`accounts` 查看已存账号。
 
 `status` 随时查状态。已连接时可直接用业务工具。
 
@@ -93,4 +93,4 @@ endpoints { category: "farm", detail: true }
 
 - 写操作（`writes: true`）会真实改变游戏状态，先确认再调。
 - 请求有频率限制，不要连发。
-- `AllLands` 返回的 protobuf 消息在 `debug` 字段里，`raw_base64` 是原始字节。
+- 业务接口返回解析后的字段，同时带 `raw_base64` 原始字节用于排错。

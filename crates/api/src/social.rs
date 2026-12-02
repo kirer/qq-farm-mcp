@@ -15,10 +15,7 @@ pub async fn get_all_friends(client: &GameClient) -> Result<friendpb::GetAllRepl
 }
 
 /// 查指定玩家的游戏好友信息。
-pub async fn get_game_friends(
-    client: &GameClient,
-    gids: &[i64],
-) -> Result<friendpb::GetAllReply> {
+pub async fn get_game_friends(client: &GameClient, gids: &[i64]) -> Result<friendpb::GetAllReply> {
     let request = friendpb::GetGameFriendsRequest {
         gids: gids.to_vec(),
     };

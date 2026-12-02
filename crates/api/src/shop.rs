@@ -10,9 +10,7 @@ use crate::GameClient;
 /// 查商店列表。
 pub async fn shop_profiles(client: &GameClient) -> Result<shoppb::ShopProfilesReply> {
     let request = shoppb::ShopProfilesRequest {};
-    client
-        .call(service::SHOP, "ShopProfiles", &request)
-        .await
+    client.call(service::SHOP, "ShopProfiles", &request).await
 }
 
 /// 查某商店详情。
@@ -57,9 +55,7 @@ pub async fn mall_purchase(
 
 /// 查月卡信息。
 pub async fn month_card_infos(client: &GameClient) -> Result<mallpb::GetMonthCardInfosReply> {
-    client
-        .call_empty(service::MALL, "GetMonthCardInfos")
-        .await
+    client.call_empty(service::MALL, "GetMonthCardInfos").await
 }
 
 /// 领月卡奖励。

@@ -30,9 +30,7 @@ pub async fn place_animal(
     items: Vec<ranchpb::PlaceAnimalItem>,
 ) -> Result<ranchpb::PlaceAnimalReply> {
     let request = ranchpb::PlaceAnimalRequest { items };
-    client
-        .call(service::ANIMAL, "PlaceAnimal", &request)
-        .await
+    client.call(service::ANIMAL, "PlaceAnimal", &request).await
 }
 
 /// 喂食动物。
@@ -45,9 +43,7 @@ pub async fn feed_animal(
         targets,
         bucket_type,
     };
-    client
-        .call(service::ANIMAL, "FeedAnimal", &request)
-        .await
+    client.call(service::ANIMAL, "FeedAnimal", &request).await
 }
 
 /// 触发产出。
@@ -76,9 +72,7 @@ pub async fn harvest_ranch(
         animals,
         shelves,
     };
-    client
-        .call(service::ANIMAL, "HarvestRanch", &request)
-        .await
+    client.call(service::ANIMAL, "HarvestRanch", &request).await
 }
 
 /// 偷取好友牧场产物。
@@ -88,9 +82,7 @@ pub async fn steal_produce(
     targets: Vec<ranchpb::ShelfRef>,
 ) -> Result<ranchpb::StealProduceReply> {
     let request = ranchpb::StealProduceRequest { host_gid, targets };
-    client
-        .call(service::ANIMAL, "StealProduce", &request)
-        .await
+    client.call(service::ANIMAL, "StealProduce", &request).await
 }
 
 // ==================== 牧场操作 ====================
@@ -118,9 +110,7 @@ pub async fn clean_all_ranch(
         host_gid,
         ranch_inst_ids: ranch_inst_ids.to_vec(),
     };
-    client
-        .call(service::RANCH, "CleanAllRanch", &request)
-        .await
+    client.call(service::RANCH, "CleanAllRanch", &request).await
 }
 
 /// 抚摸动物（摸鸭/好友关怀）。
@@ -130,9 +120,7 @@ pub async fn stroke_animal(
     target: Option<ranchpb::AnimalRef>,
 ) -> Result<ranchpb::StrokeAnimalReply> {
     let request = ranchpb::StrokeAnimalRequest { host_gid, target };
-    client
-        .call(service::RANCH, "StrokeAnimal", &request)
-        .await
+    client.call(service::RANCH, "StrokeAnimal", &request).await
 }
 
 /// 放蚊子（对好友牧场）。
@@ -156,9 +144,7 @@ pub async fn put_hazard(
 
 /// 查家园格子。
 pub async fn all_cells(client: &GameClient) -> Result<ranchpb::AllCellsReply> {
-    client
-        .call_empty(service::HOMESTEAD, "AllCells")
-        .await
+    client.call_empty(service::HOMESTEAD, "AllCells").await
 }
 
 /// 查设施详情。

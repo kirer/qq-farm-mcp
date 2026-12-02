@@ -74,9 +74,7 @@ pub async fn get_email_list(
     box_type: i32,
 ) -> Result<emailpb::GetEmailListReply> {
     let request = emailpb::GetEmailListRequest { box_type };
-    client
-        .call(service::EMAIL, "GetEmailList", &request)
-        .await
+    client.call(service::EMAIL, "GetEmailList", &request).await
 }
 
 /// 领单封邮件。
@@ -111,7 +109,5 @@ pub async fn batch_claim_email(
 
 /// 查生涯信息。
 pub async fn career_info(client: &GameClient) -> Result<careerpb::CareerInfoGetReply> {
-    client
-        .call_empty(service::CAREER, "CareerInfoGet")
-        .await
+    client.call_empty(service::CAREER, "CareerInfoGet").await
 }

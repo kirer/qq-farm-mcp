@@ -12,7 +12,9 @@ use crate::GameClient;
 // ==================== 图鉴 ====================
 
 /// 查图鉴列表。
-pub async fn illustrated_list(client: &GameClient) -> Result<illustratedpb::GetIllustratedListV2Reply> {
+pub async fn illustrated_list(
+    client: &GameClient,
+) -> Result<illustratedpb::GetIllustratedListV2Reply> {
     client
         .call_empty(service::ILLUSTRATED, "GetIllustratedListV2")
         .await
@@ -64,12 +66,8 @@ pub async fn dog_add_food(
 }
 
 /// 领狗狗技能礼。
-pub async fn claim_dog_skill_gifts(
-    client: &GameClient,
-) -> Result<dogpb::ClaimSkillGiftsReply> {
-    client
-        .call_empty(service::DOG, "ClaimSkillGifts")
-        .await
+pub async fn claim_dog_skill_gifts(client: &GameClient) -> Result<dogpb::ClaimSkillGiftsReply> {
+    client.call_empty(service::DOG, "ClaimSkillGifts").await
 }
 
 // ==================== 收集 ====================
@@ -97,15 +95,11 @@ pub async fn mystery_shop_buy(
     client: &GameClient,
     request: mysteryshoppb::BuyRequest,
 ) -> Result<mysteryshoppb::BuyReply> {
-    client
-        .call(service::MYSTERY_SHOP, "Buy", &request)
-        .await
+    client.call(service::MYSTERY_SHOP, "Buy", &request).await
 }
 
 /// 放弃神秘商店。
-pub async fn mystery_shop_abandon(
-    client: &GameClient,
-) -> Result<mysteryshoppb::AbandonReply> {
+pub async fn mystery_shop_abandon(client: &GameClient) -> Result<mysteryshoppb::AbandonReply> {
     let request = mysteryshoppb::AbandonRequest {};
     client
         .call(service::MYSTERY_SHOP, "Abandon", &request)
@@ -134,7 +128,9 @@ pub async fn bulletin_detail(
 // ==================== 红包 ====================
 
 /// 查今日红包领取状态。
-pub async fn red_packet_status(client: &GameClient) -> Result<redpacketpb::GetTodayClaimStatusReply> {
+pub async fn red_packet_status(
+    client: &GameClient,
+) -> Result<redpacketpb::GetTodayClaimStatusReply> {
     client
         .call_empty(service::RED_PACKET, "GetTodayClaimStatus")
         .await

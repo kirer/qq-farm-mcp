@@ -5,10 +5,9 @@
 //!
 //! 流程：start 出二维码 → poll 轮询状态 → confirm 换凭证并存盘。
 
-
 use anyhow::{Context, Result};
-use tokio::sync::Mutex;
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 use tracing::info;
 
 use base64::Engine as _;
@@ -63,12 +62,17 @@ impl LoginFlow {
 
         info!(target: "login", "已生成{channel_name}二维码");
 
+        // 同时给图片和字符画两种形式：图片在部分客户端不渲染，
+        // 字符画一定能显示出来，用手机直接扫屏幕即可
+        let ascii = render_ascii_qr(&qr.content);
+
         Ok(json!({
             "channel": channel_name,
             "image_base64": base64::engine::general_purpose::STANDARD.encode(&qr.image),
             "mime_type": qr.mime_type(),
             "content": qr.content,
-            "hint": "把二维码图片给用户扫，然后轮询 /login/poll"
+            "ascii": ascii,
+            "hint": "扫二维码；若看不到图片，用下面的字符画也能扫"
         }))
     }
 
@@ -102,13 +106,30 @@ impl LoginFlow {
         info!(target: "login", "登录凭证已获取");
         Ok(credentials)
     }
-
 }
 
 impl Default for LoginFlow {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 把二维码内容渲染成字符画。
+///
+/// 图片在某些客户端不渲染，字符画一定能显示，手机对着屏幕也能扫。
+/// 用半块字符（▀▄█）让两个像素合成一行，这样不会太高。
+fn render_ascii_qr(content: &str) -> String {
+    use qrcode::render::unicode;
+    use qrcode::{EcLevel, QrCode};
+
+    let Ok(code) = QrCode::with_error_correction_level(content, EcLevel::M) else {
+        return String::new();
+    };
+    code.render::<unicode::Dense1x2>()
+        .dark_color(unicode::Dense1x2::Light)
+        .light_color(unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build()
 }
 
 #[cfg(test)]

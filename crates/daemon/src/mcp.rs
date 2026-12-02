@@ -125,33 +125,43 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
                 .get("mime_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("image/jpeg");
-            let hint = result
-                .get("hint")
+            let ascii = result
+                .get("ascii")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .unwrap_or_default();
 
-            // 直接作为图片块返回，让客户端把它当图片显示，
-            // 而不是塞成 base64 文本让人自己保存文件
-            Ok(json!({
-                "_content": [
-                    { "type": "image", "data": image, "mimeType": mime },
-                    { "type": "text", "text": hint }
-                ]
-            }))
+            // 图片块 + 字符画双保险：部分客户端不渲染 MCP 图片，
+            // 字符画是纯文本，一定能显示，手机对着屏幕也能扫
+            let mut blocks = vec![json!({ "type": "image", "data": image, "mimeType": mime })];
+            if ascii.is_empty() {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": "二维码图片已生成，但字符画渲染失败。请重试 login_start。"
+                }));
+            } else {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("扫下面这个二维码（手机对着屏幕扫）：\n\n{ascii}")
+                }));
+            }
+
+            Ok(json!({ "_content": blocks }))
         }
         "login_poll" => state.login.poll().await,
         "login_confirm" => {
             let credentials = state.login.confirm().await?;
+            // 扫码阶段还没有 gid，先存 0；`connect` 登录成功后会回写真实 gid
             let id = state.manager.save_credentials(&credentials, 0)?;
             Ok(json!({
                 "account_id": id,
                 "nickname": credentials.nickname,
-                "next": "调用 connect 上线"
+                "gid": 0,
+                "next": "调用 connect 上线（gid 会在上线后自动回写）"
             }))
         }
         "tasks" => Ok(json!(state.scheduler.config())),
         "tasks_update" => {
-            let config: crate::tasks::TaskConfig = serde_json::from_value(args)?;
+            let config = merge_task_config(state.scheduler.config(), &args)?;
             state.scheduler.update_config(config.clone())?;
             Ok(json!(config))
         }
@@ -182,6 +192,31 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
             crate::dispatch::dispatch(&session.client, category, action, &params).await
         }
     }
+}
+
+fn merge_task_config(
+    mut current: crate::tasks::TaskConfig,
+    patch: &Value,
+) -> anyhow::Result<crate::tasks::TaskConfig> {
+    let patch = patch
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("任务配置更新必须是对象"))?;
+    macro_rules! update {
+        ($field:ident, $ty:ty) => {
+            if let Some(value) = patch.get(stringify!($field)) {
+                current.$field = serde_json::from_value::<$ty>(value.clone())
+                    .map_err(|error| anyhow::anyhow!("无效字段 {}: {error}", stringify!($field)))?;
+            }
+        };
+    }
+    update!(enabled, bool);
+    update!(farm_interval_seconds, u64);
+    update!(reward_interval_seconds, u64);
+    update!(auto_replant, bool);
+    update!(auto_claim_rewards, bool);
+    update!(auto_claim_email, bool);
+    update!(stagger_seconds, u64);
+    Ok(current)
 }
 
 /// 列出已保存账号。
@@ -228,7 +263,10 @@ fn disconnect(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
 /// 接口清单。
 fn endpoints(args: Value) -> Value {
     let filter = args.get("category").and_then(|v| v.as_str());
-    let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let matched: Vec<_> = catalog()
         .iter()
@@ -239,7 +277,10 @@ fn endpoints(args: Value) -> Value {
         let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
             std::collections::BTreeMap::new();
         for entry in &matched {
-            grouped.entry(entry.category).or_default().push(entry.method);
+            grouped
+                .entry(entry.category)
+                .or_default()
+                .push(entry.method);
         }
         let groups: serde_json::Map<String, Value> = grouped
             .into_iter()
@@ -360,7 +401,10 @@ fn tool_definitions() -> Vec<Value> {
     ];
 
     for (category, description) in [
-        ("farm", "农场：地块、播种、收获、浇水、除草、杀虫、施肥、背包、用户信息"),
+        (
+            "farm",
+            "农场：地块、播种、收获、浇水、除草、杀虫、施肥、背包、用户信息",
+        ),
         ("shop", "商店：商店列表、商品详情、购买、商城、月卡"),
         ("social", "社交：好友列表、好友申请、串门、互动记录"),
         ("task", "任务：任务列表、领奖励、邮件、生涯"),
@@ -429,7 +473,9 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "缺少工具 {expected}");
         }
-        for category in ["farm", "shop", "social", "task", "activity", "ranch", "misc"] {
+        for category in [
+            "farm", "shop", "social", "task", "activity", "ranch", "misc",
+        ] {
             let expected = format!("{category}_call");
             assert!(names.contains(&expected.as_str()), "缺少工具 {expected}");
         }
@@ -438,7 +484,10 @@ mod tests {
     #[test]
     fn business_tools_expose_all_actions() {
         for tool in tool_definitions() {
-            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let name = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let Some(category) = name.strip_suffix("_call") else {
                 continue;
             };
@@ -456,6 +505,35 @@ mod tests {
                 "{category} 的 action 数量应为 {expected}，实际 {actual}"
             );
         }
+    }
+
+    #[test]
+    fn tasks_update_merges_only_provided_fields() {
+        let current = crate::tasks::TaskConfig {
+            enabled: false,
+            farm_interval_seconds: 321,
+            reward_interval_seconds: 987,
+            auto_replant: false,
+            auto_claim_rewards: true,
+            auto_claim_email: false,
+            stagger_seconds: 11,
+        };
+        let updated = merge_task_config(current, &json!({ "auto_claim_email": true })).unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.farm_interval_seconds, 321);
+        assert_eq!(updated.reward_interval_seconds, 987);
+        assert!(!updated.auto_replant);
+        assert!(updated.auto_claim_email);
+        assert_eq!(updated.stagger_seconds, 11);
+    }
+
+    #[test]
+    fn tasks_update_rejects_wrong_field_type() {
+        let result = merge_task_config(
+            crate::tasks::TaskConfig::default(),
+            &json!({ "enabled": "yes" }),
+        );
+        assert!(result.is_err());
     }
 
     #[test]
@@ -512,7 +590,9 @@ mod tests {
         // 只测不依赖状态的路径
         let response = ok(json!(1), json!({"protocolVersion": PROTOCOL_VERSION}));
         assert_eq!(
-            response.pointer("/result/protocolVersion").and_then(|v| v.as_str()),
+            response
+                .pointer("/result/protocolVersion")
+                .and_then(|v| v.as_str()),
             Some("2024-11-05")
         );
     }
