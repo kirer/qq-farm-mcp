@@ -1,0 +1,8 @@
+target/
+data/
+doc/
+skills/
+scripts/
+.DS_Store
+**/.DS_Store
+*.log

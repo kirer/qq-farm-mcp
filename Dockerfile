@@ -17,14 +17,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN mkdir -p /usr/local/cargo && printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
 
+ARG CARGO_PROFILE=deploy
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
-    cargo build --release --bin qqfarm-daemon && \
-    cp /build/target/release/qqfarm-daemon /usr/local/bin/qqfarm-daemon
+    cargo build --profile "${CARGO_PROFILE}" --bin qqfarm-daemon && \
+    cp "/build/target/${CARGO_PROFILE}/qqfarm-daemon" /usr/local/bin/qqfarm-daemon
 
 # ---- 运行镜像 ----
 FROM docker.m.daocloud.io/library/debian:bookworm-slim

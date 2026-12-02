@@ -264,10 +264,11 @@ impl Manager {
         count
     }
 
-    /// 启动时把已保存且可用的账号全部连上。
+    /// 启动时把已保存且可用的账号全部**并发**连上。
     ///
-    /// 单个账号失败不影响其他账号，失败会记日志。
-    pub async fn connect_all_saved(&self) -> Vec<(String, Result<()>)> {
+    /// 单个账号失败不影响其他账号，失败会记日志；`accounts.json` 写入受
+    /// `store::STORE_IO_LOCK` 保护，多账号并发续期/回写 gid 安全无竞态。
+    pub async fn connect_all_saved(self: &Arc<Self>) -> Vec<(String, Result<()>)> {
         let store = match AccountStore::load(&self.data_dir) {
             Ok(store) => store,
             Err(error) => {
@@ -276,8 +277,8 @@ impl Manager {
             }
         };
 
-        let mut results = Vec::new();
-        for account in store.accounts.clone() {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, account) in store.accounts.into_iter().enumerate() {
             if !account.is_usable() && !account.can_refresh() {
                 warn!(
                     target: "manager",
@@ -286,15 +287,29 @@ impl Manager {
                 );
                 continue;
             }
-            let id = account.id.clone();
-            let result = self
-                .connect(Some(&id))
-                .await
-                .map(|_| ())
-                .map_err(|error| anyhow::anyhow!("{error:#}"));
-            results.push((id, result));
+            let manager = self.clone();
+            let id = account.id;
+            set.spawn(async move {
+                let result = manager
+                    .connect(Some(&id))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| anyhow::anyhow!("{error:#}"));
+                (idx, id, result)
+            });
         }
-        results
+
+        let mut ordered = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                ordered.push(item);
+            }
+        }
+        ordered.sort_by_key(|(idx, _, _)| *idx);
+        ordered
+            .into_iter()
+            .map(|(_, id, result)| (id, result))
+            .collect()
     }
 
     /// 登录成功后把游戏内 gid 写回账号库。
@@ -302,17 +317,20 @@ impl Manager {
     /// 扫码阶段拿不到 gid（要等游戏 Login 回包），所以保存凭证时只能是 0，
     /// 必须在上线后补写，否则 `accounts` 列表长期显示 gid=0。
     pub fn update_account_gid(&self, account_id: &str, gid: i64) -> Result<()> {
-        let mut store = AccountStore::load(&self.data_dir)?;
-        let Some(account) = store.accounts.iter_mut().find(|item| item.id == account_id) else {
-            anyhow::bail!("找不到账号 {account_id}");
-        };
-        if account.gid == gid {
-            return Ok(());
+        let changed = crate::store::mutate_store(&self.data_dir, |store| {
+            let Some(account) = store.accounts.iter_mut().find(|item| item.id == account_id) else {
+                anyhow::bail!("找不到账号 {account_id}");
+            };
+            if account.gid == gid {
+                return Ok(false);
+            }
+            account.gid = gid;
+            account.updated_at = crate::store::now_secs();
+            Ok(true)
+        })?;
+        if changed {
+            info!(target: "manager", "账号 {account_id} 已回写 gid={gid}");
         }
-        account.gid = gid;
-        account.updated_at = crate::store::now_secs();
-        store.save(&self.data_dir)?;
-        info!(target: "manager", "账号 {account_id} 已回写 gid={gid}");
         Ok(())
     }
 
@@ -321,16 +339,17 @@ impl Manager {
     /// 扫码阶段拿不到 gid（要等游戏 Login 回包），调用方通常传 0。
     /// 重新扫码时不能把已回写的真实 gid 冲成 0，否则 `accounts` 会倒退。
     pub fn save_credentials(&self, credentials: &Credentials, gid: i64) -> Result<String> {
-        let mut store = AccountStore::load(&self.data_dir)?;
-        let mut account = AccountStore::account_from_credentials(credentials, gid)?;
-        if account.gid == 0 {
-            if let Some(existing) = store.find(&account.id) {
-                account.gid = existing.gid;
+        let id = crate::store::mutate_store(&self.data_dir, |store| {
+            let mut account = AccountStore::account_from_credentials(credentials, gid)?;
+            if account.gid == 0 {
+                if let Some(existing) = store.find(&account.id) {
+                    account.gid = existing.gid;
+                }
             }
-        }
-        let id = account.id.clone();
-        store.upsert(account);
-        store.save(&self.data_dir)?;
+            let id = account.id.clone();
+            store.upsert(account);
+            Ok(id)
+        })?;
         info!(target: "manager", "账号 {id} 凭证已保存");
         Ok(id)
     }

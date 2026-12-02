@@ -335,6 +335,29 @@ pub async fn ensure_credentials(
 /// 强制用 refresh_token 刷新指定账号的微信凭证与 loginBuffer，并原子落盘。
 ///
 /// 适用场景：凭证未到 `expires_at` 但已被微信侧失效（如 `ManualAuth 被拒绝`）。
+/// 串行化对 `accounts.json` 的读-改-写，避免多账号并发续期/回写 gid 时互相覆盖。
+static STORE_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// 原子地重读 `accounts.json`、更新单个账号并落盘。
+pub fn upsert_account(data_dir: &Path, account: Account) -> Result<()> {
+    let _guard = STORE_IO_LOCK.lock();
+    let mut store = AccountStore::load(data_dir)?;
+    store.upsert(account);
+    store.save(data_dir)
+}
+
+/// 原子地重读 `accounts.json` 并按闭包原地修改后落盘。
+pub fn mutate_store<R>(
+    data_dir: &Path,
+    f: impl FnOnce(&mut AccountStore) -> Result<R>,
+) -> Result<R> {
+    let _guard = STORE_IO_LOCK.lock();
+    let mut store = AccountStore::load(data_dir)?;
+    let out = f(&mut store)?;
+    store.save(data_dir)?;
+    Ok(out)
+}
+
 pub async fn refresh_account_credentials(
     data_dir: &Path,
     account: Account,
@@ -349,15 +372,13 @@ pub async fn refresh_account_credentials(
         anyhow::bail!("账号 {target_id} 缺少续期凭证，需要重新扫码");
     }
 
-    let mut store = AccountStore::load(data_dir)?;
     info!(target: "store", "账号 {} 正在续期并刷新 loginBuffer...", target_id);
     let refreshed = qqfarm_login::refresh_access_credentials(&account.to_credentials()).await?;
 
     let mut updated = account;
     updated.apply_credentials(&refreshed);
-    // Access/refresh token 会轮换，先持久化，防止 buffer 请求失败后丢失新 refresh token。
-    store.upsert(updated.clone());
-    store.save(data_dir)?;
+    // Access/refresh token 会轮换，先原子持久化，防止 buffer 请求失败后丢失新 refresh token。
+    upsert_account(data_dir, updated.clone())?;
 
     let mut refreshed = updated.to_credentials();
     match qqfarm_login::refresh_login_buffer(&refreshed).await {
@@ -369,8 +390,7 @@ pub async fn refresh_account_credentials(
         }
     }
     updated.apply_credentials(&refreshed);
-    store.upsert(updated.clone());
-    store.save(data_dir)?;
+    upsert_account(data_dir, updated.clone())?;
     info!(target: "store", "账号 {} 续期完成并已保存", target_id);
     Ok((updated, true))
 }

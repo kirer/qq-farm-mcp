@@ -66,24 +66,28 @@ async fn main() -> Result<()> {
         config,
     ));
 
-    // 自动连上所有已保存且可用的账号
-    info!(target: "daemon", "正在恢复已保存的账号...");
-    let results = manager.connect_all_saved().await;
-    if results.is_empty() {
-        info!(target: "daemon", "没有已保存的账号，请通过接口或 MCP 扫码登录");
-    }
-    for (id, result) in results {
-        match result {
-            Ok(()) => info!(target: "daemon", "账号 {id} 恢复成功"),
-            Err(error) => warn!(target: "daemon", "账号 {id} 恢复失败: {error:#}"),
+    // 后台并发恢复已保存账号，不阻塞 HTTP 控制端口监听（/health 与 /mcp 秒级就绪）
+    let restore_manager = manager.clone();
+    tokio::spawn(async move {
+        info!(target: "daemon", "正在后台并发恢复已保存的账号...");
+        let results = restore_manager.connect_all_saved().await;
+        if results.is_empty() {
+            info!(target: "daemon", "没有已保存的账号，请通过接口或 MCP 扫码登录");
         }
-    }
+        for (id, result) in results {
+            match result {
+                Ok(()) => info!(target: "daemon", "账号 {id} 恢复成功"),
+                Err(error) => warn!(target: "daemon", "账号 {id} 恢复失败: {error:#}"),
+            }
+        }
+    });
 
     // 启动定时任务
-    let _scheduler_handle = scheduler.clone().spawn();
+    let scheduler_handle = scheduler.clone().spawn();
 
-    // 启动控制接口
+    // 启动控制接口，并监听 SIGINT/SIGTERM 以便 Docker 重建时毫秒级优雅退出（免等 10 秒超时）
     let listen = std::env::var("QQFARM_LISTEN").unwrap_or_else(|_| "127.0.0.1:9527".to_string());
+    let shutdown_manager = manager.clone();
     let state = Arc::new(api::ApiState {
         manager,
         scheduler,
@@ -93,7 +97,36 @@ async fn main() -> Result<()> {
     });
 
     info!(target: "daemon", "常驻服务就绪");
-    api::serve(listen, state).await
+    tokio::select! {
+        res = api::serve(listen, state) => res,
+        _ = shutdown_signal() => {
+            info!(target: "daemon", "收到退出信号，正在优雅关闭...");
+            scheduler_handle.abort();
+            shutdown_manager.disconnect_all();
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 /// TSDK WASM 路径。
