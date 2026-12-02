@@ -15,10 +15,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
+RUN mkdir -p /usr/local/cargo && printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin qqfarm-daemon
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --bin qqfarm-daemon && \
+    cp /build/target/release/qqfarm-daemon /usr/local/bin/qqfarm-daemon
 
 # ---- 运行镜像 ----
 FROM docker.m.daocloud.io/library/debian:bookworm-slim
@@ -31,7 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY --from=builder /build/target/release/qqfarm-daemon /usr/local/bin/qqfarm-daemon
+COPY --from=builder /usr/local/bin/qqfarm-daemon /usr/local/bin/qqfarm-daemon
 COPY --from=builder /build/crates/tsdk/assets/tsdk.wasm /app/tsdk.wasm
 
 ENV QQFARM_TSDK_WASM=/app/tsdk.wasm

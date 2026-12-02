@@ -13,8 +13,10 @@ mod login;
 mod manager;
 mod mcp;
 mod overview;
+mod routine;
 mod store;
 mod tasks;
+mod throttle;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,8 +58,13 @@ async fn main() -> Result<()> {
     let token = load_or_create_token(&data_dir)?;
 
     let manager = Arc::new(Manager::new(tsdk_path, data_dir.clone()));
+    let daily_tracker = Arc::new(throttle::DailyTracker::new());
     let config = TaskConfig::load(&data_dir)?;
-    let scheduler = Arc::new(Scheduler::new(manager.clone(), config));
+    let scheduler = Arc::new(Scheduler::new(
+        manager.clone(),
+        daily_tracker.clone(),
+        config,
+    ));
 
     // 自动连上所有已保存且可用的账号
     info!(target: "daemon", "正在恢复已保存的账号...");
@@ -81,6 +88,7 @@ async fn main() -> Result<()> {
         manager,
         scheduler,
         login: Arc::new(login::LoginFlow::new()),
+        daily_tracker,
         token,
     });
 

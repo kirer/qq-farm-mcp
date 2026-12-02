@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::manager::Manager;
 use crate::tasks::Scheduler;
+use crate::throttle::DailyTracker;
 
 /// 请求上限，防止超大 body 打爆内存。
 const MAX_BODY: usize = 1024 * 1024;
@@ -24,6 +25,7 @@ pub struct ApiState {
     pub manager: Arc<Manager>,
     pub scheduler: Arc<Scheduler>,
     pub login: Arc<crate::login::LoginFlow>,
+    pub daily_tracker: Arc<DailyTracker>,
     pub token: String,
 }
 

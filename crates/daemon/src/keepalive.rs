@@ -121,8 +121,8 @@ async fn notify_loop(client: GameClient) {
                 if let Some(basic) = notify.basic {
                     client.update_user_stats(
                         (basic.level > 0).then_some(basic.level as i32),
-                        (basic.gold >= 0).then_some(basic.gold),
-                        (basic.exp >= 0).then_some(basic.exp),
+                        (basic.gold > 0).then_some(basic.gold),
+                        (basic.exp > 0).then_some(basic.exp),
                     );
                 }
             }

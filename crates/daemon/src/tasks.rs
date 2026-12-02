@@ -1,25 +1,29 @@
 //! 定时任务
 //!
-//! 每个账号按自己的计划跑：收菜、务农、领奖等。
+//! 每个账号按自己的计划跑：农场打理与自动收菜（默认不主动补种）、
+//! 牧场清理/触发产出/正常收获（不主动养殖）、每日任务（含随机好友清虫清草互动）
+//! 与每日福利（分享、农场/牧场免费礼包、邮件、红包、图鉴、狗礼、月卡）。
 //!
-//! 几条设计原则：
-//!
-//! 1. **错峰**：多账号不在同一秒一起发请求，否则请求量瞬间叠加很容易被风控。
+//! 设计原则：
+//! 1. **错峰**：多账号在后台调度时错峰执行，避免周期性请求叠加。
 //! 2. **失败不中断**：单个动作失败只记日志，继续跑后面的，不影响整个周期。
-//! 3. **不做危险操作**：默认只做"收、种、浇、喂、领"这类常规动作。
-//! 4. **可随时关闭**：配置改动立即生效，不用重启。
+//! 3. **安全默认**：收菜与牧场收获后默认不主动种菜/养殖，好友互动只清虫清草绝不放虫放草。
+//! 4. **可随时调整**：配置改动立即生效并持久化到 `tasks.json`，不用重启。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
-
-use qqfarm_api::{farm, task, GameClient};
+use tracing::{info, warn};
 
 use crate::manager::Manager;
+use crate::routine::{
+    claim_daily, maintain_farm, maintain_ranch, DailyClaimOptions, FarmMaintainOptions,
+    RanchMaintainOptions,
+};
 use crate::store::now_secs;
+use crate::throttle::DailyTracker;
 
 /// 自动化配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,21 +31,30 @@ pub struct TaskConfig {
     /// 总开关。
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// 收菜 + 补种周期（秒）。默认 10 分钟。
+    /// 农场 + 牧场巡检周期（秒）。默认 10 分钟。
     #[serde(default = "default_farm_interval")]
     pub farm_interval_seconds: u64,
-    /// 领奖周期（秒）。默认 30 分钟。
+    /// 任务与每日福利周期（秒）。默认 30 分钟。
     #[serde(default = "default_reward_interval")]
     pub reward_interval_seconds: u64,
-    /// 收菜后是否自动补种。
-    #[serde(default = "default_true")]
+    /// 收菜后是否自动补种（默认 false：不主动种菜）。
+    #[serde(default = "default_false")]
     pub auto_replant: bool,
-    /// 是否自动领任务奖励。
+    /// 是否自动巡检牧场（清理污物、触发产出、成熟动物与货架正常收获；不自动养殖）。
+    #[serde(default = "default_true")]
+    pub auto_ranch: bool,
+    /// 是否自动领农场与牧场任务奖励及活跃宝箱。
     #[serde(default = "default_true")]
     pub auto_claim_rewards: bool,
     /// 是否自动领邮件。
     #[serde(default = "default_true")]
     pub auto_claim_email: bool,
+    /// 是否自动领每日福利（每日分享、农场免费农药/化肥礼包、牧场免费罐头礼包、红包、图鉴、狗礼、月卡）。
+    #[serde(default = "default_true")]
+    pub auto_daily_benefits: bool,
+    /// 每日任务未完成好友互动时，是否随机找好友帮忙清虫/清草（绝不放虫放草）。
+    #[serde(default = "default_true")]
+    pub auto_friend_interact: bool,
     /// 多账号之间的错峰间隔（秒）。默认 20 秒。
     #[serde(default = "default_stagger")]
     pub stagger_seconds: u64,
@@ -49,6 +62,9 @@ pub struct TaskConfig {
 
 fn default_true() -> bool {
     true
+}
+fn default_false() -> bool {
+    false
 }
 fn default_farm_interval() -> u64 {
     600
@@ -66,9 +82,12 @@ impl Default for TaskConfig {
             enabled: true,
             farm_interval_seconds: default_farm_interval(),
             reward_interval_seconds: default_reward_interval(),
-            auto_replant: true,
+            auto_replant: false,
+            auto_ranch: true,
             auto_claim_rewards: true,
             auto_claim_email: true,
+            auto_daily_benefits: true,
+            auto_friend_interact: true,
             stagger_seconds: default_stagger(),
         }
     }
@@ -121,128 +140,22 @@ fn validate_config(config: &TaskConfig) -> Result<()> {
     Ok(())
 }
 
-/// 一次农场周期的执行结果。
-#[derive(Debug, Default, Serialize)]
-pub struct FarmRun {
-    pub harvested: usize,
-    pub planted: usize,
-    pub watered: usize,
-    pub weeded: usize,
-    pub debugged: usize,
-    pub errors: Vec<String>,
-}
-
-/// 跑一次农场周期：收成熟作物、补种、处理水草虫。
-pub async fn run_farm_cycle(client: &GameClient, config: &TaskConfig) -> FarmRun {
-    let mut run = FarmRun::default();
-
-    // 1. 查所有地块
-    let lands = match farm::all_lands(client).await {
-        Ok(reply) => reply,
-        Err(error) => {
-            run.errors.push(format!("查询地块失败: {error}"));
-            return run;
-        }
-    };
-
-    // 2. 一键务农：浇水、除草、杀虫一次搞定
-    let all_land_ids: Vec<i64> = lands.lands.iter().map(|land| land.id).collect();
-    match farm::farming(client, &all_land_ids).await {
-        Ok(_) => debug!(target: "task", "一键务农完成"),
-        Err(error) => run.errors.push(format!("务农失败: {error}")),
-    }
-
-    // 3. 收成熟作物
-    let mature: Vec<i64> = collect_mature_land_ids(&lands);
-    if !mature.is_empty() {
-        // 一次请求收完，比分块请求更接近官方客户端行为
-        match farm::harvest(client, &mature, false).await {
-            Ok(_) => run.harvested = mature.len(),
-            Err(error) => run.errors.push(format!("收获失败: {error}")),
-        }
-    }
-
-    // 4. 清理枯死作物并补种
-    let dead: Vec<i64> = collect_dead_land_ids(&lands);
-    if config.auto_replant && !dead.is_empty() {
-        if let Err(error) = farm::remove_plant(client, &dead).await {
-            run.errors.push(format!("铲除枯死作物失败: {error}"));
-        }
-    }
-
-    let mut replant_targets = mature;
-    replant_targets.extend(dead);
-    if config.auto_replant && !replant_targets.is_empty() {
-        if let Ok(bag) = farm::bag(client).await {
-            if let Some(seed_id) = pick_seed(&bag) {
-                let plantings: Vec<(i64, i64)> = replant_targets
-                    .iter()
-                    .map(|land_id| (*land_id, seed_id))
-                    .collect();
-                match farm::plant(client, &plantings).await {
-                    Ok(_) => run.planted = replant_targets.len(),
-                    Err(error) => run.errors.push(format!("补种失败: {error}")),
-                }
-            }
-        }
-    }
-
-    run
-}
-
-/// 跑一次领奖：任务奖励 + 邮件。
-pub async fn run_reward_cycle(client: &GameClient, config: &TaskConfig) -> Vec<String> {
-    let mut errors = Vec::new();
-
-    if config.auto_claim_rewards {
-        if let Ok(info) = task::task_info(client).await {
-            let claimable: Vec<i64> = collect_claimable_tasks(&info);
-            if !claimable.is_empty() {
-                match task::batch_claim_task_reward(client, &claimable, false).await {
-                    Ok(_) => info!(target: "task", "领取 {} 个任务奖励", claimable.len()),
-                    Err(error) => errors.push(format!("领任务奖励失败: {error}")),
-                }
-            }
-        }
-    }
-
-    if config.auto_claim_email {
-        for box_type in [1, 2] {
-            if let Ok(list) = task::get_email_list(client, box_type).await {
-                let claimable = collect_claimable_emails(&list);
-                if !claimable.is_empty() {
-                    let mut claimed = 0;
-                    for email_id in &claimable {
-                        match task::batch_claim_email(client, box_type, email_id).await {
-                            Ok(_) => claimed += 1,
-                            Err(error) => {
-                                errors.push(format!("领邮件(box={box_type}) {email_id} 失败: {error}"));
-                                break;
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    if claimed > 0 {
-                        info!(target: "task", "领取箱子 {box_type} 的 {claimed} 封邮件");
-                    }
-                }
-            }
-        }
-    }
-
-    errors
-}
-
 /// 后台调度器。
 pub struct Scheduler {
     manager: Arc<Manager>,
+    daily_tracker: Arc<DailyTracker>,
     config: Arc<parking_lot::Mutex<TaskConfig>>,
 }
 
 impl Scheduler {
-    pub fn new(manager: Arc<Manager>, config: TaskConfig) -> Self {
+    pub fn new(
+        manager: Arc<Manager>,
+        daily_tracker: Arc<DailyTracker>,
+        config: TaskConfig,
+    ) -> Self {
         Self {
             manager,
+            daily_tracker,
             config: Arc::new(parking_lot::Mutex::new(config)),
         }
     }
@@ -294,28 +207,95 @@ impl Scheduler {
                 }
 
                 for (index, session) in sessions.iter().enumerate() {
-                    // 多账号错峰，避免请求叠加
+                    // 多账号错峰，避免周期性请求叠加
                     if index > 0 {
                         tokio::time::sleep(Duration::from_secs(config.stagger_seconds)).await;
                     }
 
                     if do_farm {
-                        let run = run_farm_cycle(&session.client, &config).await;
-                        if run.harvested > 0 || run.planted > 0 {
+                        let farm_opts = FarmMaintainOptions {
+                            care: true,
+                            harvest: true,
+                            replant: config.auto_replant,
+                            dry_run: false,
+                        };
+                        let farm_run = maintain_farm(session, &farm_opts).await;
+                        if farm_run.cared > 0 || farm_run.harvested > 0 || farm_run.planted > 0 {
                             info!(
                                 target: "task",
-                                "[{}] 收 {} 块、种 {} 块",
-                                session.nickname, run.harvested, run.planted
+                                "[{}] 农场：务农 {} 块、收 {} 块、种 {} 块",
+                                session.nickname,
+                                farm_run.cared,
+                                farm_run.harvested,
+                                farm_run.planted
                             );
                         }
-                        for error in &run.errors {
+                        for error in &farm_run.errors {
                             warn!(target: "task", "[{}] {error}", session.nickname);
+                        }
+
+                        if config.auto_ranch {
+                            let ranch_run =
+                                maintain_ranch(session, &RanchMaintainOptions::default()).await;
+                            if ranch_run.cleaned_hazards > 0
+                                || ranch_run.triggered_produce > 0
+                                || ranch_run.harvested_ranches > 0
+                            {
+                                info!(
+                                    target: "task",
+                                    "[{}] 牧场：清理 {} 处、触发产出 {} 只、收获 {} 棚（{}货架/{}成熟动物）",
+                                    session.nickname,
+                                    ranch_run.cleaned_hazards,
+                                    ranch_run.triggered_produce,
+                                    ranch_run.harvested_ranches,
+                                    ranch_run.harvested_shelves,
+                                    ranch_run.harvested_animals
+                                );
+                            }
+                            for error in &ranch_run.errors {
+                                warn!(target: "task", "[{}] {error}", session.nickname);
+                            }
                         }
                     }
 
                     if do_reward {
-                        let errors = run_reward_cycle(&session.client, &config).await;
-                        for error in &errors {
+                        let daily_opts = DailyClaimOptions {
+                            tasks: config.auto_claim_rewards,
+                            friend_interact: config.auto_friend_interact,
+                            share: config.auto_daily_benefits,
+                            farm_mall: config.auto_daily_benefits,
+                            ranch_mall: config.auto_daily_benefits,
+                            email: config.auto_claim_email,
+                            red_packet: config.auto_daily_benefits,
+                            illustrated: config.auto_daily_benefits,
+                            dog_gifts: config.auto_daily_benefits,
+                            month_card: config.auto_daily_benefits,
+                            dry_run: false,
+                        };
+                        let daily_run =
+                            claim_daily(session, &self.daily_tracker, &daily_opts).await;
+                        if daily_run.farm_tasks_claimed > 0
+                            || daily_run.ranch_tasks_claimed > 0
+                            || daily_run.share_claimed
+                            || daily_run.farm_mall_claimed > 0
+                            || daily_run.ranch_mall_claimed > 0
+                            || daily_run.emails_claimed > 0
+                            || daily_run.friend_interacted.is_some()
+                        {
+                            info!(
+                                target: "task",
+                                "[{}] 日常领奖：任务(农{}/牧{}) 分享({}) 礼包(农{}/牧{}) 邮件({}) 好友互动({:?})",
+                                session.nickname,
+                                daily_run.farm_tasks_claimed,
+                                daily_run.ranch_tasks_claimed,
+                                daily_run.share_claimed,
+                                daily_run.farm_mall_claimed,
+                                daily_run.ranch_mall_claimed,
+                                daily_run.emails_claimed,
+                                daily_run.friend_interacted
+                            );
+                        }
+                        for error in &daily_run.errors {
                             warn!(target: "task", "[{}] {error}", session.nickname);
                         }
                     }
@@ -332,103 +312,6 @@ impl Scheduler {
     }
 }
 
-// ==================== 从响应里提取可操作目标 ====================
-
-/// 找出可收获的地块。
-fn collect_mature_land_ids(lands: &qqfarm_proto::gamepb::plantpb::AllLandsReply) -> Vec<i64> {
-    lands
-        .lands
-        .iter()
-        .filter(|land| land.unlocked && is_mature(land))
-        .map(|land| land.id)
-        .collect()
-}
-
-/// 找出枯死待清理的地块。
-fn collect_dead_land_ids(lands: &qqfarm_proto::gamepb::plantpb::AllLandsReply) -> Vec<i64> {
-    lands
-        .lands
-        .iter()
-        .filter(|land| land.unlocked && is_dead(land))
-        .map(|land| land.id)
-        .collect()
-}
-
-/// 作物是否成熟可收。
-///
-/// 服务端 `phases` 是“当前阶段 + 后续阶段”的后缀列表，第一条才是当前阶段。
-/// 粗状态 `phase == 6` 或详细阶段 `19` 均表示成熟（排除 `7 = 枯死`）。
-fn is_mature(land: &qqfarm_proto::gamepb::plantpb::LandInfo) -> bool {
-    let Some(plant) = &land.plant else {
-        return false;
-    };
-    let Some(current) = plant.phases.first() else {
-        return false;
-    };
-    current.phase != 7 && (current.phase == 6 || current.phase == 19 || current.phase_id == 19)
-}
-
-/// 作物是否已枯死（`phase == 7`）。
-fn is_dead(land: &qqfarm_proto::gamepb::plantpb::LandInfo) -> bool {
-    let Some(plant) = &land.plant else {
-        return false;
-    };
-    plant
-        .phases
-        .first()
-        .is_some_and(|current| current.phase == 7)
-}
-
-/// 从背包挑一个种子。
-///
-/// 对齐 `Plant.json`：种子 ID 范围为 `20001..=29998`。
-fn pick_seed(bag: &qqfarm_proto::gamepb::itempb::BagReply) -> Option<i64> {
-    let item_bag = bag.item_bag.as_ref()?;
-    item_bag
-        .items
-        .iter()
-        .filter(|item| item.count > 0)
-        .find(|item| (20_000..30_000).contains(&item.id))
-        .map(|item| item.id)
-}
-
-/// 找出可领奖的任务（必须已解锁、未领取且进度达标，跨三类列表按 ID 去重）。
-fn collect_claimable_tasks(info: &qqfarm_proto::gamepb::taskpb::TaskInfoReply) -> Vec<i64> {
-    let Some(detail) = info.task_info.as_ref() else {
-        return Vec::new();
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut ids = Vec::new();
-    for task in detail
-        .daily_tasks
-        .iter()
-        .chain(detail.growth_tasks.iter())
-        .chain(detail.tasks.iter())
-    {
-        if task.id > 0
-            && task.is_unlocked
-            && !task.is_claimed
-            && task.total_progress > 0
-            && task.progress >= task.total_progress
-            && seen.insert(task.id)
-        {
-            ids.push(task.id);
-        }
-    }
-    ids
-}
-
-/// 找出可领奖的邮件。
-fn collect_claimable_emails(
-    list: &qqfarm_proto::gamepb::emailpb::GetEmailListReply,
-) -> Vec<String> {
-    list.emails
-        .iter()
-        .filter(|email| !email.claimed && email.has_reward)
-        .map(|email| email.id.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,7 +323,10 @@ mod tests {
         assert_eq!(config.farm_interval_seconds, 600);
         assert_eq!(config.reward_interval_seconds, 1800);
         assert_eq!(config.stagger_seconds, 20);
-        assert!(config.auto_replant);
+        assert!(!config.auto_replant, "默认收菜后不主动补种");
+        assert!(config.auto_ranch);
+        assert!(config.auto_daily_benefits);
+        assert!(config.auto_friend_interact);
         assert!(validate_config(&config).is_ok());
     }
 
@@ -449,12 +335,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = TaskConfig {
             farm_interval_seconds: 300,
+            auto_ranch: false,
             ..TaskConfig::default()
         };
         config.save(dir.path()).unwrap();
 
         let loaded = TaskConfig::load(dir.path()).unwrap();
         assert_eq!(loaded.farm_interval_seconds, 300);
+        assert!(!loaded.auto_ranch);
+        assert!(!loaded.auto_replant);
     }
 
     #[test]
@@ -462,6 +351,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded = TaskConfig::load(dir.path()).unwrap();
         assert_eq!(loaded.farm_interval_seconds, 600);
+        assert!(!loaded.auto_replant);
     }
 
     #[test]

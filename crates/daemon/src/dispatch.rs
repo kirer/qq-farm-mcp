@@ -215,6 +215,29 @@ pub async fn dispatch(
     action: &str,
     params: &Value,
 ) -> Result<Value> {
+    let include_raw = params
+        .get("include_raw")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut result = dispatch_inner(client, category, action, params).await?;
+    // 默认去掉超长的 raw_base64，避免触发大结果落盘和浪费上下文；
+    // 仅当显式传 include_raw=true，或该接口本身只返回 raw_base64（无 ok 字段）时保留。
+    if !include_raw {
+        if let Value::Object(obj) = &mut result {
+            if obj.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                obj.remove("raw_base64");
+            }
+        }
+    }
+    Ok(result)
+}
+
+async fn dispatch_inner(
+    client: &GameClient,
+    category: &str,
+    action: &str,
+    params: &Value,
+) -> Result<Value> {
     use qqfarm_api::{activity, farm, misc, ranch, shop, social, task};
 
     // 参数提取辅助

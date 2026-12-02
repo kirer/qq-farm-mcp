@@ -185,6 +185,11 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
             state.scheduler.update_config(config.clone())?;
             Ok(json!(config))
         }
+        "daily_routine" => handle_daily_routine(&args, state).await,
+        "farm_maintain" => handle_farm_maintain(&args, state).await,
+        "ranch_maintain" => handle_ranch_maintain(&args, state).await,
+        "daily_claim" => handle_daily_claim(&args, state).await,
+        "friend_batch" => handle_friend_batch(&args, state).await,
         "endpoints" => Ok(endpoints(args)),
         _ => {
             let Some(category) = name.strip_suffix("_call") else {
@@ -208,8 +213,20 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
                     .ok_or_else(|| anyhow::anyhow!("没有在线账号，请先 connect"))?,
             };
 
-            debug!(target: "mcp", "调用 {category}.{action}");
-            crate::dispatch::dispatch(&session.client, category, action, &params).await
+            let is_write = catalog()
+                .iter()
+                .find(|entry| entry.category == category && entry.method == action)
+                .is_some_and(|entry| entry.writes);
+
+            debug!(target: "mcp", "调用 {category}.{action} (writes={is_write})");
+            if is_write {
+                session
+                    .write_throttle
+                    .run(|| crate::dispatch::dispatch(&session.client, category, action, &params))
+                    .await
+            } else {
+                crate::dispatch::dispatch(&session.client, category, action, &params).await
+            }
         }
     }
 }
@@ -233,10 +250,161 @@ fn merge_task_config(
     update!(farm_interval_seconds, u64);
     update!(reward_interval_seconds, u64);
     update!(auto_replant, bool);
+    update!(auto_ranch, bool);
     update!(auto_claim_rewards, bool);
     update!(auto_claim_email, bool);
+    update!(auto_daily_benefits, bool);
+    update!(auto_friend_interact, bool);
     update!(stagger_seconds, u64);
     Ok(current)
+}
+
+fn parse_account_ids(args: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = args.get("account_ids").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(String::from)
+            .collect();
+        if !ids.is_empty() {
+            return Some(ids);
+        }
+    }
+    if let Some(id) = args
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(vec![id.to_string()]);
+    }
+    None
+}
+
+fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+async fn handle_daily_routine(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let dry_run = bool_arg(args, "dry_run", false);
+    let do_farm = bool_arg(args, "farm", true);
+    let do_ranch = bool_arg(args, "ranch", true);
+    let do_daily = bool_arg(args, "daily", true);
+
+    let options = crate::routine::RoutineOptions {
+        farm: do_farm.then(|| crate::routine::FarmMaintainOptions {
+            care: bool_arg(args, "care", true),
+            harvest: bool_arg(args, "harvest", true),
+            replant: bool_arg(args, "replant", false),
+            dry_run,
+        }),
+        ranch: do_ranch.then(|| crate::routine::RanchMaintainOptions {
+            clean: bool_arg(args, "clean", true),
+            produce: bool_arg(args, "produce", true),
+            harvest: bool_arg(args, "ranch_harvest", true),
+            dry_run,
+        }),
+        daily: do_daily.then(|| crate::routine::DailyClaimOptions {
+            tasks: bool_arg(args, "tasks", true),
+            friend_interact: bool_arg(args, "friend_interact", true),
+            share: bool_arg(args, "share", true),
+            farm_mall: bool_arg(args, "farm_mall", true),
+            ranch_mall: bool_arg(args, "ranch_mall", true),
+            email: bool_arg(args, "email", true),
+            red_packet: bool_arg(args, "red_packet", true),
+            illustrated: bool_arg(args, "illustrated", true),
+            dog_gifts: bool_arg(args, "dog_gifts", true),
+            month_card: bool_arg(args, "month_card", true),
+            dry_run,
+        }),
+        dry_run,
+    };
+
+    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+}
+
+async fn handle_farm_maintain(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let dry_run = bool_arg(args, "dry_run", false);
+    let options = crate::routine::RoutineOptions {
+        farm: Some(crate::routine::FarmMaintainOptions {
+            care: bool_arg(args, "care", true),
+            harvest: bool_arg(args, "harvest", true),
+            replant: bool_arg(args, "replant", false),
+            dry_run,
+        }),
+        ranch: None,
+        daily: None,
+        dry_run,
+    };
+    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+}
+
+async fn handle_ranch_maintain(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let dry_run = bool_arg(args, "dry_run", false);
+    let options = crate::routine::RoutineOptions {
+        farm: None,
+        ranch: Some(crate::routine::RanchMaintainOptions {
+            clean: bool_arg(args, "clean", true),
+            produce: bool_arg(args, "produce", true),
+            harvest: bool_arg(args, "harvest", true),
+            dry_run,
+        }),
+        daily: None,
+        dry_run,
+    };
+    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+}
+
+async fn handle_daily_claim(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let dry_run = bool_arg(args, "dry_run", false);
+    let options = crate::routine::RoutineOptions {
+        farm: None,
+        ranch: None,
+        daily: Some(crate::routine::DailyClaimOptions {
+            tasks: bool_arg(args, "tasks", true),
+            friend_interact: bool_arg(args, "friend_interact", true),
+            share: bool_arg(args, "share", true),
+            farm_mall: bool_arg(args, "farm_mall", true),
+            ranch_mall: bool_arg(args, "ranch_mall", true),
+            email: bool_arg(args, "email", true),
+            red_packet: bool_arg(args, "red_packet", true),
+            illustrated: bool_arg(args, "illustrated", true),
+            dog_gifts: bool_arg(args, "dog_gifts", true),
+            month_card: bool_arg(args, "month_card", true),
+            dry_run,
+        }),
+        dry_run,
+    };
+    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+}
+
+async fn handle_friend_batch(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let mode_raw = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("缺少 mode（put=批量放满草和虫子，clean=批量清除草和虫子）"))?;
+    let mode = crate::routine::FriendBatchMode::parse(mode_raw)?;
+    let host_gid = args.get("host_gid").and_then(|v| v.as_i64());
+    let friend_name = args
+        .get("friend_name")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let req = crate::routine::FriendBatchRequest {
+        host_gid,
+        friend_name,
+        mode,
+        weed: bool_arg(args, "weed", true),
+        bug: bool_arg(args, "bug", true),
+        water: bool_arg(args, "water", false),
+        dry_run: bool_arg(args, "dry_run", false),
+    };
+    crate::routine::run_friend_batch(state, account_ids.as_deref(), req).await
 }
 
 /// 列出已保存账号。
@@ -411,13 +579,104 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "enabled": { "type": "boolean", "description": "总开关" },
-                    "farm_interval_seconds": { "type": "integer", "description": "收菜周期（秒）" },
-                    "reward_interval_seconds": { "type": "integer", "description": "领奖周期（秒）" },
-                    "auto_replant": { "type": "boolean", "description": "是否自动补种" },
-                    "auto_claim_rewards": { "type": "boolean", "description": "是否自动领任务奖励" },
+                    "farm_interval_seconds": { "type": "integer", "description": "农场与牧场巡检周期（秒）" },
+                    "reward_interval_seconds": { "type": "integer", "description": "任务与每日福利巡检周期（秒）" },
+                    "auto_replant": { "type": "boolean", "description": "收菜后是否自动补种（默认 false，不主动种菜）" },
+                    "auto_ranch": { "type": "boolean", "description": "是否自动清理/触发产出/正常收获牧场（不自动养殖）" },
+                    "auto_claim_rewards": { "type": "boolean", "description": "是否自动领农场与牧场任务奖励" },
                     "auto_claim_email": { "type": "boolean", "description": "是否自动领邮件" },
+                    "auto_daily_benefits": { "type": "boolean", "description": "是否自动领每日分享、农场免费农药/化肥、牧场免费罐头、红包、图鉴、狗礼、月卡" },
+                    "auto_friend_interact": { "type": "boolean", "description": "每日任务缺好友互动时是否随机帮好友清虫/清草（绝不放虫放草）" },
                     "stagger_seconds": { "type": "integer", "description": "多账号错峰间隔（秒）" }
                 }
+            }
+        }),
+        json!({
+            "name": "daily_routine",
+            "description": "【推荐首选】跨账号并发一键执行日常一条龙：农场打理与收菜（默认不补种）、牧场清理/触发产出/正常收获（不养殖、不耗罐头）、每日任务（缺好友互动时随机帮好友清虫/清草，绝不放虫放草）及每日福利（分享、农场免费农药/化肥礼包、牧场免费罐头礼包、邮件、红包、图鉴、狗礼、月卡）。一次调用即可完成全部在线账号。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID（留空则并发处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID（留空则并发处理全部在线账号）" },
+                    "dry_run": { "type": "boolean", "description": "仅预览待执行项，不发送写操作，默认 false" },
+                    "farm": { "type": "boolean", "description": "是否执行农场维护，默认 true" },
+                    "ranch": { "type": "boolean", "description": "是否执行牧场维护，默认 true" },
+                    "daily": { "type": "boolean", "description": "是否执行每日任务与福利领取，默认 true" },
+                    "replant": { "type": "boolean", "description": "收菜后是否补种，默认 false（不主动种菜）" },
+                    "friend_interact": { "type": "boolean", "description": "每日任务缺好友互动时是否随机帮好友清虫/清草，默认 true" }
+                }
+            }
+        }),
+        json!({
+            "name": "farm_maintain",
+            "description": "跨账号并发一键打理农场与自动收菜：处理旱/草/虫并收获成熟作物，默认不主动补种（replant=false）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
+                    "care": { "type": "boolean", "description": "是否浇水/除草/杀虫，默认 true" },
+                    "harvest": { "type": "boolean", "description": "是否收成熟作物，默认 true" },
+                    "replant": { "type": "boolean", "description": "是否自动补种，默认 false" },
+                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "ranch_maintain",
+            "description": "跨账号并发一键打理牧场：清理污物、触发待产动物产出、正常收获货架产物与成熟动物（不主动放养新动物，不消耗加速罐头）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
+                    "clean": { "type": "boolean", "description": "是否清理污物，默认 true" },
+                    "produce": { "type": "boolean", "description": "是否触发产出，默认 true" },
+                    "harvest": { "type": "boolean", "description": "是否正常收获货架与成熟动物，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "daily_claim",
+            "description": "跨账号并发一键完成每日任务与全量每日福利：随机帮1位好友清虫/清草（绝不放虫放草）、领农场与牧场任务及活跃宝箱、每日分享、农场商城免费农药/化肥礼包、牧场商城免费罐头礼包、邮件、红包、图鉴、狗狗礼物、月卡。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
+                    "tasks": { "type": "boolean", "description": "是否领取农场与牧场任务及活跃宝箱，默认 true" },
+                    "friend_interact": { "type": "boolean", "description": "缺好友互动任务时是否随机帮好友清虫/清草，默认 true" },
+                    "share": { "type": "boolean", "description": "是否完成每日分享，默认 true" },
+                    "farm_mall": { "type": "boolean", "description": "是否领农场商城免费礼包（农药/化肥），默认 true" },
+                    "ranch_mall": { "type": "boolean", "description": "是否领牧场商城免费礼包（罐头），默认 true" },
+                    "email": { "type": "boolean", "description": "是否领取邮件奖励，默认 true" },
+                    "red_packet": { "type": "boolean", "description": "是否领每日红包，默认 true" },
+                    "illustrated": { "type": "boolean", "description": "是否领图鉴奖励，默认 true" },
+                    "dog_gifts": { "type": "boolean", "description": "是否领狗狗技能礼物，默认 true" },
+                    "month_card": { "type": "boolean", "description": "是否领月卡每日奖励，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "friend_batch",
+            "description": "指定一个好友（支持 host_gid 或 friend_name 昵称/备注），使用指定或全部在线账号批量放满草和虫子（mode='put'）或批量清除草和虫子（mode='clean'），结束后自动离场。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["put", "clean"], "description": "put=批量放满草和虫子；clean=批量清除草和虫子" },
+                    "host_gid": { "type": "integer", "description": "目标好友 GID（与 friend_name 二选一）" },
+                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一）" },
+                    "account_id": { "type": "string", "description": "指定单个执行账号 ID（留空用全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个执行账号 ID（留空用全部在线账号）" },
+                    "weed": { "type": "boolean", "description": "是否操作杂草（放草或除草），默认 true" },
+                    "bug": { "type": "boolean", "description": "是否操作害虫（放虫或杀虫），默认 true" },
+                    "water": { "type": "boolean", "description": "仅 clean 模式有效：是否顺带浇水，默认 false" },
+                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                },
+                "required": ["mode"]
             }
         }),
         json!({
@@ -485,8 +744,8 @@ mod tests {
     #[test]
     fn tool_list_is_complete() {
         let tools = tool_definitions();
-        // 11 个管理工具 + 7 个业务分类
-        assert_eq!(tools.len(), 18, "工具数应为 18，实际 {}", tools.len());
+        // 16 个管理与高阶批处理工具 + 7 个底层业务分类
+        assert_eq!(tools.len(), 23, "工具数应为 23，实际 {}", tools.len());
 
         let names: Vec<&str> = tools
             .iter()
@@ -503,6 +762,11 @@ mod tests {
             "login_confirm",
             "tasks",
             "tasks_update",
+            "daily_routine",
+            "farm_maintain",
+            "ranch_maintain",
+            "daily_claim",
+            "friend_batch",
             "endpoints",
         ] {
             assert!(names.contains(&expected), "缺少工具 {expected}");
@@ -548,16 +812,26 @@ mod tests {
             farm_interval_seconds: 321,
             reward_interval_seconds: 987,
             auto_replant: false,
+            auto_ranch: true,
             auto_claim_rewards: true,
             auto_claim_email: false,
+            auto_daily_benefits: true,
+            auto_friend_interact: true,
             stagger_seconds: 11,
         };
-        let updated = merge_task_config(current, &json!({ "auto_claim_email": true })).unwrap();
+        let updated = merge_task_config(
+            current,
+            &json!({ "auto_claim_email": true, "auto_ranch": false }),
+        )
+        .unwrap();
         assert!(!updated.enabled);
         assert_eq!(updated.farm_interval_seconds, 321);
         assert_eq!(updated.reward_interval_seconds, 987);
         assert!(!updated.auto_replant);
+        assert!(!updated.auto_ranch);
         assert!(updated.auto_claim_email);
+        assert!(updated.auto_daily_benefits);
+        assert!(updated.auto_friend_interact);
         assert_eq!(updated.stagger_seconds, 11);
     }
 

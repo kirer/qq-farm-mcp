@@ -1,18 +1,21 @@
-//! 批量账号概述聚合
+//! 批量账号概述聚合（跨账号并发）
 //!
 //! 一次拉取全部（或指定）账号的在线状态、资产、农场状态与收菜倒计时、
-//! 牧场详情（动物/棚舍/可收/待产/可喂/清理/牧草/产出倒计时）、
-//! 农场与牧场每日任务及每日福利完成情况，并生成可直接展示的 Markdown 表格。
+//! 牧场详情（动物/棚舍/可收/待产/罐头加餐/清理/牧草/产出倒计时）、
+//! 农场与牧场每日任务及每日福利完成情况，并附带可操作目标 ID 与 Markdown 表格。
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use tokio::task::JoinSet;
 
 use qqfarm_api::{activity, farm, misc, ranch, shop, task, GameClient};
 
 use crate::api::ApiState;
+use crate::routine::{decode_free_farm_mall_goods, filter_free_ranch_mall_goods};
 use crate::store::{now_secs, Account, AccountStore};
+use crate::throttle::DailyTracker;
 
 pub async fn collect_overview(
     state: &Arc<ApiState>,
@@ -59,10 +62,21 @@ pub async fn collect_overview(
         }
     }
 
-    let mut rows = Vec::with_capacity(targets.len());
-    for account in &targets {
-        rows.push(collect_one(state, account).await);
+    // 跨账号并发查询，按原顺序组装结果
+    let mut set = JoinSet::new();
+    for (idx, account) in targets.into_iter().enumerate() {
+        let state = state.clone();
+        set.spawn(async move { (idx, collect_one(&state, &account).await) });
     }
+
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            ordered.push(item);
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let rows: Vec<Value> = ordered.into_iter().map(|(_, row)| row).collect();
 
     let markdown_table = build_markdown_table(&rows);
     Ok(json!({
@@ -91,13 +105,15 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
 
     let client = session.client.clone();
     let user = client.user();
+    let account_id = session.account_id.clone();
+    let tracker = state.daily_tracker.clone();
 
     let (farm_res, ranch_res, task_res, ranch_task_res, benefits_res) = tokio::join!(
         summarize_farm(&client),
         summarize_ranch(&client),
         summarize_tasks(&client),
         summarize_ranch_tasks(&client),
-        summarize_benefits(&client),
+        summarize_benefits(&client, &account_id, &tracker),
     );
 
     json!({
@@ -135,7 +151,8 @@ async fn summarize_farm(client: &GameClient) -> Value {
         return json!({ "error": "查询失败" });
     };
     let now = now_secs();
-    let mut mature_count = 0usize;
+    let mut mature_land_ids = Vec::new();
+    let mut need_care_land_ids = Vec::new();
     let mut dead_count = 0usize;
     let mut empty_count = 0usize;
     let mut growing_count = 0usize;
@@ -161,22 +178,29 @@ async fn summarize_farm(client: &GameClient) -> Value {
             continue;
         }
         if current.phase == 6 || current.phase == 19 || current.phase_id == 19 {
-            mature_count += 1;
+            mature_land_ids.push(land.id);
             continue;
         }
         growing_count += 1;
 
+        let mut needs_care = false;
         let dry_t = normalize_sec(current.dry_time);
         if plant.dry_num > 0 || (dry_t > 0 && dry_t <= now) {
             need_water += 1;
+            needs_care = true;
         }
         let weed_t = normalize_sec(current.weeds_time);
         if !plant.weed_owners.is_empty() || (weed_t > 0 && weed_t <= now) {
             need_weed += 1;
+            needs_care = true;
         }
         let bug_t = normalize_sec(current.insect_time);
         if !plant.insect_owners.is_empty() || (bug_t > 0 && bug_t <= now) {
             need_bug += 1;
+            needs_care = true;
+        }
+        if needs_care {
+            need_care_land_ids.push(land.id);
         }
 
         if let Some(last) = plant.phases.last() {
@@ -188,6 +212,7 @@ async fn summarize_farm(client: &GameClient) -> Value {
         }
     }
 
+    let mature_count = mature_land_ids.len();
     let next_harvest_in_seconds = if mature_count > 0 {
         Some(0)
     } else {
@@ -230,6 +255,8 @@ async fn summarize_farm(client: &GameClient) -> Value {
         "need_water": need_water,
         "need_weed": need_weed,
         "need_bug": need_bug,
+        "mature_land_ids": mature_land_ids,
+        "need_care_land_ids": need_care_land_ids,
         "next_harvest_in_seconds": next_harvest_in_seconds,
         "countdown_text": countdown_text,
         "summary_text": summary_text,
@@ -264,6 +291,8 @@ async fn summarize_ranch(client: &GameClient) -> Value {
     let mut grass_blocked_count = 0usize;
     let mut grass_amount = 0i64;
     let mut next_ready_sec: Option<i64> = None;
+    let mut harvestable_ranch_ids = Vec::new();
+    let mut dirty_ranch_ids = Vec::new();
 
     for detail in &reply.ranches {
         capacity += detail.capacity.max(0) as usize;
@@ -273,19 +302,25 @@ async fn summarize_ranch(client: &GameClient) -> Value {
             detail.animals.len()
         };
         animal_count += detail_animals;
-        hazard_count += detail.hazards.len();
+        if !detail.hazards.is_empty() {
+            hazard_count += detail.hazards.len();
+            dirty_ranch_ids.push(detail.ranch_inst_id);
+        }
         if let Some(grass) = &detail.grass {
             grass_amount += grass.amount.max(0);
         }
 
+        let mut has_harvest = false;
         for shelf in &detail.shelves {
             if shelf.can_collect || shelf.total_remain > 0 {
                 harvestable_count += 1;
+                has_harvest = true;
             }
         }
         for animal in &detail.animals {
             if animal.can_harvest {
                 harvestable_count += 1;
+                has_harvest = true;
             }
             if animal.can_deliver {
                 deliverable_count += 1;
@@ -311,6 +346,9 @@ async fn summarize_ranch(client: &GameClient) -> Value {
                 }
             }
         }
+        if has_harvest {
+            harvestable_ranch_ids.push(detail.ranch_inst_id);
+        }
     }
 
     let empty_slots = capacity.saturating_sub(animal_count);
@@ -335,14 +373,15 @@ async fn summarize_ranch(client: &GameClient) -> Value {
     if deliverable_count > 0 {
         notes.push(format!("{deliverable_count}待产"));
     }
-    if feedable_count > 0 {
-        notes.push(format!("{feedable_count}可喂"));
-    }
     if hazard_count > 0 {
         notes.push(format!("{hazard_count}待清理"));
     }
     if grass_blocked_count > 0 {
         notes.push(format!("{grass_blocked_count}缺草"));
+    }
+    // `can_feed` 对应的是可选的罐头加速桶（非牧草），避免误解为动物缺草挨饿
+    if feedable_count > 0 && grass_blocked_count == 0 {
+        notes.push(format!("{feedable_count}可罐头加速"));
     }
     let summary_text = if notes.is_empty() {
         countdown_text.clone()
@@ -362,6 +401,8 @@ async fn summarize_ranch(client: &GameClient) -> Value {
         "hazard_count": hazard_count,
         "grass_blocked_count": grass_blocked_count,
         "grass_amount": grass_amount,
+        "harvestable_ranch_ids": harvestable_ranch_ids,
+        "dirty_ranch_ids": dirty_ranch_ids,
         "next_produce_in_seconds": next_produce_in_seconds,
         "countdown_text": countdown_text,
         "summary_text": summary_text,
@@ -489,57 +530,83 @@ async fn summarize_ranch_tasks(client: &GameClient) -> Value {
     })
 }
 
-async fn summarize_benefits(client: &GameClient) -> Value {
-    let (mail1, mail2, share, red, ranch_mall) = tokio::join!(
+async fn summarize_benefits(
+    client: &GameClient,
+    account_id: &str,
+    daily_tracker: &DailyTracker,
+) -> Value {
+    let share_done_locally = daily_tracker.is_share_claimed(account_id);
+    let farm_mall_done_locally = daily_tracker.is_farm_mall_claimed(account_id);
+    let ranch_mall_done_locally = daily_tracker.is_ranch_mall_claimed(account_id);
+
+    let (mail1, mail2, share, red, farm_mall, ranch_mall) = tokio::join!(
         task::get_email_list(client, 1),
         task::get_email_list(client, 2),
-        activity::check_can_share(client),
+        async {
+            if share_done_locally {
+                None
+            } else {
+                activity::check_can_share(client).await.ok()
+            }
+        },
         misc::red_packet_status(client),
-        shop::ranch_mall_list(client, 6, true, 2),
+        async {
+            if farm_mall_done_locally {
+                None
+            } else {
+                shop::mall_list(client, 1).await.ok()
+            }
+        },
+        async {
+            if ranch_mall_done_locally {
+                None
+            } else {
+                shop::ranch_mall_list(client, 6, true, 2).await.ok()
+            }
+        },
     );
 
     let mut email_claimable = 0usize;
-    for res in [mail1, mail2] {
-        if let Ok(list) = res {
-            email_claimable += list
-                .emails
-                .iter()
-                .filter(|email| !email.claimed && email.has_reward)
-                .count();
-        }
+    for list in [mail1, mail2].into_iter().flatten() {
+        email_claimable += list
+            .emails
+            .iter()
+            .filter(|email| !email.claimed && email.has_reward)
+            .count();
     }
 
-    let can_share = share.map(|r| r.can_share).unwrap_or(false);
+    let can_share = !share_done_locally && share.map(|r| r.can_share).unwrap_or(false);
     let red_packet_claimable = red
         .map(|r| r.infos.iter().filter(|info| info.can_claim).count())
         .unwrap_or(0);
-    let ranch_mall_gift_claimable = ranch_mall
-        .map(|r| {
-            r.goods_list
-                .iter()
-                .filter(|g| {
-                    g.is_free
-                        && g.is_available
-                        && !g.ad_only
-                        && !g.share_only
-                        && g.purchase_limit
-                            .as_ref()
-                            .map(|l| l.limit_count == 0 || l.bought_count < l.limit_count)
-                            .unwrap_or(true)
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let farm_mall_gift_claimable = if farm_mall_done_locally {
+        0
+    } else {
+        farm_mall
+            .as_ref()
+            .map(|r| decode_free_farm_mall_goods(r).len())
+            .unwrap_or(0)
+    };
+    let ranch_mall_gift_claimable = if ranch_mall_done_locally {
+        0
+    } else {
+        ranch_mall
+            .as_ref()
+            .map(|r| filter_free_ranch_mall_goods(r).len())
+            .unwrap_or(0)
+    };
 
     let all_done = email_claimable == 0
         && !can_share
         && red_packet_claimable == 0
+        && farm_mall_gift_claimable == 0
         && ranch_mall_gift_claimable == 0;
     json!({
         "all_done": all_done,
         "email_claimable": email_claimable,
         "can_share": can_share,
         "red_packet_claimable": red_packet_claimable,
+        "farm_mall_gift_claimable": farm_mall_gift_claimable,
         "ranch_mall_gift_claimable": ranch_mall_gift_claimable,
     })
 }
@@ -699,6 +766,13 @@ fn build_markdown_table(rows: &[Value]) -> String {
                 .unwrap_or(0);
             if red > 0 {
                 pending.push(format!("红包{red}"));
+            }
+            let farm_gift = row
+                .pointer("/daily_benefits/farm_mall_gift_claimable")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if farm_gift > 0 {
+                pending.push(format!("农场礼包{farm_gift}"));
             }
             let ranch_gift = row
                 .pointer("/daily_benefits/ranch_mall_gift_claimable")

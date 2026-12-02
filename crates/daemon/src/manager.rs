@@ -18,6 +18,7 @@ use qqfarm_tsdk::TsdkRuntime;
 
 use crate::keepalive::Keepalive;
 use crate::store::{Account, AccountStore};
+use crate::throttle::WriteThrottle;
 
 /// 一个在线账号。
 pub struct Session {
@@ -26,6 +27,8 @@ pub struct Session {
     pub gid: i64,
     pub client: GameClient,
     pub keepalive: Keepalive,
+    /// 单账号写操作节流器（串行化写请求 + 瞬态退避重试）。
+    pub write_throttle: WriteThrottle,
     /// 上线时间（Unix 秒）。
     pub connected_at: i64,
 }
@@ -216,6 +219,7 @@ impl Manager {
             gid: user.gid,
             client,
             keepalive,
+            write_throttle: WriteThrottle::default(),
             connected_at: crate::store::now_secs(),
         });
 
