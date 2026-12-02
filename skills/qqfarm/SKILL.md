@@ -31,6 +31,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | 仅领每日任务（随机好友清虫清草）与每日福利 | `daily_claim` | `{}`（覆盖分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡） |
 | 指定好友批量**放满草和虫子** | `friend_batch` | `{ "mode": "put", "friend_name": "好友昵称" }` 或 `{ "mode": "put", "host_gid": 123456 }` |
 | 指定好友批量**清除草和虫子** | `friend_batch` | `{ "mode": "clean", "friend_name": "好友昵称" }`（可选 `"water": true`） |
+| **双号循环互刷**（A 放满 → B 清理，反复至额度耗尽） | `friend_batch` | `{ "mode": "loop", "friend_name": "TWT", "put_account": "Kirer", "clean_account": "自然而然" }`（1 次调用 3~5 秒跑完全部轮次，严禁手工循环调 `farm_call`！） |
 | 查看/修改后台自动巡检策略 | `tasks` / `tasks_update` | `{ "auto_replant": false, "auto_ranch": true, "auto_daily_benefits": true, "auto_friend_interact": true }` |
 
 ### 默认安全约定（已内置于高阶工具与后台定时任务）
@@ -85,5 +86,5 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 
 7 个分类工具（`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`），用 `action` 选接口。
 - 查参数说明：`endpoints { "category": "farm", "detail": true }`。
-- 响应默认省略 `raw_base64` 以节省上下文；排错需要原始字节时在 `params` 中传 `"include_raw": true`。
+- 响应默认省略 `raw_base64`，且地块写操作与 `AllLands`/`Enter` 默认返回精简结构以防上下文膨胀；排错需要完整嵌套结构或原始字节时在 `params` 中传 `"detail": true` / `"include_raw": true`。
 - 去好友家偷菜示例：`social_call(Enter, { "host_gid": 123456 })` → `farm_call(Harvest, { "host_gid": 123456, "land_ids": [...], "all": true })` → `social_call(Leave, { "host_gid": 123456 })`。

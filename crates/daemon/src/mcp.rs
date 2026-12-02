@@ -387,18 +387,39 @@ async fn handle_friend_batch(args: &Value, state: &Arc<ApiState>) -> anyhow::Res
     let mode_raw = args
         .get("mode")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("缺少 mode（put=批量放满草和虫子，clean=批量清除草和虫子）"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "缺少 mode（put=批量放满草和虫子，clean=批量清除草和虫子，loop=双号循环放清互刷至额度耗尽）"
+            )
+        })?;
     let mode = crate::routine::FriendBatchMode::parse(mode_raw)?;
     let host_gid = args.get("host_gid").and_then(|v| v.as_i64());
     let friend_name = args
         .get("friend_name")
         .and_then(|v| v.as_str())
         .map(String::from);
+    let put_account = args
+        .get("put_account")
+        .or_else(|| args.get("put_account_id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let clean_account = args
+        .get("clean_account")
+        .or_else(|| args.get("clean_account_id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let max_rounds = args
+        .get("max_rounds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
 
     let req = crate::routine::FriendBatchRequest {
         host_gid,
         friend_name,
         mode,
+        put_account,
+        clean_account,
+        max_rounds,
         weed: bool_arg(args, "weed", true),
         bug: bool_arg(args, "bug", true),
         water: bool_arg(args, "water", false),
@@ -662,18 +683,21 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "friend_batch",
-            "description": "指定一个好友（支持 host_gid 或 friend_name 昵称/备注），使用指定或全部在线账号批量放满草和虫子（mode='put'）或批量清除草和虫子（mode='clean'），结束后自动离场。",
+            "description": "指定一个好友（支持 host_gid 或 friend_name 昵称/备注，自动识别在线自有账号），支持 3 种模式：put=批量放满草和虫子；clean=批量清除草和虫子；loop=双号循环互刷（put_account 放满一轮 -> clean_account 全部清净 -> 循环直到放草放虫每日额度耗尽且终态清净）。全部在常驻服务内高速完成并自动离场。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["put", "clean"], "description": "put=批量放满草和虫子；clean=批量清除草和虫子" },
+                    "mode": { "type": "string", "enum": ["put", "clean", "loop"], "description": "put=批量放满草和虫子；clean=批量清除草和虫子；loop=双号循环放清互刷直到放满当日额度" },
                     "host_gid": { "type": "integer", "description": "目标好友 GID（与 friend_name 二选一）" },
-                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一）" },
-                    "account_id": { "type": "string", "description": "指定单个执行账号 ID（留空用全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个执行账号 ID（留空用全部在线账号）" },
+                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一，可直接传在线自有账号昵称如 'TWT'）" },
+                    "put_account": { "type": "string", "description": "仅 loop 模式必填：负责放虫放草的账号（支持账号 ID、昵称或 GID，如 'Kirer'）" },
+                    "clean_account": { "type": "string", "description": "仅 loop 模式必填：负责清理虫草的账号（支持账号 ID、昵称或 GID，如 '自然而然'）" },
+                    "max_rounds": { "type": "integer", "description": "仅 loop 模式可选：最大循环轮数（默认 10，上限 20）" },
+                    "account_id": { "type": "string", "description": "put/clean 模式：指定单个执行账号（支持 ID/昵称/GID，留空用全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "put/clean 模式：指定多个执行账号（留空用全部在线账号）" },
                     "weed": { "type": "boolean", "description": "是否操作杂草（放草或除草），默认 true" },
                     "bug": { "type": "boolean", "description": "是否操作害虫（放虫或杀虫），默认 true" },
-                    "water": { "type": "boolean", "description": "仅 clean 模式有效：是否顺带浇水，默认 false" },
+                    "water": { "type": "boolean", "description": "仅 clean/loop 模式有效：清理时是否顺带浇水，默认 false" },
                     "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
                 },
                 "required": ["mode"]

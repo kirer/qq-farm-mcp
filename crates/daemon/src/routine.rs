@@ -190,6 +190,8 @@ pub enum FriendBatchMode {
     Put,
     /// 批量清除草和虫子（可选浇水）。
     Clean,
+    /// 双号循环互刷：A 给目标好友放满一轮虫和草 -> B 清理干净 -> 反复循环直到 A 当日虫草额度耗尽且 B 清净。
+    Loop,
 }
 
 impl FriendBatchMode {
@@ -197,7 +199,8 @@ impl FriendBatchMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "put" | "plant_pest" | "sabotage" | "放满" | "放草放虫" => Ok(Self::Put),
             "clean" | "help" | "clear" | "清除" | "清理" => Ok(Self::Clean),
-            other => bail!("不支持的 mode: {other}（可选 put 或 clean）"),
+            "loop" | "cycle" | "grind" | "循环" | "互刷" | "反复" => Ok(Self::Loop),
+            other => bail!("不支持的 mode: {other}（可选 put、clean 或 loop）"),
         }
     }
 
@@ -205,6 +208,7 @@ impl FriendBatchMode {
         match self {
             Self::Put => "put",
             Self::Clean => "clean",
+            Self::Loop => "loop",
         }
     }
 }
@@ -214,6 +218,12 @@ pub struct FriendBatchRequest {
     pub host_gid: Option<i64>,
     pub friend_name: Option<String>,
     pub mode: FriendBatchMode,
+    /// 仅 `mode = loop` 使用：负责放虫放草的账号（支持账号 ID、昵称或 GID）。
+    pub put_account: Option<String>,
+    /// 仅 `mode = loop` 使用：负责清理虫草的账号（支持账号 ID、昵称或 GID）。
+    pub clean_account: Option<String>,
+    /// 仅 `mode = loop` 使用：最大循环轮数（默认 10，上限 20，防死循环）。
+    pub max_rounds: usize,
     pub weed: bool,
     pub bug: bool,
     pub water: bool,
@@ -393,15 +403,33 @@ fn is_already_claimed_error(error: &anyhow::Error) -> bool {
 
 fn is_put_already_full_error(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}");
-    text.contains("1001046") || text.contains("已满") || text.contains("已有")
+    text.contains("1001039")
+        || text.contains("1001046")
+        || text.contains("植物虫子数量已达上限")
+        || text.contains("植物草数量已达上限")
+        || text.contains("已满")
+        || text.contains("已有")
 }
 
 fn is_daily_limit_error(error: &anyhow::Error) -> bool {
+    if is_put_already_full_error(error) {
+        return false;
+    }
     let text = format!("{error:#}");
     text.contains("1001045")
-        || text.contains("上限")
         || text.contains("次数不足")
         || text.contains("次数已用完")
+        || text.contains("每日")
+        || text.contains("今日")
+        || text.contains("上限")
+}
+
+/// 从 `operation_limits` 提取放草/放虫共享每日剩余额度（`id == 10003`）。
+fn extract_remaining_put_quota(limits: &[plantpb::OperationLimit]) -> Option<usize> {
+    limits
+        .iter()
+        .find(|l| l.id == 10003 && l.day_times_lt > 0)
+        .map(|l| (l.day_times_lt - l.day_times).max(0) as usize)
 }
 
 // ==================== 1. 农场打理与自动收菜 ====================
@@ -1225,7 +1253,48 @@ fn collect_claimable_ranch_actives(info: &ranchpb::TaskInfoReply) -> Vec<(i32, V
 
 // ==================== 4. 跨账号并发入口（供 MCP 高阶工具调用） ====================
 
-/// 解析目标在线会话列表：未传 `account_ids` 则选取全部在线账号。
+/// 按账号 ID、昵称（精确或忽略大小写）或 GID 字符串解析单个在线会话。
+pub fn resolve_session_by_query(state: &Arc<ApiState>, query: &str) -> Result<Arc<Session>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("账号标识不能为空");
+    }
+    if let Some(session) = state.manager.session(trimmed) {
+        return Ok(session);
+    }
+    let all: Vec<Arc<Session>> = state
+        .manager
+        .online_ids()
+        .into_iter()
+        .filter_map(|id| state.manager.session(&id))
+        .collect();
+    if let Ok(gid) = trimmed.parse::<i64>() {
+        if let Some(session) = all.iter().find(|s| s.gid == gid) {
+            return Ok(session.clone());
+        }
+    }
+    if let Some(session) = all.iter().find(|s| s.nickname == trimmed) {
+        return Ok(session.clone());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let matches: Vec<_> = all
+        .iter()
+        .filter(|s| s.nickname.to_ascii_lowercase().contains(&lower))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => bail!("账号「{trimmed}」未在线，请先 connect 或核对账号 ID/昵称"),
+        _ => {
+            let names: Vec<String> = matches
+                .iter()
+                .map(|s| format!("{} ({})", s.nickname, s.account_id))
+                .collect();
+            bail!("匹配到多个在线账号「{trimmed}」: {}", names.join("、"));
+        }
+    }
+}
+
+/// 解析目标在线会话列表：未传 `account_ids` 则选取全部在线账号（支持传 ID、昵称或 GID）。
 pub fn resolve_target_sessions(
     state: &Arc<ApiState>,
     account_ids: Option<&[String]>,
@@ -1234,10 +1303,7 @@ pub fn resolve_target_sessions(
         Some(ids) if !ids.is_empty() => {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                let Some(session) = state.manager.session(id) else {
-                    bail!("账号 {id} 未在线，请先 connect");
-                };
-                out.push(session);
+                out.push(resolve_session_by_query(state, id)?);
             }
             out
         }
@@ -1334,19 +1400,40 @@ pub async fn run_routine_all(
 
 // ==================== 5. 好友定向批量放满 / 清除草和虫子 ====================
 
-/// 通过 `host_gid` 或好友昵称/备注解析目标好友 GID。
+/// 通过 `host_gid` 或好友昵称/备注解析目标好友 GID（优先匹配已在线自有账号，省去额外 GetAll）。
 async fn resolve_friend_target(
+    state: &Arc<ApiState>,
     session: &Session,
     host_gid: Option<i64>,
     friend_name: Option<&str>,
 ) -> Result<(i64, String)> {
     if let Some(gid) = host_gid.filter(|&g| g > 0) {
-        return Ok((gid, gid.to_string()));
+        let label = state
+            .manager
+            .online_ids()
+            .into_iter()
+            .filter_map(|id| state.manager.session(&id))
+            .find(|s| s.gid == gid && !s.nickname.is_empty())
+            .map(|s| s.nickname.clone())
+            .unwrap_or_else(|| gid.to_string());
+        return Ok((gid, label));
     }
     let query = friend_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("请提供 host_gid 或 friend_name 指定目标好友"))?;
+
+    // 若目标正好是当前在线的自有账号之一（如 "TWT"），直接拿到 GID
+    if let Ok(own) = resolve_session_by_query(state, query) {
+        if own.gid > 0 {
+            let label = if !own.nickname.is_empty() {
+                own.nickname.clone()
+            } else {
+                own.gid.to_string()
+            };
+            return Ok((own.gid, label));
+        }
+    }
 
     let friends = social::get_all_friends(&session.client).await?;
     let query_lower = query.to_ascii_lowercase();
@@ -1402,12 +1489,485 @@ async fn resolve_friend_target(
     }
 }
 
-/// 指定一个好友，使用指定（或全部在线）账号批量放满草和虫子，或批量清除草和虫子。
+#[derive(Debug, Default)]
+struct PutPestOutcome {
+    placed: usize,
+    remaining_quota: Option<usize>,
+    limit_reached: bool,
+    errors: Vec<String>,
+}
+
+/// 批量优先的放虫/放草执行器：优先 1 次 RPC 放完所有目标地块（~40ms）；
+/// 若遇到单地冲突或剩余额度不足导致整批失败，自动降级逐块重试并实时追踪剩余额度。
+async fn put_pests_fast(
+    session: &Session,
+    target_gid: i64,
+    is_bug: bool,
+    targets: &[i64],
+    known_remaining: Option<usize>,
+) -> PutPestOutcome {
+    let mut out = PutPestOutcome {
+        remaining_quota: known_remaining,
+        ..Default::default()
+    };
+    if targets.is_empty() {
+        return out;
+    }
+    if known_remaining == Some(0) {
+        out.limit_reached = true;
+        return out;
+    }
+
+    let capped: &[i64] = match known_remaining {
+        Some(rem) if rem < targets.len() => &targets[..rem],
+        _ => targets,
+    };
+    let client = &session.client;
+    let label = if is_bug { "放虫" } else { "放草" };
+
+    // 1. 批量快速通道（一次 RPC 放完整批）
+    let batch_res: Result<(usize, Vec<plantpb::OperationLimit>)> = if is_bug {
+        session
+            .write_throttle
+            .run(|| farm::put_insects(client, target_gid, capped))
+            .await
+            .map(|r| (r.land.len().max(capped.len()), r.operation_limits))
+    } else {
+        session
+            .write_throttle
+            .run(|| farm::put_weeds(client, target_gid, capped))
+            .await
+            .map(|r| (r.land.len().max(capped.len()), r.operation_limits))
+    };
+
+    match batch_res {
+        Ok((count, limits)) => {
+            out.placed = count.min(capped.len());
+            if let Some(rem) = extract_remaining_put_quota(&limits) {
+                out.remaining_quota = Some(rem);
+                if rem == 0 {
+                    out.limit_reached = true;
+                }
+            }
+            return out;
+        }
+        Err(error) if is_daily_limit_error(&error) && capped.len() == 1 => {
+            out.limit_reached = true;
+            out.remaining_quota = Some(0);
+            return out;
+        }
+        Err(error) => {
+            debug!(
+                target: "routine",
+                "[{}] 批量{label}({}块)降级为逐块执行: {error:#}",
+                session.nickname,
+                capped.len()
+            );
+        }
+    }
+
+    // 2. 降级逐块执行（处理部分地块已满或最后几格剩余额度）
+    for &land_id in capped {
+        if out.remaining_quota == Some(0) {
+            out.limit_reached = true;
+            break;
+        }
+        let ids = [land_id];
+        let step_res: Result<Vec<plantpb::OperationLimit>> = if is_bug {
+            session
+                .write_throttle
+                .run(|| farm::put_insects(client, target_gid, &ids))
+                .await
+                .map(|r| r.operation_limits)
+        } else {
+            session
+                .write_throttle
+                .run(|| farm::put_weeds(client, target_gid, &ids))
+                .await
+                .map(|r| r.operation_limits)
+        };
+        match step_res {
+            Ok(limits) => {
+                out.placed += 1;
+                if let Some(rem) = extract_remaining_put_quota(&limits) {
+                    out.remaining_quota = Some(rem);
+                    if rem == 0 {
+                        out.limit_reached = true;
+                        break;
+                    }
+                }
+            }
+            Err(error) if is_put_already_full_error(&error) => {}
+            Err(error) if is_daily_limit_error(&error) => {
+                out.limit_reached = true;
+                out.remaining_quota = Some(0);
+                break;
+            }
+            Err(error) => {
+                out.errors.push(format!("地块 {land_id} {label}失败: {error:#}"));
+            }
+        }
+    }
+
+    out
+}
+
+/// 批量清理目标好友农场上的全部虫和草（可选浇水），返回 `(cleaned_bugs, cleaned_weeds, cleaned_waters, errors)`。
+async fn clean_friend_pests_once(
+    session: &Session,
+    target_gid: i64,
+    lands: &[plantpb::LandInfo],
+    clean_bug: bool,
+    clean_weed: bool,
+    clean_water: bool,
+) -> (usize, usize, usize, Vec<String>) {
+    let mut bug_ids = Vec::new();
+    let mut weed_ids = Vec::new();
+    let mut water_ids = Vec::new();
+    for land in lands {
+        if !is_growing(land) {
+            continue;
+        }
+        let Some(plant) = &land.plant else { continue };
+        if clean_bug && !plant.insect_owners.is_empty() {
+            bug_ids.push(land.id);
+        }
+        if clean_weed && !plant.weed_owners.is_empty() {
+            weed_ids.push(land.id);
+        }
+        if clean_water && plant.dry_num > 0 {
+            water_ids.push(land.id);
+        }
+    }
+
+    let client = &session.client;
+    let mut cleaned_bugs = 0usize;
+    let mut cleaned_weeds = 0usize;
+    let mut cleaned_waters = 0usize;
+    let mut errors = Vec::new();
+
+    if !bug_ids.is_empty() {
+        let ids = bug_ids.clone();
+        match session
+            .write_throttle
+            .run(|| farm::insecticide_for(client, target_gid, &ids))
+            .await
+        {
+            Ok(_) => cleaned_bugs = bug_ids.len(),
+            Err(error) => errors.push(format!("批量杀虫失败: {error:#}")),
+        }
+    }
+    if !weed_ids.is_empty() {
+        let ids = weed_ids.clone();
+        match session
+            .write_throttle
+            .run(|| farm::weed_out_for(client, target_gid, &ids))
+            .await
+        {
+            Ok(_) => cleaned_weeds = weed_ids.len(),
+            Err(error) => errors.push(format!("批量除草失败: {error:#}")),
+        }
+    }
+    if !water_ids.is_empty() {
+        let ids = water_ids.clone();
+        match session
+            .write_throttle
+            .run(|| farm::water_land_for(client, target_gid, &ids))
+            .await
+        {
+            Ok(_) => cleaned_waters = water_ids.len(),
+            Err(error) => errors.push(format!("批量浇水失败: {error:#}")),
+        }
+    }
+
+    (cleaned_bugs, cleaned_weeds, cleaned_waters, errors)
+}
+
+/// 双号循环互刷：A 给目标好友放满一轮虫和草 -> B 清理全部虫和草 -> 循环直到 A 当日虫草额度耗尽且 B 清理干净。
+async fn run_friend_pest_loop(state: &Arc<ApiState>, req: FriendBatchRequest) -> Result<Value> {
+    let started = Instant::now();
+    if !req.weed && !req.bug {
+        bail!("loop 模式至少启用 bug 或 weed 之一");
+    }
+
+    let put_query = req
+        .put_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("loop 模式缺少 put_account（负责放虫放草的账号 ID/昵称）"))?;
+    let clean_query = req
+        .clean_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("loop 模式缺少 clean_account（负责清理虫草的账号 ID/昵称）"))?;
+
+    let put_session = resolve_session_by_query(state, put_query)?;
+    let clean_session = resolve_session_by_query(state, clean_query)?;
+
+    let (target_gid, target_label) = resolve_friend_target(
+        state,
+        &put_session,
+        req.host_gid,
+        req.friend_name.as_deref(),
+    )
+    .await?;
+
+    if put_session.gid == target_gid {
+        bail!("put_account（{}）不能与目标好友相同", put_session.nickname);
+    }
+    if clean_session.gid == target_gid {
+        bail!(
+            "clean_account（{}）不能与目标好友相同",
+            clean_session.nickname
+        );
+    }
+
+    let max_rounds = req.max_rounds.clamp(1, 20);
+    let put_gid = put_session.client.gid();
+
+    // 预查放草/放虫共享剩余额度（失败不影响主流程，首轮写回包会自动刷新）
+    let mut remaining_quota: Option<usize> =
+        match farm::check_can_operate(&put_session.client, target_gid, 10003).await {
+            Ok(reply) if !reply.can_operate => Some(0),
+            Ok(reply) if reply.can_steal_num > 0 => Some(reply.can_steal_num as usize),
+            _ => None,
+        };
+
+    let put_enter = social::enter_farm(&put_session.client, target_gid, 0).await?;
+    let clean_enter = match social::enter_farm(&clean_session.client, target_gid, 0).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            let _ = social::leave_farm(&put_session.client, target_gid).await;
+            return Err(error);
+        }
+    };
+
+    let mut total_put_bugs = 0usize;
+    let mut total_put_weeds = 0usize;
+    let mut total_cleaned_bugs = 0usize;
+    let mut total_cleaned_weeds = 0usize;
+    let mut rounds_run = 0usize;
+    let mut quota_exhausted = remaining_quota == Some(0);
+    let mut round_logs = Vec::new();
+    let mut errors = Vec::new();
+
+    if req.dry_run {
+        let growing = put_enter.lands.iter().filter(|l| is_growing(l)).count();
+        let _ = social::leave_farm(&put_session.client, target_gid).await;
+        let _ = social::leave_farm(&clean_session.client, target_gid).await;
+        return Ok(json!({
+            "ok": true,
+            "mode": "loop",
+            "dry_run": true,
+            "target_gid": target_gid,
+            "target_name": target_label,
+            "put_account": { "account_id": put_session.account_id, "nickname": put_session.nickname },
+            "clean_account": { "account_id": clean_session.account_id, "nickname": clean_session.nickname },
+            "growing_lands": growing,
+            "remaining_quota": remaining_quota,
+            "max_rounds": max_rounds,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }));
+    }
+
+    // 若进入时目标农场已有残留虫草，先由 clean_account 清一次，确保每轮都能放满
+    let (pre_b, pre_w, _, pre_errs) = clean_friend_pests_once(
+        &clean_session,
+        target_gid,
+        &clean_enter.lands,
+        req.bug,
+        req.weed,
+        false,
+    )
+    .await;
+    total_cleaned_bugs += pre_b;
+    total_cleaned_weeds += pre_w;
+    errors.extend(pre_errs);
+
+    for round in 1..=max_rounds {
+        if quota_exhausted || remaining_quota == Some(0) {
+            quota_exhausted = true;
+            break;
+        }
+
+        let lands = match farm::all_lands_for(&put_session.client, target_gid).await {
+            Ok(reply) => reply.lands,
+            Err(error) => {
+                errors.push(format!("第 {round} 轮查询目标地块失败: {error:#}"));
+                break;
+            }
+        };
+
+        let mut bug_targets = Vec::new();
+        let mut weed_targets = Vec::new();
+        for land in &lands {
+            if !is_growing(land) {
+                continue;
+            }
+            let Some(plant) = &land.plant else { continue };
+            if req.bug
+                && plant.insect_owners.len() < 2
+                && !plant.insect_owners.contains(&put_gid)
+            {
+                bug_targets.push(land.id);
+            }
+            if req.weed
+                && plant.weed_owners.len() < 2
+                && !plant.weed_owners.contains(&put_gid)
+            {
+                weed_targets.push(land.id);
+            }
+        }
+
+        if bug_targets.is_empty() && weed_targets.is_empty() {
+            break;
+        }
+
+        let mut round_put_bugs = 0usize;
+        let mut round_put_weeds = 0usize;
+
+        if req.bug && !bug_targets.is_empty() && !quota_exhausted {
+            let outcome =
+                put_pests_fast(&put_session, target_gid, true, &bug_targets, remaining_quota).await;
+            round_put_bugs = outcome.placed;
+            if let Some(rem) = outcome.remaining_quota {
+                remaining_quota = Some(rem);
+            }
+            if outcome.limit_reached {
+                quota_exhausted = true;
+            }
+            errors.extend(outcome.errors);
+        }
+
+        if req.weed && !weed_targets.is_empty() && !quota_exhausted {
+            let outcome =
+                put_pests_fast(&put_session, target_gid, false, &weed_targets, remaining_quota)
+                    .await;
+            round_put_weeds = outcome.placed;
+            if let Some(rem) = outcome.remaining_quota {
+                remaining_quota = Some(rem);
+            }
+            if outcome.limit_reached {
+                quota_exhausted = true;
+            }
+            errors.extend(outcome.errors);
+        }
+
+        // 本轮若一块都没放成功，说明已满或无可用额度，结束循环
+        if round_put_bugs == 0 && round_put_weeds == 0 {
+            break;
+        }
+
+        rounds_run = round;
+        total_put_bugs += round_put_bugs;
+        total_put_weeds += round_put_weeds;
+
+        // 立即由 clean_account 读取最新地块并全部清净
+        let clean_lands = match farm::all_lands_for(&clean_session.client, target_gid).await {
+            Ok(reply) => reply.lands,
+            Err(error) => {
+                errors.push(format!("第 {round} 轮清理前查地块失败: {error:#}"));
+                break;
+            }
+        };
+        let (cb, cw, _, c_errs) = clean_friend_pests_once(
+            &clean_session,
+            target_gid,
+            &clean_lands,
+            req.bug,
+            req.weed,
+            req.water,
+        )
+        .await;
+        total_cleaned_bugs += cb;
+        total_cleaned_weeds += cw;
+        errors.extend(c_errs);
+
+        round_logs.push(json!({
+            "round": round,
+            "put_bugs": round_put_bugs,
+            "put_weeds": round_put_weeds,
+            "cleaned_bugs": cb,
+            "cleaned_weeds": cw,
+            "remaining_quota": remaining_quota,
+        }));
+
+        if quota_exhausted || remaining_quota == Some(0) {
+            quota_exhausted = true;
+            break;
+        }
+    }
+
+    // 终态核验：确保目标农场 0 虫 0 草，再双方离场
+    let mut final_remaining_bugs = 0usize;
+    let mut final_remaining_weeds = 0usize;
+    if let Ok(check) = farm::all_lands_for(&clean_session.client, target_gid).await {
+        let (fb, fw, _, f_errs) = clean_friend_pests_once(
+            &clean_session,
+            target_gid,
+            &check.lands,
+            req.bug,
+            req.weed,
+            false,
+        )
+        .await;
+        total_cleaned_bugs += fb;
+        total_cleaned_weeds += fw;
+        errors.extend(f_errs);
+        if fb > 0 || fw > 0 {
+            if let Ok(recheck) = farm::all_lands_for(&clean_session.client, target_gid).await {
+                for land in &recheck.lands {
+                    if let Some(p) = &land.plant {
+                        if !p.insect_owners.is_empty() {
+                            final_remaining_bugs += 1;
+                        }
+                        if !p.weed_owners.is_empty() {
+                            final_remaining_weeds += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = social::leave_farm(&put_session.client, target_gid).await;
+    let _ = social::leave_farm(&clean_session.client, target_gid).await;
+
+    Ok(json!({
+        "ok": true,
+        "mode": "loop",
+        "dry_run": false,
+        "target_gid": target_gid,
+        "target_name": target_label,
+        "put_account": { "account_id": put_session.account_id, "nickname": put_session.nickname },
+        "clean_account": { "account_id": clean_session.account_id, "nickname": clean_session.nickname },
+        "rounds": rounds_run,
+        "total_put_bugs": total_put_bugs,
+        "total_put_weeds": total_put_weeds,
+        "total_cleaned_bugs": total_cleaned_bugs,
+        "total_cleaned_weeds": total_cleaned_weeds,
+        "remaining_quota": remaining_quota,
+        "quota_exhausted": quota_exhausted,
+        "final_remaining_bugs": final_remaining_bugs,
+        "final_remaining_weeds": final_remaining_weeds,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "round_logs": round_logs,
+        "errors": errors,
+    }))
+}
+
+/// 指定一个好友，使用指定（或全部在线）账号批量放满草和虫子，批量清除草和虫子，或双号循环互刷。
 pub async fn run_friend_batch(
     state: &Arc<ApiState>,
     account_ids: Option<&[String]>,
     req: FriendBatchRequest,
 ) -> Result<Value> {
+    if req.mode == FriendBatchMode::Loop {
+        return run_friend_pest_loop(state, req).await;
+    }
+
     let started = Instant::now();
     if !req.weed && !req.bug && !(req.mode == FriendBatchMode::Clean && req.water) {
         bail!("至少启用一项操作（weed / bug / water）");
@@ -1415,11 +1975,12 @@ pub async fn run_friend_batch(
 
     let sessions = resolve_target_sessions(state, account_ids)?;
 
-    // 用第一个能找到该好友的在线账号解析目标 GID（支持昵称/备注模糊查找）
+    // 用第一个能找到该好友的在线账号解析目标 GID（优先匹配在线自有账号，再按好友昵称/备注查找）
     let mut resolved: Option<(i64, String)> = None;
     let mut last_resolve_err = None;
     for session in &sessions {
-        match resolve_friend_target(session, req.host_gid, req.friend_name.as_deref()).await {
+        match resolve_friend_target(state, session, req.host_gid, req.friend_name.as_deref()).await
+        {
             Ok(pair) => {
                 resolved = Some(pair);
                 break;
@@ -1471,6 +2032,7 @@ pub async fn run_friend_batch(
         let mut acc_weeds = 0usize;
         let mut acc_bugs = 0usize;
         let mut acc_waters = 0usize;
+        let mut remaining_quota: Option<usize> = None;
         let mut limit_reached = false;
         let mut errors = Vec::new();
 
@@ -1501,109 +2063,70 @@ pub async fn run_friend_batch(
                     acc_weeds = weed_targets.len();
                     acc_bugs = bug_targets.len();
                 } else {
-                    for land_id in weed_targets {
-                        let ids = [land_id];
-                        match session
-                            .write_throttle
-                            .run(|| farm::put_weeds(client, target_gid, &ids))
-                            .await
-                        {
-                            Ok(_) => acc_weeds += 1,
-                            Err(error) if is_put_already_full_error(&error) => {}
-                            Err(error) if is_daily_limit_error(&error) => {
-                                limit_reached = true;
-                                errors.push(format!("放草达到每日上限: {error:#}"));
-                                break;
-                            }
-                            Err(error) => {
-                                errors.push(format!("地块 {land_id} 放草失败: {error:#}"));
-                            }
-                        }
+                    if !weed_targets.is_empty() {
+                        let outcome = put_pests_fast(
+                            session,
+                            target_gid,
+                            false,
+                            &weed_targets,
+                            remaining_quota,
+                        )
+                        .await;
+                        acc_weeds = outcome.placed;
+                        remaining_quota = outcome.remaining_quota;
+                        limit_reached = outcome.limit_reached;
+                        errors.extend(outcome.errors);
                     }
-
-                    if !limit_reached {
-                        for land_id in bug_targets {
-                            let ids = [land_id];
-                            match session
-                                .write_throttle
-                                .run(|| farm::put_insects(client, target_gid, &ids))
-                                .await
-                            {
-                                Ok(_) => acc_bugs += 1,
-                                Err(error) if is_put_already_full_error(&error) => {}
-                                Err(error) if is_daily_limit_error(&error) => {
-                                    limit_reached = true;
-                                    errors.push(format!("放虫达到每日上限: {error:#}"));
-                                    break;
-                                }
-                                Err(error) => {
-                                    errors.push(format!("地块 {land_id} 放虫失败: {error:#}"));
-                                }
-                            }
-                        }
+                    if !limit_reached && !bug_targets.is_empty() {
+                        let outcome = put_pests_fast(
+                            session,
+                            target_gid,
+                            true,
+                            &bug_targets,
+                            remaining_quota,
+                        )
+                        .await;
+                        acc_bugs = outcome.placed;
+                        remaining_quota = outcome.remaining_quota;
+                        limit_reached = outcome.limit_reached;
+                        errors.extend(outcome.errors);
                     }
                 }
             }
             FriendBatchMode::Clean => {
-                let mut weed_ids = Vec::new();
-                let mut bug_ids = Vec::new();
-                let mut water_ids = Vec::new();
-                for land in &enter_reply.lands {
-                    if !is_growing(land) {
-                        continue;
-                    }
-                    let Some(plant) = &land.plant else { continue };
-                    if req.weed && !plant.weed_owners.is_empty() {
-                        weed_ids.push(land.id);
-                    }
-                    if req.bug && !plant.insect_owners.is_empty() {
-                        bug_ids.push(land.id);
-                    }
-                    if req.water && plant.dry_num > 0 {
-                        water_ids.push(land.id);
-                    }
-                }
-
                 if req.dry_run {
-                    acc_weeds = weed_ids.len();
-                    acc_bugs = bug_ids.len();
-                    acc_waters = water_ids.len();
+                    for land in &enter_reply.lands {
+                        if !is_growing(land) {
+                            continue;
+                        }
+                        let Some(plant) = &land.plant else { continue };
+                        if req.weed && !plant.weed_owners.is_empty() {
+                            acc_weeds += 1;
+                        }
+                        if req.bug && !plant.insect_owners.is_empty() {
+                            acc_bugs += 1;
+                        }
+                        if req.water && plant.dry_num > 0 {
+                            acc_waters += 1;
+                        }
+                    }
                 } else {
-                    if !weed_ids.is_empty() {
-                        let ids = weed_ids.clone();
-                        match session
-                            .write_throttle
-                            .run(|| farm::weed_out_for(client, target_gid, &ids))
-                            .await
-                        {
-                            Ok(_) => acc_weeds = weed_ids.len(),
-                            Err(error) => errors.push(format!("批量除草失败: {error:#}")),
-                        }
-                    }
-                    if !bug_ids.is_empty() {
-                        let ids = bug_ids.clone();
-                        match session
-                            .write_throttle
-                            .run(|| farm::insecticide_for(client, target_gid, &ids))
-                            .await
-                        {
-                            Ok(_) => acc_bugs = bug_ids.len(),
-                            Err(error) => errors.push(format!("批量杀虫失败: {error:#}")),
-                        }
-                    }
-                    if !water_ids.is_empty() {
-                        let ids = water_ids.clone();
-                        match session
-                            .write_throttle
-                            .run(|| farm::water_land_for(client, target_gid, &ids))
-                            .await
-                        {
-                            Ok(_) => acc_waters = water_ids.len(),
-                            Err(error) => errors.push(format!("批量浇水失败: {error:#}")),
-                        }
-                    }
+                    let (cb, cw, cwa, c_errs) = clean_friend_pests_once(
+                        session,
+                        target_gid,
+                        &enter_reply.lands,
+                        req.bug,
+                        req.weed,
+                        req.water,
+                    )
+                    .await;
+                    acc_bugs = cb;
+                    acc_weeds = cw;
+                    acc_waters = cwa;
+                    errors.extend(c_errs);
                 }
             }
+            FriendBatchMode::Loop => unreachable!("Loop 已提前分发"),
         }
 
         // 务必离场
@@ -1619,6 +2142,7 @@ pub async fn run_friend_batch(
             "weeds": acc_weeds,
             "bugs": acc_bugs,
             "waters": acc_waters,
+            "remaining_quota": remaining_quota,
             "limit_reached": limit_reached,
             "errors": errors,
         }));
@@ -1659,7 +2183,45 @@ mod tests {
             FriendBatchMode::parse("清除").unwrap(),
             FriendBatchMode::Clean
         );
+        assert_eq!(
+            FriendBatchMode::parse("loop").unwrap(),
+            FriendBatchMode::Loop
+        );
+        assert_eq!(
+            FriendBatchMode::parse("互刷").unwrap(),
+            FriendBatchMode::Loop
+        );
         assert!(FriendBatchMode::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn classifies_plant_full_vs_daily_limit_errors_accurately() {
+        let plant_full = anyhow::anyhow!("code=1001039 植物虫子数量已达上限");
+        assert!(is_put_already_full_error(&plant_full));
+        assert!(!is_daily_limit_error(&plant_full));
+
+        let daily_limit = anyhow::anyhow!("code=1001045 今日操作次数已达上限");
+        assert!(!is_put_already_full_error(&daily_limit));
+        assert!(is_daily_limit_error(&daily_limit));
+    }
+
+    #[test]
+    fn extracts_remaining_shared_put_quota() {
+        let limits = vec![
+            plantpb::OperationLimit {
+                id: 10004,
+                day_times: 50,
+                day_times_lt: 100,
+                ..Default::default()
+            },
+            plantpb::OperationLimit {
+                id: 10003,
+                day_times: 97,
+                day_times_lt: 100,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(extract_remaining_put_quota(&limits), Some(3));
     }
 
     #[test]

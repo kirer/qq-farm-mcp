@@ -219,6 +219,10 @@ pub async fn dispatch(
         .get("include_raw")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let detail = params
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut result = dispatch_inner(client, category, action, params).await?;
     // 默认去掉超长的 raw_base64，避免触发大结果落盘和浪费上下文；
     // 仅当显式传 include_raw=true，或该接口本身只返回 raw_base64（无 ok 字段）时保留。
@@ -229,7 +233,159 @@ pub async fn dispatch(
             }
         }
     }
+    if !detail {
+        compact_land_payload(category, action, &mut result);
+    }
     Ok(result)
+}
+
+/// 精简地块相关响应，避免单次 `PutInsects`/`WeedOut`/`Enter` 返回 ~54 KB 全量嵌套结构撑爆上下文。
+/// 传 `params.detail = true` 时保留完整原始结构。
+fn compact_land_payload(category: &str, action: &str, result: &mut Value) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+
+    // 1. 农场写操作（PutInsects/PutWeeds/Insecticide/WeedOut/WaterLand/Farming/Harvest/Plant/Fertilize/RemovePlant）：
+    //    原响应会回传 24 块地的完整 protobuf（~54 KB），默认压缩为受影响 ID + 剩余状态汇总（< 0.8 KB）。
+    let is_farm_land_write = category == "farm"
+        && matches!(
+            action,
+            "PutInsects"
+                | "PutWeeds"
+                | "Insecticide"
+                | "WeedOut"
+                | "WaterLand"
+                | "Farming"
+                | "Harvest"
+                | "Plant"
+                | "Fertilize"
+                | "RemovePlant"
+                | "PutSocialItem"
+        );
+    if is_farm_land_write {
+        if let Some(lands) = obj.remove("land").and_then(|v| v.as_array().cloned()) {
+            let summary = summarize_land_values(&lands);
+            obj.insert("land_count".to_string(), json!(lands.len()));
+            obj.insert("land_ids".to_string(), json!(summary.ids));
+            obj.insert(
+                "land_summary".to_string(),
+                json!({
+                    "dry": summary.dry,
+                    "weed": summary.weed,
+                    "bug": summary.bug,
+                    "mature": summary.mature,
+                }),
+            );
+            obj.insert("compact".to_string(), Value::Bool(true));
+        }
+        return;
+    }
+
+    // 2. AllLands / Enter：保留全部可操作字段，剔除冗长的 phases 列表、buff 与升级条件（~54 KB -> ~3 KB）。
+    let is_land_read = (category == "farm" && action == "AllLands")
+        || (category == "social" && action == "Enter");
+    if is_land_read {
+        if let Some(lands) = obj.get_mut("lands").and_then(|v| v.as_array_mut()) {
+            for land in lands.iter_mut() {
+                *land = compact_single_land(land);
+            }
+            obj.insert("compact".to_string(), Value::Bool(true));
+        }
+    }
+}
+
+struct CompactLandSummary {
+    ids: Vec<i64>,
+    dry: usize,
+    weed: usize,
+    bug: usize,
+    mature: usize,
+}
+
+fn summarize_land_values(lands: &[Value]) -> CompactLandSummary {
+    let mut out = CompactLandSummary {
+        ids: Vec::with_capacity(lands.len()),
+        dry: 0,
+        weed: 0,
+        bug: 0,
+        mature: 0,
+    };
+    for land in lands {
+        if let Some(id) = land.get("id").and_then(|v| v.as_i64()) {
+            out.ids.push(id);
+        }
+        if let Some(plant) = land.get("plant").and_then(|v| v.as_object()) {
+            if plant.get("dry_num").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                out.dry += 1;
+            }
+            if plant
+                .get("weed_owners")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                out.weed += 1;
+            }
+            if plant
+                .get("insect_owners")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                out.bug += 1;
+            }
+            let first_phase = plant
+                .get("phases")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first());
+            let phase = first_phase
+                .and_then(|p| p.get("phase"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let phase_id = first_phase
+                .and_then(|p| p.get("phase_id"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if phase != 7 && (phase == 6 || phase == 19 || phase_id == 19) {
+                out.mature += 1;
+            }
+        }
+    }
+    out
+}
+
+fn compact_single_land(land: &Value) -> Value {
+    let id = land.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let unlocked = land
+        .get("unlocked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let Some(plant) = land.get("plant").and_then(|v| v.as_object()) else {
+        return json!({ "id": id, "unlocked": unlocked, "plant": null });
+    };
+    let first_phase = plant
+        .get("phases")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+    let phase = first_phase
+        .and_then(|p| p.get("phase"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let phase_id = first_phase
+        .and_then(|p| p.get("phase_id"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    json!({
+        "id": id,
+        "unlocked": unlocked,
+        "name": plant.get("name").cloned().unwrap_or(json!("")),
+        "phase": phase,
+        "phase_id": phase_id,
+        "dry_num": plant.get("dry_num").cloned().unwrap_or(json!(0)),
+        "weed_owners": plant.get("weed_owners").cloned().unwrap_or(json!([])),
+        "insect_owners": plant.get("insect_owners").cloned().unwrap_or(json!([])),
+        "stealable": plant.get("stealable").cloned().unwrap_or(json!(false)),
+        "left_fruit_num": plant.get("left_fruit_num").cloned().unwrap_or(json!(0)),
+    })
 }
 
 async fn dispatch_inner(
@@ -796,5 +952,58 @@ mod tests {
         assert_eq!(value["ids"], json!([1, 2]));
         assert_eq!(value["enabled"], json!(true));
         assert_eq!(value["detail"]["value"], json!(7));
+    }
+
+    #[test]
+    fn compacts_farm_write_and_read_land_payloads() {
+        let mut write_reply = json!({
+            "ok": true,
+            "land": [
+                {
+                    "id": 1,
+                    "unlocked": true,
+                    "buff": { "plant_exp_bonus": 3000 },
+                    "plant": {
+                        "name": "红薯",
+                        "dry_num": 1,
+                        "weed_owners": [1182641717],
+                        "insect_owners": [],
+                        "phases": [{ "phase": 2, "phase_id": 6 }]
+                    }
+                }
+            ],
+            "operation_limits": [{ "id": 10003, "day_times": 24, "day_times_lt": 100 }]
+        });
+        compact_land_payload("farm", "PutWeeds", &mut write_reply);
+        assert!(write_reply.get("land").is_none());
+        assert_eq!(write_reply["land_count"], json!(1));
+        assert_eq!(write_reply["land_ids"], json!([1]));
+        assert_eq!(write_reply["land_summary"]["weed"], json!(1));
+        assert_eq!(write_reply["operation_limits"][0]["day_times"], json!(24));
+
+        let mut enter_reply = json!({
+            "ok": true,
+            "lands": [
+                {
+                    "id": 2,
+                    "unlocked": true,
+                    "buff": { "plant_exp_bonus": 3000 },
+                    "upgrade_condition": { "need_gold": 200 },
+                    "plant": {
+                        "name": "红薯",
+                        "dry_num": 0,
+                        "weed_owners": [],
+                        "insect_owners": [1218430980],
+                        "stealable": false,
+                        "left_fruit_num": 100,
+                        "phases": [{ "phase": 2, "phase_id": 12 }, { "phase": 6, "phase_id": 19 }]
+                    }
+                }
+            ]
+        });
+        compact_land_payload("social", "Enter", &mut enter_reply);
+        assert!(enter_reply["lands"][0].get("buff").is_none());
+        assert_eq!(enter_reply["lands"][0]["insect_owners"], json!([1218430980]));
+        assert_eq!(enter_reply["lands"][0]["name"], json!("红薯"));
     }
 }
