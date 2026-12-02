@@ -520,12 +520,13 @@ impl TsdkRuntime {
             .context("TSDK 缺少 generateToken 导出")?;
         let input = self.alloc_bytes(value)?;
         let result = generate.call(&mut self.store, (input, value.len() as i32));
-        let output = match result {
-            Ok(0) => Err(anyhow!("TSDK generateToken 返回空指针")),
-            Ok(ptr) => self.read_c_string_export(ptr),
-            Err(error) => Err(anyhow!("TSDK generateToken 执行失败: {error}")),
+        let (result_ptr, output) = match result {
+            Ok(0) => (0, Err(anyhow!("TSDK generateToken 返回空指针"))),
+            Ok(ptr) => (ptr, self.read_c_string_export(ptr)),
+            Err(error) => (0, Err(anyhow!("TSDK generateToken 执行失败: {error}"))),
         };
         self.free(input);
+        self.free(result_ptr);
         let text = output?;
         if text.starts_with('{') {
             let parsed: serde_json::Value =
@@ -734,6 +735,11 @@ impl TsdkRuntime {
     /// 服务器时间偏移（毫秒）。
     pub fn server_time_offset_ms(&self) -> i64 {
         self.server_time_offset_ms.load(Ordering::Relaxed)
+    }
+
+    /// 取服务器时间偏移句柄，供后台校时任务更新。
+    pub fn server_time_offset_handle(&self) -> Arc<AtomicI64> {
+        self.server_time_offset_ms.clone()
     }
 
     /// 更新服务器时间偏移，供后台校时任务调用。

@@ -162,14 +162,25 @@ pub async fn run_farm_cycle(client: &GameClient, config: &TaskConfig) -> FarmRun
         }
     }
 
-    // 4. 补种
-    if config.auto_replant && !mature.is_empty() {
+    // 4. 清理枯死作物并补种
+    let dead: Vec<i64> = collect_dead_land_ids(&lands);
+    if config.auto_replant && !dead.is_empty() {
+        if let Err(error) = farm::remove_plant(client, &dead).await {
+            run.errors.push(format!("铲除枯死作物失败: {error}"));
+        }
+    }
+
+    let mut replant_targets = mature;
+    replant_targets.extend(dead);
+    if config.auto_replant && !replant_targets.is_empty() {
         if let Ok(bag) = farm::bag(client).await {
             if let Some(seed_id) = pick_seed(&bag) {
-                let plantings: Vec<(i64, i64)> =
-                    mature.iter().map(|land_id| (*land_id, seed_id)).collect();
+                let plantings: Vec<(i64, i64)> = replant_targets
+                    .iter()
+                    .map(|land_id| (*land_id, seed_id))
+                    .collect();
                 match farm::plant(client, &plantings).await {
-                    Ok(_) => run.planted = mature.len(),
+                    Ok(_) => run.planted = replant_targets.len(),
                     Err(error) => run.errors.push(format!("补种失败: {error}")),
                 }
             }
@@ -196,22 +207,24 @@ pub async fn run_reward_cycle(client: &GameClient, config: &TaskConfig) -> Vec<S
     }
 
     if config.auto_claim_email {
-        if let Ok(list) = task::get_email_list(client, 1).await {
-            let claimable = collect_claimable_emails(&list);
-            if !claimable.is_empty() {
-                let mut claimed = 0;
-                for email_id in &claimable {
-                    match task::batch_claim_email(client, 1, email_id).await {
-                        Ok(_) => claimed += 1,
-                        Err(error) => {
-                            errors.push(format!("领邮件 {email_id} 失败: {error}"));
-                            break;
+        for box_type in [1, 2] {
+            if let Ok(list) = task::get_email_list(client, box_type).await {
+                let claimable = collect_claimable_emails(&list);
+                if !claimable.is_empty() {
+                    let mut claimed = 0;
+                    for email_id in &claimable {
+                        match task::batch_claim_email(client, box_type, email_id).await {
+                            Ok(_) => claimed += 1,
+                            Err(error) => {
+                                errors.push(format!("领邮件(box={box_type}) {email_id} 失败: {error}"));
+                                break;
+                            }
                         }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                if claimed > 0 {
-                    info!(target: "task", "领取 {claimed} 封邮件");
+                    if claimed > 0 {
+                        info!(target: "task", "领取箱子 {box_type} 的 {claimed} 封邮件");
+                    }
                 }
             }
         }
@@ -322,8 +335,6 @@ impl Scheduler {
 // ==================== 从响应里提取可操作目标 ====================
 
 /// 找出可收获的地块。
-///
-/// 判断依据：地块有作物，且作物的生长阶段已全部完成（没有未走完的阶段）。
 fn collect_mature_land_ids(lands: &qqfarm_proto::gamepb::plantpb::AllLandsReply) -> Vec<i64> {
     lands
         .lands
@@ -333,47 +344,78 @@ fn collect_mature_land_ids(lands: &qqfarm_proto::gamepb::plantpb::AllLandsReply)
         .collect()
 }
 
+/// 找出枯死待清理的地块。
+fn collect_dead_land_ids(lands: &qqfarm_proto::gamepb::plantpb::AllLandsReply) -> Vec<i64> {
+    lands
+        .lands
+        .iter()
+        .filter(|land| land.unlocked && is_dead(land))
+        .map(|land| land.id)
+        .collect()
+}
+
 /// 作物是否成熟可收。
+///
+/// 服务端 `phases` 是“当前阶段 + 后续阶段”的后缀列表，第一条才是当前阶段。
+/// 粗状态 `phase == 6` 或详细阶段 `19` 均表示成熟（排除 `7 = 枯死`）。
 fn is_mature(land: &qqfarm_proto::gamepb::plantpb::LandInfo) -> bool {
     let Some(plant) = &land.plant else {
         return false;
     };
-    // 有果实且没有剩余生长阶段 = 成熟
-    if plant.fruit_num <= 0 {
+    let Some(current) = plant.phases.first() else {
         return false;
-    }
-    // phase 6 = 成熟（粗状态），7 = 枯死
-    plant.phases.iter().any(|phase| phase.phase == 6)
+    };
+    current.phase != 7 && (current.phase == 6 || current.phase == 19 || current.phase_id == 19)
+}
+
+/// 作物是否已枯死（`phase == 7`）。
+fn is_dead(land: &qqfarm_proto::gamepb::plantpb::LandInfo) -> bool {
+    let Some(plant) = &land.plant else {
+        return false;
+    };
+    plant
+        .phases
+        .first()
+        .is_some_and(|current| current.phase == 7)
 }
 
 /// 从背包挑一个种子。
 ///
-/// 种子 ID 规律：果实 ID 与种子 ID 相差固定偏移，这里只认背包里
-/// 数量大于 0 且看起来是种子的物品。
+/// 对齐 `Plant.json`：种子 ID 范围为 `20001..=29998`。
 fn pick_seed(bag: &qqfarm_proto::gamepb::itempb::BagReply) -> Option<i64> {
     let item_bag = bag.item_bag.as_ref()?;
     item_bag
         .items
         .iter()
         .filter(|item| item.count > 0)
-        // 种子 ID 段：29000-29999
-        .find(|item| (29_000..30_000).contains(&item.id))
+        .find(|item| (20_000..30_000).contains(&item.id))
         .map(|item| item.id)
 }
 
-/// 找出可领奖的任务。
+/// 找出可领奖的任务（必须已解锁、未领取且进度达标，跨三类列表按 ID 去重）。
 fn collect_claimable_tasks(info: &qqfarm_proto::gamepb::taskpb::TaskInfoReply) -> Vec<i64> {
-    info.task_info
-        .as_ref()
-        .map(|detail| {
-            detail
-                .tasks
-                .iter()
-                .filter(|task| !task.is_claimed && task.is_unlocked && !task.rewards.is_empty())
-                .map(|task| task.id)
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(detail) = info.task_info.as_ref() else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for task in detail
+        .daily_tasks
+        .iter()
+        .chain(detail.growth_tasks.iter())
+        .chain(detail.tasks.iter())
+    {
+        if task.id > 0
+            && task.is_unlocked
+            && !task.is_claimed
+            && task.total_progress > 0
+            && task.progress >= task.total_progress
+            && seen.insert(task.id)
+        {
+            ids.push(task.id);
+        }
+    }
+    ids
 }
 
 /// 找出可领奖的邮件。

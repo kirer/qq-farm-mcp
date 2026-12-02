@@ -31,10 +31,12 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 /// 失败后的最大退避。
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// 保活任务的句柄。丢弃时自动中止两个循环。
+/// 保活任务的句柄。丢弃时自动中止后台循环。
 pub struct Keepalive {
     ace: JoinHandle<()>,
     heartbeat: JoinHandle<()>,
+    time_sync: JoinHandle<()>,
+    notify: JoinHandle<()>,
     /// 反作弊成功上报次数。
     ace_uploads: Arc<AtomicU64>,
     /// 心跳成功次数。
@@ -42,13 +44,19 @@ pub struct Keepalive {
 }
 
 impl Keepalive {
-    /// 启动两个后台循环。
+    /// 启动保活与校时后台循环。
     pub fn spawn(client: GameClient) -> Self {
         let ace_uploads = Arc::new(AtomicU64::new(0));
         let heartbeats = Arc::new(AtomicU64::new(0));
 
+        let offset = client.tsdk().lock().server_time_offset_handle();
+        let time_sync = tokio::spawn(qqfarm_tsdk::spawn_time_sync(
+            offset,
+            Duration::from_secs(300),
+        ));
         let ace = tokio::spawn(ace_loop(client.clone(), ace_uploads.clone()));
-        let heartbeat = tokio::spawn(heartbeat_loop(client, heartbeats.clone()));
+        let heartbeat = tokio::spawn(heartbeat_loop(client.clone(), heartbeats.clone()));
+        let notify = tokio::spawn(notify_loop(client));
 
         info!(
             target: "keepalive",
@@ -60,6 +68,8 @@ impl Keepalive {
         Self {
             ace,
             heartbeat,
+            time_sync,
+            notify,
             ace_uploads,
             heartbeats,
         }
@@ -84,6 +94,8 @@ impl Keepalive {
     pub fn stop(&self) {
         self.ace.abort();
         self.heartbeat.abort();
+        self.time_sync.abort();
+        self.notify.abort();
         info!(target: "keepalive", "保活已停止");
     }
 }
@@ -92,6 +104,55 @@ impl Drop for Keepalive {
     fn drop(&mut self) {
         self.ace.abort();
         self.heartbeat.abort();
+        self.time_sync.abort();
+        self.notify.abort();
+    }
+}
+
+/// 订阅服务器推送，实时刷新内存里的等级、金币与经验快照。
+async fn notify_loop(client: GameClient) {
+    use qqfarm_proto::gamepb::{itempb, userpb};
+    use qqfarm_proto::Message as _;
+
+    let mut rx = client.gateway().subscribe();
+    while let Ok(event) = rx.recv().await {
+        if event.message_type.contains("BasicNotify") {
+            if let Ok(notify) = userpb::BasicNotify::decode(&event.body[..]) {
+                if let Some(basic) = notify.basic {
+                    client.update_user_stats(
+                        (basic.level > 0).then_some(basic.level as i32),
+                        (basic.gold >= 0).then_some(basic.gold),
+                        (basic.exp >= 0).then_some(basic.exp),
+                    );
+                }
+            }
+        } else if event.message_type.contains("ItemNotify") {
+            if let Ok(notify) = itempb::ItemNotify::decode(&event.body[..]) {
+                for chg in notify.items {
+                    let Some(item) = chg.item else { continue };
+                    let current = client.user();
+                    match item.id {
+                        1101 => {
+                            let exp = if item.count > 0 {
+                                item.count
+                            } else {
+                                (current.exp + chg.delta).max(0)
+                            };
+                            client.update_user_stats(None, None, Some(exp));
+                        }
+                        1 | 1001 => {
+                            let gold = if item.count > 0 {
+                                item.count
+                            } else {
+                                (current.gold + chg.delta).max(0)
+                            };
+                            client.update_user_stats(None, Some(gold), None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -146,10 +207,9 @@ async fn ace_loop(client: GameClient, counter: Arc<AtomicU64>) {
 async fn ace_once(client: &GameClient) -> Result<bool> {
     let tsdk_handle = client.tsdk();
 
-    // 1. 驱动 WASM 内部计时与已收数据处理
+    // 1. 每 5 秒驱动已收数据处理（heartbeat_tick 随 25 秒心跳循环执行，对齐 Node AceService）
     {
         let mut tsdk = tsdk_handle.lock();
-        tsdk.heartbeat_tick()?;
         tsdk.process_received_data()?;
     }
 
@@ -185,6 +245,9 @@ async fn heartbeat_loop(client: GameClient, counter: Arc<AtomicU64>) {
     loop {
         if !client.gateway().is_alive() {
             break;
+        }
+        if let Err(error) = client.tsdk().lock().heartbeat_tick() {
+            debug!(target: "keepalive", "TSDK heartbeat_tick 失败: {error}");
         }
         match farm::heartbeat(&client).await {
             Ok(_) => {

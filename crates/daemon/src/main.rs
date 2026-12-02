@@ -12,6 +12,7 @@ mod keepalive;
 mod login;
 mod manager;
 mod mcp;
+mod overview;
 mod store;
 mod tasks;
 

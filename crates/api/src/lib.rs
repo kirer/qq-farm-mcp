@@ -80,15 +80,15 @@ pub struct DeviceProfile {
 impl Default for DeviceProfile {
     fn default() -> Self {
         Self {
-            client_version: "1.15.0.1".to_string(),
-            sys_software: "Android".to_string(),
-            sys_hardware: "Rust Runtime".to_string(),
+            client_version: qqfarm_gateway::DEFAULT_CLIENT_VERSION.to_string(),
+            sys_software: "iOS 26.2.1".to_string(),
+            sys_hardware: String::new(),
             network: "wifi".to_string(),
             memory: 7672,
-            device_id: String::new(),
-            screen_width: 1080,
-            screen_height: 2340,
-            density: 2.75,
+            device_id: "iPhone X<iPhone18,3>".to_string(),
+            screen_width: 0,
+            screen_height: 0,
+            density: 0.0,
             cpu: String::new(),
             gl_render: String::new(),
             gl_version: String::new(),
@@ -123,6 +123,25 @@ impl GameClient {
 
     pub(crate) fn set_user(&self, state: UserState) {
         *self.user.lock() = state;
+    }
+
+    /// 按服务器推送增量更新等级、金币与经验。
+    pub fn update_user_stats(
+        &self,
+        level: Option<i32>,
+        gold: Option<i64>,
+        exp: Option<i64>,
+    ) {
+        let mut user = self.user.lock();
+        if let Some(level) = level.filter(|&value| value > 0) {
+            user.level = level;
+        }
+        if let Some(gold) = gold.filter(|&value| value >= 0) {
+            user.gold = gold;
+        }
+        if let Some(exp) = exp.filter(|&value| value >= 0) {
+            user.exp = exp;
+        }
     }
 
     pub fn device(&self) -> &DeviceProfile {
@@ -160,6 +179,7 @@ pub struct Endpoint {
     pub method: &'static str,
     pub category: &'static str,
     pub summary: &'static str,
+    pub params: &'static str,
     pub writes: bool,
 }
 
@@ -173,6 +193,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Login",
             category: "farm",
             summary: "登录游戏网关",
+            params: "（由 connect 自动调用）",
             writes: false,
         },
         Endpoint {
@@ -180,6 +201,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Heartbeat",
             category: "farm",
             summary: "心跳保活",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -187,6 +209,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetBriefInfo",
             category: "farm",
             summary: "查简要信息",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -194,6 +217,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "BatchGetBasicInfo",
             category: "farm",
             summary: "批量查基本信息",
+            params: "gids: int64[]",
             writes: false,
         },
         Endpoint {
@@ -201,6 +225,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ReportArkClick",
             category: "farm",
             summary: "上报点击",
+            params: "（无）",
             writes: true,
         },
         // ── 农场：种植 ──
@@ -209,6 +234,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AllLands",
             category: "farm",
             summary: "查全部地块",
+            params: "host_gid?: int64（留空查自己）",
             writes: false,
         },
         Endpoint {
@@ -216,13 +242,15 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Plant",
             category: "farm",
             summary: "播种",
+            params: "plantings: [{ land_id: int64, seed_id: int64 }]",
             writes: true,
         },
         Endpoint {
             service: svc::PLANT,
             method: "Harvest",
             category: "farm",
-            summary: "收获",
+            summary: "收获/偷菜",
+            params: "land_ids: int64[], host_gid?: int64（偷好友必填）, all?: bool",
             writes: true,
         },
         Endpoint {
@@ -230,6 +258,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "WaterLand",
             category: "farm",
             summary: "浇水",
+            params: "land_ids: int64[], host_gid?: int64",
             writes: true,
         },
         Endpoint {
@@ -237,6 +266,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "WeedOut",
             category: "farm",
             summary: "除草",
+            params: "land_ids: int64[], host_gid?: int64",
             writes: true,
         },
         Endpoint {
@@ -244,6 +274,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Insecticide",
             category: "farm",
             summary: "杀虫",
+            params: "land_ids: int64[], host_gid?: int64",
             writes: true,
         },
         Endpoint {
@@ -251,6 +282,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Fertilize",
             category: "farm",
             summary: "施肥",
+            params: "land_ids: int64[], fertilizer_id?: int64（1011普通/1012有机）",
             writes: true,
         },
         Endpoint {
@@ -258,6 +290,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "RemovePlant",
             category: "farm",
             summary: "铲除作物",
+            params: "land_ids: int64[]",
             writes: true,
         },
         Endpoint {
@@ -265,6 +298,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "UpgradeLand",
             category: "farm",
             summary: "升级土地",
+            params: "land_id: int64",
             writes: true,
         },
         Endpoint {
@@ -272,6 +306,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "UnlockLand",
             category: "farm",
             summary: "解锁土地",
+            params: "land_id: int64, do_shared?: bool",
             writes: true,
         },
         Endpoint {
@@ -279,6 +314,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "CheckCanOperate",
             category: "farm",
             summary: "查可操作次数",
+            params: "host_gid: int64, operation_id: int64",
             writes: false,
         },
         Endpoint {
@@ -286,6 +322,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PutSocialItem",
             category: "farm",
             summary: "放道具",
+            params: "host_gid: int64, land_ids: int64[], item_id: int64, social_type?: int64",
             writes: true,
         },
         Endpoint {
@@ -293,6 +330,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PutInsects",
             category: "farm",
             summary: "放虫（好友）",
+            params: "host_gid: int64, land_ids: int64[]",
             writes: true,
         },
         Endpoint {
@@ -300,6 +338,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PutWeeds",
             category: "farm",
             summary: "放草（好友）",
+            params: "host_gid: int64, land_ids: int64[]",
             writes: true,
         },
         Endpoint {
@@ -307,6 +346,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Farming",
             category: "farm",
             summary: "一键务农",
+            params: "land_ids: int64[], host_gid?: int64",
             writes: true,
         },
         // ── 农场：背包 ──
@@ -315,6 +355,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Bag",
             category: "farm",
             summary: "查背包",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -322,6 +363,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetBag",
             category: "farm",
             summary: "查背包（别名）",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -329,6 +371,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Use",
             category: "farm",
             summary: "使用道具",
+            params: "items: [{ id: int64, count?: int64 }]",
             writes: true,
         },
         Endpoint {
@@ -336,6 +379,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "BatchUse",
             category: "farm",
             summary: "批量使用",
+            params: "items: [{ id: int64, count?: int64 }]",
             writes: true,
         },
         Endpoint {
@@ -343,6 +387,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Sell",
             category: "farm",
             summary: "出售道具",
+            params: "items: [{ id: int64, count?: int64 }]",
             writes: true,
         },
         // ── 商店 ──
@@ -351,6 +396,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ShopProfiles",
             category: "shop",
             summary: "查商店列表",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -358,6 +404,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ShopInfo",
             category: "shop",
             summary: "查商店详情",
+            params: "shop_id: int64（种子商店为2）",
             writes: false,
         },
         Endpoint {
@@ -365,6 +412,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "BuyGoods",
             category: "shop",
             summary: "购买商品",
+            params: "goods_id: int64, num?: int64, price?: int64",
             writes: true,
         },
         Endpoint {
@@ -372,6 +420,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetMallListBySlotType",
             category: "shop",
             summary: "查商城货架",
+            params: "slot_type?: int32",
             writes: false,
         },
         Endpoint {
@@ -379,6 +428,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Purchase",
             category: "shop",
             summary: "商城购买",
+            params: "goods_id: int32, count?: int32",
             writes: true,
         },
         Endpoint {
@@ -386,6 +436,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetMonthCardInfos",
             category: "shop",
             summary: "查月卡信息",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -393,6 +444,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimMonthCardReward",
             category: "shop",
             summary: "领月卡奖励",
+            params: "goods_id?: int32",
             writes: true,
         },
         // ── 社交 ──
@@ -401,6 +453,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetAll",
             category: "social",
             summary: "查好友列表",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -408,6 +461,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetGameFriends",
             category: "social",
             summary: "查游戏好友",
+            params: "gids: int64[]",
             writes: false,
         },
         Endpoint {
@@ -415,6 +469,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetApplications",
             category: "social",
             summary: "查好友申请",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -422,6 +477,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AcceptFriends",
             category: "social",
             summary: "通过好友申请",
+            params: "friend_gids: int64[]",
             writes: true,
         },
         Endpoint {
@@ -429,6 +485,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "DelFriend",
             category: "social",
             summary: "删除好友",
+            params: "friend_gid: int64",
             writes: true,
         },
         Endpoint {
@@ -436,6 +493,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "SyncAll",
             category: "social",
             summary: "同步好友",
+            params: "open_ids: string[]",
             writes: true,
         },
         Endpoint {
@@ -443,6 +501,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Enter",
             category: "social",
             summary: "进入好友农场",
+            params: "host_gid: int64, reason?: int32",
             writes: false,
         },
         Endpoint {
@@ -450,6 +509,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Leave",
             category: "social",
             summary: "离开好友农场",
+            params: "host_gid: int64",
             writes: false,
         },
         Endpoint {
@@ -457,6 +517,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "EnterHomestead",
             category: "social",
             summary: "进入好友家园",
+            params: "host_gid: int64, reason?: int32",
             writes: false,
         },
         Endpoint {
@@ -464,6 +525,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "LeaveHomestead",
             category: "social",
             summary: "离开好友家园",
+            params: "host_gid: int64",
             writes: false,
         },
         Endpoint {
@@ -471,6 +533,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "InteractRecords",
             category: "social",
             summary: "查互动记录",
+            params: "（无）",
             writes: false,
         },
         // ── 任务 / 邮件 / 生涯 ──
@@ -479,6 +542,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "TaskInfo",
             category: "task",
             summary: "查任务",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -486,6 +550,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimTaskReward",
             category: "task",
             summary: "领任务奖励",
+            params: "id: int64, do_shared?: bool",
             writes: true,
         },
         Endpoint {
@@ -493,13 +558,15 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "BatchClaimTaskReward",
             category: "task",
             summary: "批量领任务奖励",
+            params: "ids: int64[], do_shared?: bool",
             writes: true,
         },
         Endpoint {
             service: svc::TASK,
             method: "ClaimDailyReward",
             category: "task",
-            summary: "领每日奖励",
+            summary: "领每日活跃奖励",
+            params: "type?: int32（1日/2周）, point_ids: int64[]",
             writes: true,
         },
         Endpoint {
@@ -507,6 +574,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClientReportProgress",
             category: "task",
             summary: "上报任务进度",
+            params: "task_id: int64, progress?: int64",
             writes: true,
         },
         Endpoint {
@@ -514,6 +582,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetEmailList",
             category: "task",
             summary: "查邮件",
+            params: "box_type?: int32（1或2）",
             writes: false,
         },
         Endpoint {
@@ -521,6 +590,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimEmail",
             category: "task",
             summary: "领邮件附件",
+            params: "box_type?: int32, email_id: string",
             writes: true,
         },
         Endpoint {
@@ -528,6 +598,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "BatchClaimEmail",
             category: "task",
             summary: "批量领邮件",
+            params: "box_type?: int32, email_id: string",
             writes: true,
         },
         Endpoint {
@@ -535,6 +606,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "CareerInfoGet",
             category: "task",
             summary: "查生涯信息",
+            params: "（无）",
             writes: false,
         },
         // ── 活动 ──
@@ -543,6 +615,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "List",
             category: "activity",
             summary: "查活动列表",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -550,6 +623,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetGroup",
             category: "activity",
             summary: "查活动分组",
+            params: "id: int64",
             writes: false,
         },
         Endpoint {
@@ -557,6 +631,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Operate",
             category: "activity",
             summary: "活动操作",
+            params: "id: int64, cmd: int64",
             writes: true,
         },
         Endpoint {
@@ -564,6 +639,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetSeasonInfo",
             category: "activity",
             summary: "查赛季信息",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -571,6 +647,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimBattlePassRewards",
             category: "activity",
             summary: "领通行证奖励",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -578,6 +655,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetSolarTerms",
             category: "activity",
             summary: "查节气活动",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -585,6 +663,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimSolarTerms",
             category: "activity",
             summary: "领节气奖励",
+            params: "term_id?: int32",
             writes: true,
         },
         Endpoint {
@@ -592,6 +671,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetSolarTermsV2",
             category: "activity",
             summary: "查节气（新版）",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -599,6 +679,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimSolarTermsV2",
             category: "activity",
             summary: "领节气奖励（新版）",
+            params: "id: int64",
             writes: true,
         },
         Endpoint {
@@ -606,6 +687,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AnswerSolarTerms",
             category: "activity",
             summary: "节气答题",
+            params: "id: int64, option_index?: int32",
             writes: true,
         },
         Endpoint {
@@ -613,6 +695,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimSolarSeason",
             category: "activity",
             summary: "领节气季奖励",
+            params: "id: int64",
             writes: true,
         },
         Endpoint {
@@ -620,6 +703,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "CheckCanShare",
             category: "activity",
             summary: "查分享资格",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -627,6 +711,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ReportShare",
             category: "activity",
             summary: "上报分享",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -634,6 +719,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimShareReward",
             category: "activity",
             summary: "领分享奖励",
+            params: "（无）",
             writes: true,
         },
         // ── 牧场 ──
@@ -642,6 +728,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetRanchDetail",
             category: "ranch",
             summary: "查牧场详情",
+            params: "host_gid: int64（0或自己GID查自己）, ranch_inst_ids?: int64[]",
             writes: false,
         },
         Endpoint {
@@ -649,6 +736,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PlaceAnimal",
             category: "ranch",
             summary: "放置动物",
+            params: "items: [{ ranch_inst_id: int64, animal_id: int64 }], giant_cub_item_id?: int64",
             writes: true,
         },
         Endpoint {
@@ -656,6 +744,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "FeedAnimal",
             category: "ranch",
             summary: "喂食动物",
+            params: "animals: [{ ranch_inst_id: int64, animal_inst_id: int32 }], bucket_type?: int32",
             writes: true,
         },
         Endpoint {
@@ -663,6 +752,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "TriggerProduce",
             category: "ranch",
             summary: "触发产出",
+            params: "animals: [{ ranch_inst_id: int64, animal_inst_id: int32 }], host_gid?: int64",
             writes: true,
         },
         Endpoint {
@@ -670,6 +760,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "HarvestRanch",
             category: "ranch",
             summary: "收获牧场",
+            params: "ranch_inst_ids?: int64[], op?: int32, animals?: AnimalRef[], shelves?: ShelfRef[]",
             writes: true,
         },
         Endpoint {
@@ -677,6 +768,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "StealProduce",
             category: "ranch",
             summary: "偷取产物",
+            params: "host_gid: int64, shelves?: [{ ranch_inst_id: int64, slot_index: int32 }]",
             writes: true,
         },
         Endpoint {
@@ -684,6 +776,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetRanchOpTimes",
             category: "ranch",
             summary: "查互动次数",
+            params: "op_ids?: int64[]",
             writes: false,
         },
         Endpoint {
@@ -691,6 +784,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "CleanAllRanch",
             category: "ranch",
             summary: "清理牧场",
+            params: "host_gid: int64, ranch_inst_ids?: int64[]",
             writes: true,
         },
         Endpoint {
@@ -698,6 +792,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "StrokeAnimal",
             category: "ranch",
             summary: "抚摸动物",
+            params: "host_gid: int64, target?: { ranch_inst_id: int64, animal_inst_id: int32 }",
             writes: true,
         },
         Endpoint {
@@ -705,6 +800,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PutHazard",
             category: "ranch",
             summary: "放蚊子",
+            params: "ranch_inst_id: int64, host_gid: int64, op_id?: int64, count?: int64",
             writes: true,
         },
         Endpoint {
@@ -712,6 +808,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AllCells",
             category: "ranch",
             summary: "查家园格子",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -719,6 +816,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetFacilityDetail",
             category: "ranch",
             summary: "查设施详情",
+            params: "instance_id: int64, host_gid: int64",
             writes: false,
         },
         Endpoint {
@@ -726,6 +824,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "UpgradeBuilding",
             category: "ranch",
             summary: "升级建筑",
+            params: "inst_id: int64",
             writes: true,
         },
         Endpoint {
@@ -733,6 +832,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "CompleteBuildingUpgrade",
             category: "ranch",
             summary: "完成建筑升级",
+            params: "inst_id: int64",
             writes: true,
         },
         Endpoint {
@@ -740,6 +840,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AddFeed",
             category: "ranch",
             summary: "给喂食机加料",
+            params: "instance_id: int64, host_gid: int64, add_count?: int32, use_gold?: bool",
             writes: true,
         },
         Endpoint {
@@ -747,6 +848,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PlayerSceneLogin",
             category: "ranch",
             summary: "场景登录",
+            params: "global_scene_id?: int32（牧场为2）",
             writes: false,
         },
         // ── 其他 ──
@@ -755,6 +857,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetIllustratedListV2",
             category: "misc",
             summary: "查图鉴",
+            params: "refresh?: bool, illustrated_type?: int32",
             writes: false,
         },
         Endpoint {
@@ -762,6 +865,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimAllRewardsV2",
             category: "misc",
             summary: "领图鉴奖励",
+            params: "only_claimable?: bool（默认true）",
             writes: true,
         },
         Endpoint {
@@ -769,6 +873,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetQQVipRewardsStatus",
             category: "misc",
             summary: "查 QQ 会员奖励",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -776,6 +881,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimQQVipRewards",
             category: "misc",
             summary: "领 QQ 会员奖励",
+            params: "vip_types?: int32[]（1=VIP, 2=SVIP）",
             writes: true,
         },
         Endpoint {
@@ -783,6 +889,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "RefreshVipInfo",
             category: "misc",
             summary: "刷新会员信息",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -790,6 +897,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetDogInfo",
             category: "misc",
             summary: "查狗狗信息",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -797,6 +905,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AddFood",
             category: "misc",
             summary: "给狗加粮",
+            params: "item_id: int64, count?: int64",
             writes: true,
         },
         Endpoint {
@@ -804,6 +913,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimSkillGifts",
             category: "misc",
             summary: "领狗狗技能礼",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -811,6 +921,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetCollections",
             category: "misc",
             summary: "查收集进度",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -818,6 +929,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetActiveNPC",
             category: "misc",
             summary: "查神秘商店 NPC",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -825,6 +937,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Buy",
             category: "misc",
             summary: "神秘商店购买",
+            params: "npc_id: int32",
             writes: true,
         },
         Endpoint {
@@ -832,6 +945,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Abandon",
             category: "misc",
             summary: "放弃神秘商店",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -839,6 +953,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetBulletinList",
             category: "misc",
             summary: "查公告列表",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -846,6 +961,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetBulletinDetail",
             category: "misc",
             summary: "查公告详情",
+            params: "id: int64",
             writes: false,
         },
         Endpoint {
@@ -853,6 +969,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetTodayClaimStatus",
             category: "misc",
             summary: "查红包状态",
+            params: "（无）",
             writes: false,
         },
         Endpoint {
@@ -860,6 +977,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ClaimRedPacket",
             category: "misc",
             summary: "领红包",
+            params: "（无）",
             writes: true,
         },
         Endpoint {
@@ -867,6 +985,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "AntiData",
             category: "misc",
             summary: "反作弊上报",
+            params: "（保活自动调用）",
             writes: true,
         },
         Endpoint {
@@ -874,6 +993,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Login",
             category: "misc",
             summary: "网关登录",
+            params: "（connect 自动调用）",
             writes: false,
         },
     ]

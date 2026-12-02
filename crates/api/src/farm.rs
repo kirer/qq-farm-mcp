@@ -115,11 +115,17 @@ pub async fn report_ark_click(client: &GameClient) -> Result<userpb::ReportArkCl
 
 // ==================== 种植 ====================
 
-/// 查全部地块。
+/// 查全部地块（自己农场）。
 pub async fn all_lands(client: &GameClient) -> Result<plantpb::AllLandsReply> {
-    let request = plantpb::AllLandsRequest {
-        host_gid: client.gid(),
-    };
+    all_lands_for(client, client.gid()).await
+}
+
+/// 查指定农场主的全部地块。
+pub async fn all_lands_for(
+    client: &GameClient,
+    host_gid: i64,
+) -> Result<plantpb::AllLandsReply> {
+    let request = plantpb::AllLandsRequest { host_gid };
     client.call(service::PLANT, "AllLands", &request).await
 }
 
@@ -143,46 +149,83 @@ pub async fn plant(client: &GameClient, plantings: &[(i64, i64)]) -> Result<plan
     client.call(service::PLANT, "Plant", &request).await
 }
 
-/// 收获。`all` 为 true 时收全部。
+/// 收获（自己农场）。`all` 为 true 时收全部。
 pub async fn harvest(
     client: &GameClient,
     land_ids: &[i64],
     all: bool,
 ) -> Result<plantpb::HarvestReply> {
+    harvest_for(client, client.gid(), land_ids, all).await
+}
+
+/// 收获或偷取指定农场主的作物。
+pub async fn harvest_for(
+    client: &GameClient,
+    host_gid: i64,
+    land_ids: &[i64],
+    all: bool,
+) -> Result<plantpb::HarvestReply> {
     let request = plantpb::HarvestRequest {
         land_ids: land_ids.to_vec(),
-        host_gid: client.gid(),
+        host_gid,
         is_all: all,
     };
     client.call(service::PLANT, "Harvest", &request).await
 }
 
-/// 浇水。
+/// 浇水（自己农场）。
 pub async fn water_land(client: &GameClient, land_ids: &[i64]) -> Result<plantpb::WaterLandReply> {
+    water_land_for(client, client.gid(), land_ids).await
+}
+
+/// 为指定农场主的地块浇水。
+pub async fn water_land_for(
+    client: &GameClient,
+    host_gid: i64,
+    land_ids: &[i64],
+) -> Result<plantpb::WaterLandReply> {
     let request = plantpb::WaterLandRequest {
         land_ids: land_ids.to_vec(),
-        host_gid: client.gid(),
+        host_gid,
     };
     client.call(service::PLANT, "WaterLand", &request).await
 }
 
-/// 除草。
+/// 除草（自己农场）。
 pub async fn weed_out(client: &GameClient, land_ids: &[i64]) -> Result<plantpb::WeedOutReply> {
+    weed_out_for(client, client.gid(), land_ids).await
+}
+
+/// 为指定农场主的地块除草。
+pub async fn weed_out_for(
+    client: &GameClient,
+    host_gid: i64,
+    land_ids: &[i64],
+) -> Result<plantpb::WeedOutReply> {
     let request = plantpb::WeedOutRequest {
         land_ids: land_ids.to_vec(),
-        host_gid: client.gid(),
+        host_gid,
     };
     client.call(service::PLANT, "WeedOut", &request).await
 }
 
-/// 杀虫。
+/// 杀虫（自己农场）。
 pub async fn insecticide(
     client: &GameClient,
     land_ids: &[i64],
 ) -> Result<plantpb::InsecticideReply> {
+    insecticide_for(client, client.gid(), land_ids).await
+}
+
+/// 为指定农场主的地块杀虫。
+pub async fn insecticide_for(
+    client: &GameClient,
+    host_gid: i64,
+    land_ids: &[i64],
+) -> Result<plantpb::InsecticideReply> {
     let request = plantpb::InsecticideRequest {
         land_ids: land_ids.to_vec(),
-        host_gid: client.gid(),
+        host_gid,
     };
     client.call(service::PLANT, "Insecticide", &request).await
 }
@@ -287,9 +330,18 @@ pub async fn put_weeds(
 
 /// 一键务农（浇水 + 除草 + 杀虫）。
 pub async fn farming(client: &GameClient, land_ids: &[i64]) -> Result<plantpb::FarmingReply> {
+    farming_for(client, client.gid(), land_ids).await
+}
+
+/// 为指定农场主一键务农（浇水 + 除草 + 杀虫）。
+pub async fn farming_for(
+    client: &GameClient,
+    host_gid: i64,
+    land_ids: &[i64],
+) -> Result<plantpb::FarmingReply> {
     let request = plantpb::FarmingRequest {
         land_ids: land_ids.to_vec(),
-        host_gid: client.gid(),
+        host_gid,
     };
     client.call(service::PLANT, "Farming", &request).await
 }

@@ -138,6 +138,11 @@ fn json_value(value: &str) -> Value {
     if let Ok(number) = value.parse::<i64>() {
         return json!(number);
     }
+    if let Ok(number) = value.parse::<f64>() {
+        if number.is_finite() {
+            return json!(number);
+        }
+    }
     if let Some(inner) = value
         .strip_prefix("Some(")
         .and_then(|s| s.strip_suffix(')'))
@@ -233,7 +238,10 @@ pub async fn dispatch(
 
     match (category, action) {
         // ── 农场 ──
-        ("farm", "AllLands") => json_of(farm::all_lands(client).await?),
+        ("farm", "AllLands") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            json_of(farm::all_lands_for(client, host_gid).await?)
+        }
         ("farm", "Plant") => {
             let items = params
                 .get("plantings")
@@ -253,12 +261,22 @@ pub async fn dispatch(
             json_of(farm::plant(client, &plantings).await?)
         }
         ("farm", "Harvest") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
             let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-            json_of(farm::harvest(client, &i64_list("land_ids"), all).await?)
+            json_of(farm::harvest_for(client, host_gid, &i64_list("land_ids"), all).await?)
         }
-        ("farm", "WaterLand") => json_of(farm::water_land(client, &i64_list("land_ids")).await?),
-        ("farm", "WeedOut") => json_of(farm::weed_out(client, &i64_list("land_ids")).await?),
-        ("farm", "Insecticide") => json_of(farm::insecticide(client, &i64_list("land_ids")).await?),
+        ("farm", "WaterLand") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            json_of(farm::water_land_for(client, host_gid, &i64_list("land_ids")).await?)
+        }
+        ("farm", "WeedOut") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            json_of(farm::weed_out_for(client, host_gid, &i64_list("land_ids")).await?)
+        }
+        ("farm", "Insecticide") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            json_of(farm::insecticide_for(client, host_gid, &i64_list("land_ids")).await?)
+        }
         ("farm", "Fertilize") => {
             let fertilizer_id = i64_of("fertilizer_id").unwrap_or(1011);
             json_of(farm::fertilize(client, &i64_list("land_ids"), fertilizer_id).await?)
@@ -294,7 +312,10 @@ pub async fn dispatch(
         ("farm", "PutWeeds") => {
             json_of(farm::put_weeds(client, need_i64("host_gid")?, &i64_list("land_ids")).await?)
         }
-        ("farm", "Farming") => json_of(farm::farming(client, &i64_list("land_ids")).await?),
+        ("farm", "Farming") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            json_of(farm::farming_for(client, host_gid, &i64_list("land_ids")).await?)
+        }
         ("farm", "Bag") | ("farm", "GetBag") => json_of(farm::bag(client).await?),
         ("farm", "Use") | ("farm", "BatchUse") | ("farm", "Sell") => {
             let items = parse_items(params)?;
@@ -548,7 +569,27 @@ pub async fn dispatch(
                 .await?,
         ),
         ("ranch", "StrokeAnimal") => {
-            json_of(ranch::stroke_animal(client, need_i64("host_gid")?, None).await?)
+            let target = if params.get("animal").is_some() || params.get("target").is_some() {
+                let item = params
+                    .get("animal")
+                    .or_else(|| params.get("target"))
+                    .ok_or_else(|| anyhow!("缺少 target"))?;
+                let animal_inst_id = item
+                    .get("animal_inst_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("target 缺 animal_inst_id"))?;
+                Some(qqfarm_proto::gamepb::ranchpb::AnimalRef {
+                    ranch_inst_id: item
+                        .get("ranch_inst_id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow!("target 缺 ranch_inst_id"))?,
+                    animal_inst_id: i32::try_from(animal_inst_id)
+                        .context("animal_inst_id 超出 int32 范围")?,
+                })
+            } else {
+                None
+            };
+            json_of(ranch::stroke_animal(client, need_i64("host_gid")?, target).await?)
         }
         ("ranch", "PutHazard") => json_of(
             ranch::put_hazard(
@@ -588,10 +629,36 @@ pub async fn dispatch(
         ),
 
         // ── 其他 ──
-        ("misc", "GetIllustratedListV2") => json_of(misc::illustrated_list(client).await?),
-        ("misc", "ClaimAllRewardsV2") => json_of(misc::claim_illustrated_rewards(client).await?),
+        ("misc", "GetIllustratedListV2") => {
+            let refresh = params
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let illustrated_type = i32_of("illustrated_type").unwrap_or(0);
+            json_of(misc::illustrated_list_with(client, refresh, illustrated_type).await?)
+        }
+        ("misc", "ClaimAllRewardsV2") => {
+            let only_claimable = params
+                .get("only_claimable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            json_of(misc::claim_illustrated_rewards_with(client, only_claimable).await?)
+        }
         ("misc", "GetQQVipRewardsStatus") => json_of(misc::qq_vip_status(client).await?),
-        ("misc", "ClaimQQVipRewards") => json_of(misc::claim_qq_vip(client).await?),
+        ("misc", "ClaimQQVipRewards") => {
+            let vip_types: Vec<i32> = params
+                .get("vip_types")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                        .collect()
+                })
+                .filter(|list: &Vec<i32>| !list.is_empty())
+                .unwrap_or_else(|| vec![1, 2]);
+            json_of(misc::claim_qq_vip_types(client, vip_types).await?)
+        }
         ("misc", "RefreshVipInfo") => json_of(misc::refresh_vip_info(client).await?),
         ("misc", "GetDogInfo") => json_of(misc::dog_info(client).await?),
         ("misc", "AddFood") => {

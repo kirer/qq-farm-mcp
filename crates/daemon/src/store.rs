@@ -22,6 +22,33 @@ use qqfarm_login::Credentials;
 /// 提前这么久就认为过期（秒）。
 const EXPIRY_MARGIN_SECONDS: i64 = 300;
 
+fn deserialize_i64_or_string<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = i64;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("整数或数字字符串")
+        }
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> std::result::Result<i64, E> {
+            Ok(value)
+        }
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> std::result::Result<i64, E> {
+            i64::try_from(value).map_err(|_| E::custom("整数超出 i64 范围"))
+        }
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> std::result::Result<i64, E> {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed.parse::<i64>().map_err(E::custom)
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
 /// 一个账号的持久化记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -30,7 +57,7 @@ pub struct Account {
     #[serde(default)]
     pub nickname: String,
     /// 游戏内 ID。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_or_string")]
     pub gid: i64,
     /// 登录凭证（换码用）。
     pub login_buffer: String,
@@ -42,13 +69,13 @@ pub struct Account {
     #[serde(default)]
     pub login_type: String,
     /// 凭证到期时间（Unix 秒）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_or_string")]
     pub expires_at: i64,
     /// 最后成功登录时间（Unix 秒）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_or_string")]
     pub last_login_at: i64,
     /// 最后更新时间（Unix 秒）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_or_string")]
     pub updated_at: i64,
 }
 

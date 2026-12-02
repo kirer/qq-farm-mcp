@@ -15,17 +15,39 @@ use crate::GameClient;
 pub async fn illustrated_list(
     client: &GameClient,
 ) -> Result<illustratedpb::GetIllustratedListV2Reply> {
+    illustrated_list_with(client, false, 0).await
+}
+
+/// 查图鉴列表（支持指定刷新与图鉴页签类型）。
+pub async fn illustrated_list_with(
+    client: &GameClient,
+    refresh: bool,
+    illustrated_type: i32,
+) -> Result<illustratedpb::GetIllustratedListV2Reply> {
+    let request = illustratedpb::GetIllustratedListV2Request {
+        refresh,
+        illustrated_type,
+    };
     client
-        .call_empty(service::ILLUSTRATED, "GetIllustratedListV2")
+        .call(service::ILLUSTRATED, "GetIllustratedListV2", &request)
         .await
 }
 
-/// 领图鉴全部奖励。
+/// 领图鉴全部奖励（默认仅领可领取项，与 Node 版一致）。
 pub async fn claim_illustrated_rewards(
     client: &GameClient,
 ) -> Result<illustratedpb::ClaimAllRewardsV2Reply> {
+    claim_illustrated_rewards_with(client, true).await
+}
+
+/// 领图鉴奖励（可指定 `only_claimable`）。
+pub async fn claim_illustrated_rewards_with(
+    client: &GameClient,
+    only_claimable: bool,
+) -> Result<illustratedpb::ClaimAllRewardsV2Reply> {
+    let request = illustratedpb::ClaimAllRewardsV2Request { only_claimable };
     client
-        .call_empty(service::ILLUSTRATED, "ClaimAllRewardsV2")
+        .call(service::ILLUSTRATED, "ClaimAllRewardsV2", &request)
         .await
 }
 
@@ -38,10 +60,19 @@ pub async fn qq_vip_status(client: &GameClient) -> Result<qqvippb::GetQqVipRewar
         .await
 }
 
-/// 领 QQ 会员奖励。
+/// 领 QQ 会员奖励（默认尝试 VIP 与 SVIP）。
 pub async fn claim_qq_vip(client: &GameClient) -> Result<qqvippb::ClaimQqVipRewardsReply> {
+    claim_qq_vip_types(client, vec![1, 2]).await
+}
+
+/// 按指定 `vip_types` 领 QQ 会员奖励（1=VIP，2=SVIP）。
+pub async fn claim_qq_vip_types(
+    client: &GameClient,
+    vip_types: Vec<i32>,
+) -> Result<qqvippb::ClaimQqVipRewardsReply> {
+    let request = qqvippb::ClaimQqVipRewardsRequest { vip_types };
     client
-        .call_empty(service::QQ_VIP, "ClaimQQVipRewards")
+        .call(service::QQ_VIP, "ClaimQQVipRewards", &request)
         .await
 }
 

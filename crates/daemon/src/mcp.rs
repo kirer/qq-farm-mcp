@@ -98,8 +98,28 @@ fn render(value: &Value) -> String {
 async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
     match name {
         "status" => Ok(crate::api::status(state)),
+        "overview" => {
+            let account_id = args.get("account_id").and_then(|v| v.as_str());
+            let auto_connect = args
+                .get("auto_connect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            crate::overview::collect_overview(state, account_id, auto_connect).await
+        }
         "accounts" => list_accounts(state),
         "connect" => {
+            let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            if all {
+                let results = state.manager.connect_all_saved().await;
+                let items: Vec<Value> = results
+                    .into_iter()
+                    .map(|(id, res)| match res {
+                        Ok(()) => json!({ "account_id": id, "connected": true }),
+                        Err(err) => json!({ "account_id": id, "connected": false, "error": format!("{err:#}") }),
+                    })
+                    .collect();
+                return Ok(json!({ "count": items.len(), "results": items }));
+            }
             let account_id = args.get("account_id").and_then(|v| v.as_str());
             let session = state.manager.connect(account_id).await?;
             Ok(json!({
@@ -301,6 +321,7 @@ fn endpoints(args: Value) -> Value {
                 "category": entry.category,
                 "service": entry.service,
                 "summary": entry.summary,
+                "params": entry.params,
                 "writes": entry.writes,
             })
         })
@@ -313,8 +334,19 @@ fn tool_definitions() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "status",
-            "description": "查看农场状态：哪些账号在线、心跳与反作弊是否正常、定时任务配置。",
+            "description": "查看农场连接状态：哪些账号在线、心跳与反作弊是否正常、定时任务配置。",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "overview",
+            "description": "批量获取账号概述（不传 account_id 默认查询全部账号）：在线状态、等级金币、农场收菜倒计时、牧场产出倒计时、每日任务与每日福利完成情况，并附带 Markdown 表格。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "指定单个账号 ID；留空则批量查询全部账号" },
+                    "auto_connect": { "type": "boolean", "description": "是否先自动上线离线但可用的账号，默认 false" }
+                }
+            }
         }),
         json!({
             "name": "accounts",
@@ -323,11 +355,12 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "connect",
-            "description": "让指定账号上线。不传 account_id 则用第一个可用账号。",
+            "description": "让账号上线。传 all=true 批量上线全部可用账号；不传 account_id 则用第一个可用账号。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "account_id": { "type": "string", "description": "账号 ID，留空用第一个" }
+                    "account_id": { "type": "string", "description": "账号 ID，留空用第一个" },
+                    "all": { "type": "boolean", "description": "是否批量连接全部可用账号" }
                 }
             }
         }),
@@ -452,8 +485,8 @@ mod tests {
     #[test]
     fn tool_list_is_complete() {
         let tools = tool_definitions();
-        // 10 个管理工具 + 7 个业务分类
-        assert_eq!(tools.len(), 17, "工具数应为 17，实际 {}", tools.len());
+        // 11 个管理工具 + 7 个业务分类
+        assert_eq!(tools.len(), 18, "工具数应为 18，实际 {}", tools.len());
 
         let names: Vec<&str> = tools
             .iter()
@@ -461,6 +494,7 @@ mod tests {
             .collect();
         for expected in [
             "status",
+            "overview",
             "accounts",
             "connect",
             "disconnect",
