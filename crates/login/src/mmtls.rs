@@ -1269,22 +1269,35 @@ pub async fn issue_farm_code(login_buffer: &str, app_id: &str) -> Result<FarmCod
         bail!("ManualAuth 未返回可用会话");
     }
 
+    tracing::info!(target: "mmtls", "MMTLS 长连接认证成功 (uin={})，开始短连接换码", session.uin);
+
     // 第二段：短连接 early data 取码
     let env = envelope(&session, &device, &js_plain(session.uin, app_id, &host))?;
 
-    let mut last_error: Option<anyhow::Error> = None;
-    for target in targets("short").await {
+    let mut short_failures: Vec<String> = Vec::new();
+    for target in targets("short").await.into_iter().take(12) {
         match fetch_code_short(target, &env, &session, &ticket, &psk).await {
             Ok(code) => {
+                tracing::info!(target: "mmtls", "MMTLS 短连接换码成功 ({}:{})", target.ip, target.port);
                 return Ok(FarmCode {
                     code,
                     uin: session.uin,
-                })
+                });
             }
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                let message = format!("{}:{} {}", target.ip, target.port, error);
+                short_failures.push(message.chars().take(120).collect());
+            }
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow!("无法请求 wx.login code")))
+    Err(anyhow!(
+        "无法请求 wx.login code: {}",
+        if short_failures.is_empty() {
+            "没有可用短连接目标".to_string()
+        } else {
+            short_failures.join("; ")
+        }
+    ))
 }
 
 /// 长连接握手，返回 (会话, PSK ticket, PSK)。
@@ -1477,10 +1490,11 @@ async fn handshake_long(
                 Some(hash) => expand(&secret, "PSK_ACCESS", hash, 32),
                 None => bail!("未取得证书哈希，无法派生 PSK"),
             };
+            // 与 Node 版一致：保留完整 ticket 字节（包含首字节 0x01 类型标识），不能截掉首字节。
             let first_ticket = ticket_entries
                 .iter()
                 .find(|entry| entry.first() == Some(&1))
-                .map(|entry| entry[1..].to_vec())
+                .cloned()
                 .or_else(|| ticket_entries.first().cloned())
                 .ok_or_else(|| anyhow!("没有可用 PSK ticket"))?;
 

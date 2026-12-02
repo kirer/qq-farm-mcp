@@ -1,14 +1,15 @@
 //! 批量账号概述聚合
 //!
-//! 一次拉取全部（或指定）账号的在线状态、资产、农场收菜倒计时、
-//! 牧场产出倒计时、每日任务与每日福利完成情况，并生成可直接展示的 Markdown 表格。
+//! 一次拉取全部（或指定）账号的在线状态、资产、农场状态与收菜倒计时、
+//! 牧场详情（动物/棚舍/可收/待产/可喂/清理/牧草/产出倒计时）、
+//! 农场与牧场每日任务及每日福利完成情况，并生成可直接展示的 Markdown 表格。
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use qqfarm_api::{activity, farm, misc, ranch, task, GameClient};
+use qqfarm_api::{activity, farm, misc, ranch, shop, task, GameClient};
 
 use crate::api::ApiState;
 use crate::store::{now_secs, Account, AccountStore};
@@ -91,10 +92,11 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
     let client = session.client.clone();
     let user = client.user();
 
-    let (farm_res, ranch_res, task_res, benefits_res) = tokio::join!(
+    let (farm_res, ranch_res, task_res, ranch_task_res, benefits_res) = tokio::join!(
         summarize_farm(&client),
         summarize_ranch(&client),
         summarize_tasks(&client),
+        summarize_ranch_tasks(&client),
         summarize_benefits(&client),
     );
 
@@ -115,6 +117,7 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
         "farm": farm_res,
         "ranch": ranch_res,
         "daily_tasks": task_res,
+        "ranch_tasks": ranch_task_res,
         "daily_benefits": benefits_res,
     })
 }
@@ -190,6 +193,34 @@ async fn summarize_farm(client: &GameClient) -> Value {
     } else {
         next_mature_sec
     };
+    let countdown_text = format_countdown(
+        mature_count,
+        next_harvest_in_seconds,
+        "块可收",
+        empty_count + dead_count > 0 && growing_count == 0,
+    );
+
+    let mut notes = Vec::new();
+    if empty_count > 0 {
+        notes.push(format!("{empty_count}空"));
+    }
+    if dead_count > 0 {
+        notes.push(format!("{dead_count}枯"));
+    }
+    if need_water > 0 {
+        notes.push(format!("{need_water}旱"));
+    }
+    if need_weed > 0 {
+        notes.push(format!("{need_weed}草"));
+    }
+    if need_bug > 0 {
+        notes.push(format!("{need_bug}虫"));
+    }
+    let summary_text = if notes.is_empty() {
+        countdown_text.clone()
+    } else {
+        format!("{countdown_text}（{}）", notes.join("/"))
+    };
 
     json!({
         "mature_count": mature_count,
@@ -200,7 +231,8 @@ async fn summarize_farm(client: &GameClient) -> Value {
         "need_weed": need_weed,
         "need_bug": need_bug,
         "next_harvest_in_seconds": next_harvest_in_seconds,
-        "countdown_text": format_countdown(mature_count, next_harvest_in_seconds, "块可收", empty_count + dead_count > 0 && growing_count == 0),
+        "countdown_text": countdown_text,
+        "summary_text": summary_text,
     })
 }
 
@@ -221,12 +253,31 @@ async fn summarize_ranch(client: &GameClient) -> Value {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
+    let ranch_count = reply.ranches.len();
+    let mut animal_count = 0usize;
+    let mut capacity = 0usize;
     let mut harvestable_count = 0usize;
+    let mut deliverable_count = 0usize;
     let mut producing_count = 0usize;
     let mut feedable_count = 0usize;
+    let mut hazard_count = 0usize;
+    let mut grass_blocked_count = 0usize;
+    let mut grass_amount = 0i64;
     let mut next_ready_sec: Option<i64> = None;
 
     for detail in &reply.ranches {
+        capacity += detail.capacity.max(0) as usize;
+        let detail_animals = if detail.animals.is_empty() {
+            detail.animal_count.max(0) as usize
+        } else {
+            detail.animals.len()
+        };
+        animal_count += detail_animals;
+        hazard_count += detail.hazards.len();
+        if let Some(grass) = &detail.grass {
+            grass_amount += grass.amount.max(0);
+        }
+
         for shelf in &detail.shelves {
             if shelf.can_collect || shelf.total_remain > 0 {
                 harvestable_count += 1;
@@ -236,16 +287,23 @@ async fn summarize_ranch(client: &GameClient) -> Value {
             if animal.can_harvest {
                 harvestable_count += 1;
             }
+            if animal.can_deliver {
+                deliverable_count += 1;
+            }
             if animal.can_feed {
                 feedable_count += 1;
             }
             if animal.producing {
                 producing_count += 1;
             }
+            if animal.grass_blocked {
+                grass_blocked_count += 1;
+            }
             for ready_ms in [
                 animal.produce_ready_at_ms,
                 animal.grow_ready_at_ms,
                 animal.mature_ready_at_ms,
+                animal.infant_ready_at_ms,
             ] {
                 if ready_ms > now_ms {
                     let remain = (ready_ms - now_ms) / 1000;
@@ -255,18 +313,58 @@ async fn summarize_ranch(client: &GameClient) -> Value {
         }
     }
 
+    let empty_slots = capacity.saturating_sub(animal_count);
     let next_produce_in_seconds = if harvestable_count > 0 {
         Some(0)
     } else {
         next_ready_sec
     };
+    let countdown_text = format_countdown(
+        harvestable_count,
+        next_produce_in_seconds,
+        "项可收",
+        producing_count == 0 && harvestable_count == 0 && animal_count == 0,
+    );
+
+    let mut notes = Vec::new();
+    if capacity > 0 {
+        notes.push(format!("{animal_count}/{capacity}只"));
+    } else if animal_count > 0 {
+        notes.push(format!("{animal_count}只"));
+    }
+    if deliverable_count > 0 {
+        notes.push(format!("{deliverable_count}待产"));
+    }
+    if feedable_count > 0 {
+        notes.push(format!("{feedable_count}可喂"));
+    }
+    if hazard_count > 0 {
+        notes.push(format!("{hazard_count}待清理"));
+    }
+    if grass_blocked_count > 0 {
+        notes.push(format!("{grass_blocked_count}缺草"));
+    }
+    let summary_text = if notes.is_empty() {
+        countdown_text.clone()
+    } else {
+        format!("{countdown_text}（{}）", notes.join("/"))
+    };
 
     json!({
+        "ranch_count": ranch_count,
+        "animal_count": animal_count,
+        "capacity": capacity,
+        "empty_slots": empty_slots,
         "harvestable_count": harvestable_count,
+        "deliverable_count": deliverable_count,
         "producing_count": producing_count,
         "feedable_count": feedable_count,
+        "hazard_count": hazard_count,
+        "grass_blocked_count": grass_blocked_count,
+        "grass_amount": grass_amount,
         "next_produce_in_seconds": next_produce_in_seconds,
-        "countdown_text": format_countdown(harvestable_count, next_produce_in_seconds, "项可收", producing_count == 0 && harvestable_count == 0),
+        "countdown_text": countdown_text,
+        "summary_text": summary_text,
     })
 }
 
@@ -275,7 +373,71 @@ async fn summarize_tasks(client: &GameClient) -> Value {
         return json!({ "error": "查询失败" });
     };
     let Some(info) = reply.task_info else {
-        return json!({ "done": false, "completed": 0, "total": 0, "claimable": 0, "active_claimable": 0 });
+        return json!({ "done": false, "completed": 0, "total": 0, "daily_claimable": 0, "all_claimable": 0, "active_claimable": 0 });
+    };
+
+    let daily: Vec<_> = if !info.daily_tasks.is_empty() {
+        info.daily_tasks.iter().collect()
+    } else {
+        info.tasks
+            .iter()
+            .chain(info.growth_tasks.iter())
+            .filter(|t| t.task_type == 2)
+            .collect()
+    };
+
+    let total = daily.len();
+    let completed = daily
+        .iter()
+        .filter(|t| t.is_claimed || (t.total_progress > 0 && t.progress >= t.total_progress))
+        .count();
+    let daily_claimable = daily
+        .iter()
+        .filter(|t| {
+            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
+        })
+        .count();
+
+    let all_claimable = info
+        .daily_tasks
+        .iter()
+        .chain(info.growth_tasks.iter())
+        .chain(info.tasks.iter())
+        .filter(|t| {
+            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
+        })
+        .count();
+
+    let active_claimable: usize = info
+        .actives
+        .iter()
+        .map(|active| active.rewards.iter().filter(|r| r.status == 2).count())
+        .sum();
+
+    let done = total > 0 && completed >= total && daily_claimable == 0 && active_claimable == 0;
+    json!({
+        "done": done,
+        "completed": completed,
+        "total": total,
+        "daily_claimable": daily_claimable,
+        "all_claimable": all_claimable,
+        "active_claimable": active_claimable,
+    })
+}
+
+async fn summarize_ranch_tasks(client: &GameClient) -> Value {
+    let reply = match task::task_info_for_scene(client, 2).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            let _ = ranch::player_scene_login(client, 2).await;
+            match task::task_info_for_scene(client, 2).await {
+                Ok(reply) => reply,
+                Err(_) => return json!({ "error": "查询失败" }),
+            }
+        }
+    };
+    let Some(info) = reply.task_info else {
+        return json!({ "done": false, "completed": 0, "total": 0, "daily_claimable": 0, "all_claimable": 0, "active_claimable": 0 });
     };
 
     let daily: Vec<_> = if !info.daily_tasks.is_empty() {
@@ -328,11 +490,12 @@ async fn summarize_tasks(client: &GameClient) -> Value {
 }
 
 async fn summarize_benefits(client: &GameClient) -> Value {
-    let (mail1, mail2, share, red) = tokio::join!(
+    let (mail1, mail2, share, red, ranch_mall) = tokio::join!(
         task::get_email_list(client, 1),
         task::get_email_list(client, 2),
         activity::check_can_share(client),
         misc::red_packet_status(client),
+        shop::ranch_mall_list(client, 6, true, 2),
     );
 
     let mut email_claimable = 0usize;
@@ -350,13 +513,34 @@ async fn summarize_benefits(client: &GameClient) -> Value {
     let red_packet_claimable = red
         .map(|r| r.infos.iter().filter(|info| info.can_claim).count())
         .unwrap_or(0);
+    let ranch_mall_gift_claimable = ranch_mall
+        .map(|r| {
+            r.goods_list
+                .iter()
+                .filter(|g| {
+                    g.is_free
+                        && g.is_available
+                        && !g.ad_only
+                        && !g.share_only
+                        && g.purchase_limit
+                            .as_ref()
+                            .map(|l| l.limit_count == 0 || l.bought_count < l.limit_count)
+                            .unwrap_or(true)
+                })
+                .count()
+        })
+        .unwrap_or(0);
 
-    let all_done = email_claimable == 0 && !can_share && red_packet_claimable == 0;
+    let all_done = email_claimable == 0
+        && !can_share
+        && red_packet_claimable == 0
+        && ranch_mall_gift_claimable == 0;
     json!({
         "all_done": all_done,
         "email_claimable": email_claimable,
         "can_share": can_share,
         "red_packet_claimable": red_packet_claimable,
+        "ranch_mall_gift_claimable": ranch_mall_gift_claimable,
     })
 }
 
@@ -395,9 +579,52 @@ fn format_duration(seconds: i64) -> String {
     }
 }
 
+fn format_task_segment(label: &str, node: Option<&Value>) -> Option<String> {
+    let node = node?;
+    if node.get("error").is_some() {
+        return Some(format!("{label}查询失败"));
+    }
+    let done = node.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+    let completed = node.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total = node.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let claimable = node
+        .get("all_claimable")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let active_claimable = node
+        .get("active_claimable")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    if total == 0 && claimable == 0 && active_claimable == 0 {
+        return None;
+    }
+    if claimable > 0 || active_claimable > 0 {
+        let mut parts = Vec::new();
+        if claimable > 0 {
+            parts.push(format!("任务{claimable}"));
+        }
+        if active_claimable > 0 {
+            parts.push(format!("活跃{active_claimable}"));
+        }
+        if total > 0 {
+            Some(format!(
+                "{label}{completed}/{total}(待领:{})",
+                parts.join("/")
+            ))
+        } else {
+            Some(format!("{label}待领({})", parts.join("/")))
+        }
+    } else if done {
+        Some(format!("{label}{completed}/{total}✓"))
+    } else {
+        Some(format!("{label}{completed}/{total}"))
+    }
+}
+
 fn build_markdown_table(rows: &[Value]) -> String {
     let mut lines = vec![
-        "| 账号 | 状态 | 等级/金币 | 农场收菜 | 牧场收获 | 每日任务 | 每日福利 |".to_string(),
+        "| 账号 | 状态 | 等级/金币 | 农场 | 牧场 | 每日任务 | 每日福利 |".to_string(),
         "|---|---|---|---|---|---|---|".to_string(),
     ];
 
@@ -421,42 +648,27 @@ fn build_markdown_table(rows: &[Value]) -> String {
         let level = row.get("level").and_then(|v| v.as_i64()).unwrap_or(0);
         let gold = row.get("gold").and_then(|v| v.as_i64()).unwrap_or(0);
         let farm_text = row
-            .pointer("/farm/countdown_text")
+            .pointer("/farm/summary_text")
+            .or_else(|| row.pointer("/farm/countdown_text"))
             .and_then(|v| v.as_str())
             .unwrap_or("-");
         let ranch_text = row
-            .pointer("/ranch/countdown_text")
+            .pointer("/ranch/summary_text")
+            .or_else(|| row.pointer("/ranch/countdown_text"))
             .and_then(|v| v.as_str())
             .unwrap_or("-");
 
-        let task_done = row
-            .pointer("/daily_tasks/done")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let completed = row
-            .pointer("/daily_tasks/completed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let total = row
-            .pointer("/daily_tasks/total")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let claimable = row
-            .pointer("/daily_tasks/all_claimable")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let active_claimable = row
-            .pointer("/daily_tasks/active_claimable")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let task_text = if row.pointer("/daily_tasks/error").is_some() {
-            "查询失败".to_string()
-        } else if task_done {
-            format!("已完成({completed}/{total})")
-        } else if claimable > 0 || active_claimable > 0 {
-            format!("待领(任务{claimable}/活跃{active_claimable}, {completed}/{total})")
+        let mut task_parts = Vec::new();
+        if let Some(part) = format_task_segment("农场", row.get("daily_tasks")) {
+            task_parts.push(part);
+        }
+        if let Some(part) = format_task_segment("牧场", row.get("ranch_tasks")) {
+            task_parts.push(part);
+        }
+        let task_text = if task_parts.is_empty() {
+            "-".to_string()
         } else {
-            format!("进行中({completed}/{total})")
+            task_parts.join(" · ")
         };
 
         let benefits_done = row
@@ -487,6 +699,13 @@ fn build_markdown_table(rows: &[Value]) -> String {
                 .unwrap_or(0);
             if red > 0 {
                 pending.push(format!("红包{red}"));
+            }
+            let ranch_gift = row
+                .pointer("/daily_benefits/ranch_mall_gift_claimable")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if ranch_gift > 0 {
+                pending.push(format!("牧场礼包{ranch_gift}"));
             }
             if pending.is_empty() {
                 "已完成".to_string()

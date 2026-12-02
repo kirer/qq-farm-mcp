@@ -297,7 +297,7 @@ pub async fn ensure_credentials(
     data_dir: &Path,
     preferred_id: Option<&str>,
 ) -> Result<(Account, bool)> {
-    let mut store = AccountStore::load(data_dir)?;
+    let store = AccountStore::load(data_dir)?;
     if store.accounts.is_empty() {
         anyhow::bail!("还没有任何已保存的账号，请先扫码登录");
     }
@@ -329,17 +329,28 @@ pub async fn ensure_credentials(
         return Ok((account, false));
     }
 
-    // QQ 渠道的登录码是短时凭证，没有 refresh token，`can_refresh()` 恒为 false。
-    // 先单独给出可操作的提示，再走通用的"无法续期"分支。
+    refresh_account_credentials(data_dir, account).await
+}
+
+/// 强制用 refresh_token 刷新指定账号的微信凭证与 loginBuffer，并原子落盘。
+///
+/// 适用场景：凭证未到 `expires_at` 但已被微信侧失效（如 `ManualAuth 被拒绝`）。
+pub async fn refresh_account_credentials(
+    data_dir: &Path,
+    account: Account,
+) -> Result<(Account, bool)> {
+    let target_id = account.id.clone();
+
     if account.login_type.eq_ignore_ascii_case("QQ") {
         anyhow::bail!("QQ 登录码为短时凭证且不支持自动续期，请重新扫码登录");
     }
 
     if !account.can_refresh() {
-        anyhow::bail!("账号 {target_id} 已过期且无法续期，需要重新扫码");
+        anyhow::bail!("账号 {target_id} 缺少续期凭证，需要重新扫码");
     }
 
-    info!(target: "store", "账号 {} 凭证已过期，正在续期...", target_id);
+    let mut store = AccountStore::load(data_dir)?;
+    info!(target: "store", "账号 {} 正在续期并刷新 loginBuffer...", target_id);
     let refreshed = qqfarm_login::refresh_access_credentials(&account.to_credentials()).await?;
 
     let mut updated = account;

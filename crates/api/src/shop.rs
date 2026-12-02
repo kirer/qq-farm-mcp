@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use qqfarm_proto::gamepb::{mallpb, shoppb};
+use qqfarm_proto::gamepb::{mallpb, ranchpb, shoppb};
 use qqfarm_proto::service;
 
 use crate::GameClient;
@@ -34,7 +34,7 @@ pub async fn buy_goods(
     client.call(service::SHOP, "BuyGoods", &request).await
 }
 
-/// 查商城货架。
+/// 查商城货架（农场）。
 pub async fn mall_list(
     client: &GameClient,
     slot_type: i32,
@@ -45,11 +45,38 @@ pub async fn mall_list(
         .await
 }
 
-/// 商城购买。
+/// 查牧场商城货架（每日免费礼包：`slot_type = 6, global_scene_id = 2`）。
+pub async fn ranch_mall_list(
+    client: &GameClient,
+    slot_type: i32,
+    is_manual_open: bool,
+    global_scene_id: i32,
+) -> Result<ranchpb::RanchMallListReply> {
+    let request = ranchpb::RanchMallListRequest {
+        slot_type,
+        is_manual_open,
+        global_scene_id,
+    };
+    client
+        .call(service::MALL, "GetMallListBySlotType", &request)
+        .await
+}
+
+/// 商城购买（农场）。
 pub async fn mall_purchase(
     client: &GameClient,
     request: mallpb::PurchaseRequest,
 ) -> Result<mallpb::PurchaseResponse> {
+    client.call(service::MALL, "Purchase", &request).await
+}
+
+/// 牧场商城购买/领取每日礼包。
+pub async fn ranch_mall_purchase(
+    client: &GameClient,
+    goods_id: i64,
+    count: i64,
+) -> Result<ranchpb::RanchMallPurchaseReply> {
+    let request = ranchpb::RanchMallPurchaseRequest { goods_id, count };
     client.call(service::MALL, "Purchase", &request).await
 }
 

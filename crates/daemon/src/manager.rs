@@ -114,18 +114,48 @@ impl Manager {
     }
 
     /// 连接指定账号（内部用，已确认凭证可用）。
-    async fn connect_account(&self, account: Account) -> Result<Arc<Session>> {
+    async fn connect_account(&self, mut account: Account) -> Result<Arc<Session>> {
         let account_id = account.id.clone();
+        let is_qq = account.login_type.eq_ignore_ascii_case("QQ");
         info!(target: "manager", "正在连接账号 {account_id}...");
 
-        // 微信 loginBuffer 必须通过 MMTLS 换码；QQ 小程序授权已经给出游戏 code。
-        let code = if account.login_type.eq_ignore_ascii_case("QQ") {
+        // 微信 loginBuffer 必须通过 MMTLS 换码（使用微信小游戏 AppID）；QQ 小程序授权已经给出游戏 code。
+        // 若 loginBuffer 失效（ManualAuth 被拒绝）且有 refresh_token，自动续期刷新 loginBuffer 后重试一次。
+        let code = if is_qq {
             account.login_buffer.clone()
         } else {
-            qqfarm_login::mmtls::issue_farm_code(&account.login_buffer, qqfarm_login::FARM_APP_ID)
-                .await
-                .context("换取游戏 code 失败（凭证可能已过期，需重新扫码）")?
-                .code
+            match qqfarm_login::mmtls::issue_farm_code(
+                &account.login_buffer,
+                qqfarm_login::WX_FARM_APP_ID,
+            )
+            .await
+            {
+                Ok(farm_code) => farm_code.code,
+                Err(first_err)
+                    if account.can_refresh()
+                        && format!("{first_err:#}").contains("ManualAuth") =>
+                {
+                    warn!(
+                        target: "manager",
+                        "账号 {account_id} loginBuffer 被 ManualAuth 拒绝，尝试使用 refresh_token 自动续期重试"
+                    );
+                    let (refreshed, _) =
+                        crate::store::refresh_account_credentials(&self.data_dir, account)
+                            .await
+                            .context("自动续期刷新 loginBuffer 失败（请重新扫码）")?;
+                    account = refreshed;
+                    qqfarm_login::mmtls::issue_farm_code(
+                        &account.login_buffer,
+                        qqfarm_login::WX_FARM_APP_ID,
+                    )
+                    .await
+                    .context("续期后换取游戏 code 仍失败（请重新扫码）")?
+                    .code
+                }
+                Err(error) => {
+                    return Err(error).context("换取游戏 code 失败（凭证可能已过期，需重新扫码）");
+                }
+            }
         };
 
         // 2. TSDK 运行时（每个账号独立数据目录，避免互相干扰）
@@ -148,9 +178,11 @@ impl Manager {
 
         // 3. 连网关
         // openID 与 Node 实现保持一致：URL 上始终留空（core/src/utils/network.js:993），
-        // 身份由 code 与后续 TSDK 绑定确定。传非空 openID 会偏离已验证的线上行为。
+        // platform 按渠道区分（微信传 wx，QQ 传 qq）。
+        let platform = if is_qq { "qq" } else { "wx" }.to_string();
         let gateway = Gateway::connect(
             GatewayConfig {
+                platform,
                 code: code.clone(),
                 open_id: String::new(),
                 ..Default::default()

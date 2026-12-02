@@ -137,10 +137,14 @@ pub async fn check_can_share(client: &GameClient) -> Result<sharepb::CheckCanSha
 
 /// 上报分享完成。
 pub async fn report_share(client: &GameClient) -> Result<sharepb::ReportShareReply> {
-    client.call_empty(service::SHARE, "ReportShare").await
+    let request = sharepb::ReportShareRequest { shared: true };
+    client.call(service::SHARE, "ReportShare", &request).await
 }
 
 /// 领分享奖励。
 pub async fn claim_share_reward(client: &GameClient) -> Result<sharepb::ClaimShareRewardReply> {
-    client.call_empty(service::SHARE, "ClaimShareReward").await
+    let request = sharepb::ClaimShareRewardRequest { claimed: true };
+    client
+        .call(service::SHARE, "ClaimShareReward", &request)
+        .await
 }

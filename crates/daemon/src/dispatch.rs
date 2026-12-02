@@ -352,14 +352,41 @@ pub async fn dispatch(
             .await?,
         ),
         ("shop", "GetMallListBySlotType") => {
-            json_of(shop::mall_list(client, i32_of("slot_type").unwrap_or(0)).await?)
+            if let Some(scene_id) = i32_of("global_scene_id").filter(|&id| id > 0) {
+                let is_manual_open = params
+                    .get("is_manual_open")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                json_of(
+                    shop::ranch_mall_list(
+                        client,
+                        i32_of("slot_type").unwrap_or(6),
+                        is_manual_open,
+                        scene_id,
+                    )
+                    .await?,
+                )
+            } else {
+                json_of(shop::mall_list(client, i32_of("slot_type").unwrap_or(0)).await?)
+            }
         }
         ("shop", "Purchase") => {
-            let request = qqfarm_proto::gamepb::mallpb::PurchaseRequest {
-                goods_id: i32_of("goods_id").ok_or_else(|| anyhow!("缺少 goods_id"))?,
-                count: i32_of("count").unwrap_or(1),
-            };
-            json_of(shop::mall_purchase(client, request).await?)
+            if i32_of("global_scene_id").is_some_and(|id| id == 2) {
+                json_of(
+                    shop::ranch_mall_purchase(
+                        client,
+                        need_i64("goods_id")?,
+                        i64_of("count").unwrap_or(1),
+                    )
+                    .await?,
+                )
+            } else {
+                let request = qqfarm_proto::gamepb::mallpb::PurchaseRequest {
+                    goods_id: i32_of("goods_id").ok_or_else(|| anyhow!("缺少 goods_id"))?,
+                    count: i32_of("count").unwrap_or(1),
+                };
+                json_of(shop::mall_purchase(client, request).await?)
+            }
         }
         ("shop", "GetMonthCardInfos") => json_of(shop::month_card_infos(client).await?),
         ("shop", "ClaimMonthCardReward") => {
@@ -406,7 +433,13 @@ pub async fn dispatch(
         ("social", "InteractRecords") => json_of(social::interact_records(client).await?),
 
         // ── 任务 ──
-        ("task", "TaskInfo") => json_of(task::task_info(client).await?),
+        ("task", "TaskInfo") => {
+            if let Some(scene_id) = i32_of("global_scene_id").filter(|&id| id > 0) {
+                json_of(task::task_info_for_scene(client, scene_id).await?)
+            } else {
+                json_of(task::task_info(client).await?)
+            }
+        }
         ("task", "ClaimTaskReward") => {
             let do_shared = params
                 .get("do_shared")

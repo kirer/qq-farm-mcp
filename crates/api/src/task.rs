@@ -2,16 +2,25 @@
 
 use anyhow::Result;
 
-use qqfarm_proto::gamepb::{careerpb, emailpb, taskpb};
+use qqfarm_proto::gamepb::{careerpb, emailpb, ranchpb, taskpb};
 use qqfarm_proto::service;
 
 use crate::GameClient;
 
 // ==================== 任务 ====================
 
-/// 查任务列表。
+/// 查任务列表（默认农场场景）。
 pub async fn task_info(client: &GameClient) -> Result<taskpb::TaskInfoReply> {
     client.call_empty(service::TASK, "TaskInfo").await
+}
+
+/// 按场景查任务列表（`global_scene_id = 2` 为牧场任务）。
+pub async fn task_info_for_scene(
+    client: &GameClient,
+    global_scene_id: i32,
+) -> Result<ranchpb::TaskInfoReply> {
+    let request = ranchpb::TaskInfoRequest { global_scene_id };
+    client.call(service::TASK, "TaskInfo", &request).await
 }
 
 /// 领单个任务奖励。

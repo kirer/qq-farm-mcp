@@ -420,7 +420,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "GetMallListBySlotType",
             category: "shop",
             summary: "查商城货架",
-            params: "slot_type?: int32",
+            params: "slot_type?: int32（牧场礼包为6）, global_scene_id?: int32（牧场为2）, is_manual_open?: bool",
             writes: false,
         },
         Endpoint {
@@ -428,7 +428,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Purchase",
             category: "shop",
             summary: "商城购买",
-            params: "goods_id: int32, count?: int32",
+            params: "goods_id: int64, count?: int64, global_scene_id?: int32（牧场为2）",
             writes: true,
         },
         Endpoint {
@@ -542,7 +542,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "TaskInfo",
             category: "task",
             summary: "查任务",
-            params: "（无）",
+            params: "global_scene_id?: int32（留空农场，2为牧场）",
             writes: false,
         },
         Endpoint {

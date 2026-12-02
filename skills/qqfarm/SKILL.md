@@ -1,17 +1,18 @@
 ---
 name: qqfarm
-description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、播种收获、浇水和除草、买卖道具、查看好友、串门偷菜、牧场喂食与收获、领取每日任务和每日福利。当用户提到 QQ农场、牧场、偷菜、种地、浇水、收菜、喂动物、每日任务、账号概述时使用。
+description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、播种收获、浇水和除草、买卖道具、查看好友、串门偷菜、牧场喂食与收获、领取每日任务和每日福利。当用户提到 QQ农场、牧场、偷菜、种地、浇水、收菜、喂动物、每日任务、每日福利、账号概述时使用。
 ---
 
-# QQ 农场 MCP
+# QQ 农场与牧场 MCP
 
 通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 18 个工具）。
 
 ## 核心原则
 
-1. **未指定账号 = 批量查询全部账号**：用户说“看看概述 / 查状态 / 看看能收菜了吗”且没指定某个账号时，**直接调用 `overview`（不传 `account_id`）**，并用 **Markdown 表格**展示每个账号的在线状态、等级金币、农场收菜倒计时、牧场产出倒计时、每日任务与每日福利完成情况（工具已返回 `markdown_table`，可直接展示或按需补充）。
+1. **未指定账号 = 批量查询全部账号**：用户说“看看概述 / 查状态 / 看看能收菜了吗”且没指定某个账号时，**直接调用 `overview`（不传 `account_id`）**，并用 **Markdown 表格**同时展示每个账号的在线状态、等级金币、**农场状态与收菜倒计时**、**牧场状态与产出倒计时**（动物/棚容/可收/待产/可喂/待清理/缺草）、**农场+牧场每日任务**以及**每日福利**（工具已返回 `markdown_table`，可直接展示或按需补充明细）。
 2. **多账号操作必须显式传 `account_id`**：先调 `accounts` 拿账号 ID；只要存在多个账号，每次调用 `connect` 或 `*_call` 都必须传入 `account_id`，避免误操作默认第一个账号。
 3. **上线优先用 `connect`**：已保存账号不用重复扫码；批量上线传 `connect { "all": true }`。
+4. **节流与收尾**：游戏服务端有频率限制，**不要并发连发写操作**；串门好友农场/牧场后务必调用 `Leave` / `LeaveHomestead` 离场。
 
 ## 登录账号流程
 
@@ -40,25 +41,60 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 ```
 
 工具名：`overview`。如需先自动连接离线但可用的账号，传 `{ "auto_connect": true }`。
-返回结果包含每个账号的 `farm`（可收/生长/缺水/长草/生虫/收菜倒计时）、`ranch`（可收/产出中/产出倒计时）、`daily_tasks`（完成数与可领数）、`daily_benefits`（邮件/分享/红包待领情况）及 `markdown_table`，向用户回复时**统一用表格呈现**。
+返回结果包含每个账号的：
+- `farm`：可收/生长/空地/枯萎/缺水/长草/生虫、收菜倒计时与 `summary_text`
+- `ranch`：棚舍数/动物数/容量/空位/可收/待触发产出/产出中/可喂食/待清理脏乱/缺草停产/牧草余量、产出倒计时与 `summary_text`
+- `daily_tasks`（农场任务）与 `ranch_tasks`（牧场任务）：完成数、可领任务数、可领活跃宝箱数
+- `daily_benefits`：邮件、每日分享、红包、牧场每日免费礼包待领情况
+- `markdown_table`：已排好版的 Markdown 表格，向用户回复时**统一用表格呈现**。
 
-## 完成每日任务与每日福利 Checklist
+## 农场 + 牧场 每日任务与每日福利完整工作流
 
-用户要求“做每日任务 / 领每日福利”时，按以下顺序执行（多账号逐个传 `account_id`）：
+用户要求“做每日任务 / 领每日福利 / 日常一条龙”时，按以下 4 个阶段顺序执行（多账号逐个传 `account_id`，避免高并发请求）：
 
-1. **日常前置动作**（按需）：
-   - 农场：`farm_call(AllLands)` → `Farming`（一键浇水除草杀虫）→ 成熟地块 `Harvest` → 空地 `Plant`
-   - 牧场：`ranch_call(PlayerSceneLogin, { "global_scene_id": 2 })` → `GetRanchDetail` → `HarvestRanch` / `FeedAnimal` / `CleanAllRanch`
-2. **任务与活跃度**：
-   - `task_call(TaskInfo)`：筛选 `is_unlocked && !is_claimed && progress >= total_progress > 0` 的任务，调 `BatchClaimTaskReward { "ids": [...] }`（若 `share_multiple > 1` 可传 `do_shared: true` 拿翻倍）。
-   - 检查 `actives` 中 `status == 2` 的档位，调 `ClaimDailyReward { "type": 1或2, "point_ids": [...] }` 领日/周活跃宝箱。
-3. **每日福利**：
-   - 邮件：`task_call(GetEmailList, { "box_type": 1 })` 与 `box_type: 2` → 有可领时调 `BatchClaimEmail`。
-   - 分享：`activity_call(CheckCanShare)` → `can_share == true` 时依次调 `ReportShare` → `ClaimShareReward`。
-   - 红包：`misc_call(GetTodayClaimStatus)` → 有 `can_claim == true` 时调 `ClaimRedPacket`。
-   - 图鉴：`misc_call(ClaimAllRewardsV2, { "only_claimable": true })`。
-   - QQ 会员：`misc_call(RefreshVipInfo)` → `GetQQVipRewardsStatus` → 有可领时调 `ClaimQQVipRewards`（非会员报错直接跳过）。
-   - 狗狗：`misc_call(GetDogInfo)` → `ClaimSkillGifts`。
+### 阶段 1：农场日常与每日任务
+1. **检查与打理自家农场**：
+   - 调 `farm_call(AllLands)` 查看地块。
+   - 若有缺水/长草/生虫，调 `farm_call(Farming, { "land_ids": [...] })` 一键务农（或分调 `WaterLand` / `WeedOut` / `Insecticide`）。
+   - 若有成熟地块，调 `farm_call(Harvest, { "land_ids": [...] })`；有枯萎地块先 `RemovePlant`，空地按需 `Plant`。
+2. **检查并补齐农场每日任务**：
+   - 调 `task_call(TaskInfo)` 查看 `tasks` / `daily_tasks` 中 `task_type == 2` 的每日任务。
+   - 若**「在1个好友农场进行互动」**未完成（`progress < total_progress`）：
+     1. 调 `social_call(GetAll)` 找一个好友 `host_gid`；
+     2. 调 `social_call(Enter, { "host_gid": <gid> })` 进入好友农场，找出 `dry_num > 0` / `weed_owners` 非空 / `insect_owners` 非空的地块；
+     3. 调 `farm_call(WaterLand | WeedOut | Insecticide, { "host_gid": <gid>, "land_ids": [...] })` 帮忙一次；
+     4. **务必调 `social_call(Leave, { "host_gid": <gid> })` 离开好友农场**；
+     5. 重查 `task_call(TaskInfo)` 确认进度达标。
+3. **领取农场任务与活跃度宝箱**：
+   - 收集所有 `is_unlocked && !is_claimed && total_progress > 0 && progress >= total_progress` 的任务 ID，调 `task_call(BatchClaimTaskReward, { "ids": [...] })`（若任务支持 `share_multiple > 1` 可传 `do_shared: true` 拿翻倍）。
+   - 检查 `actives` 中 `status == 2` 的档位，按 `type`（`1`=日活跃、`2`=周活跃）调 `task_call(ClaimDailyReward, { "type": 1或2, "point_ids": [...] })`。
+
+### 阶段 2：牧场日常与牧场任务
+1. **进入牧场并检查状态**：
+   - 调 `ranch_call(PlayerSceneLogin, { "global_scene_id": 2 })` 登录牧场场景。
+   - 调 `ranch_call(GetRanchDetail, { "host_gid": 0 })` 查看各棚舍（`ranches`）的动物、货架、脏乱（`hazards`）与牧草（`grass`）。
+2. **执行牧场日常操作**（按实际需要）：
+   - **收获**：货架 `can_collect || total_remain > 0` 或动物 `can_harvest == true` → 调 `ranch_call(HarvestRanch, { "ranch_inst_ids": [...], "op": 1 })`（或指定 `animals` / `shelves`）。
+   - **触发产出**：有动物 `can_deliver == true` → 调 `ranch_call(TriggerProduce, { "host_gid": 0, "animals": [{ "ranch_inst_id": ..., "animal_inst_id": ... }] })`。
+   - **清理脏乱**：`hazards` 非空 → 调 `ranch_call(CleanAllRanch, { "host_gid": 0, "ranch_inst_ids": [...] })`。
+   - **喂食**：有动物 `can_feed == true`（且用户希望加餐/喂食）→ 调 `ranch_call(FeedAnimal, { "animals": [...] })`。
+3. **领取牧场任务与活跃宝箱**：
+   - 调 `task_call(TaskInfo, { "global_scene_id": 2 })` 查看牧场每日任务与成长任务。
+   - 对已达标未领任务调 `task_call(BatchClaimTaskReward, { "ids": [...] })`；有 `status == 2` 的活跃档位调 `task_call(ClaimDailyReward, { "type": 1或2, "point_ids": [...] })`。
+
+### 阶段 3：每日福利全量巡检（农场 + 牧场）
+按项逐一检查，已有则领，无则跳过：
+1. **邮件**：调 `task_call(GetEmailList, { "box_type": 1 })` 与 `box_type: 2` → 有 `!claimed && has_reward` 时调 `task_call(BatchClaimEmail, { "box_type": ..., "email_id": ... })`。
+2. **每日分享**：调 `activity_call(CheckCanShare)` → 若 `can_share == true`，依次调 `activity_call(ReportShare)` → `activity_call(ClaimShareReward)`。
+3. **每日红包**：调 `misc_call(GetTodayClaimStatus)` → 有 `can_claim == true` 时调 `misc_call(ClaimRedPacket)`。
+4. **图鉴奖励**：调 `misc_call(ClaimAllRewardsV2, { "only_claimable": true })`。
+5. **狗狗技能礼物**：调 `misc_call(GetDogInfo)` → 若 `pending_gift_count > 0`，调 `misc_call(ClaimSkillGifts)`。
+6. **月卡每日奖励**：调 `shop_call(GetMonthCardInfos)` → 有可领月卡时调 `shop_call(ClaimMonthCardReward, { "goods_id": ... })`。
+7. **牧场每日免费礼包**：调 `shop_call(GetMallListBySlotType, { "slot_type": 6, "global_scene_id": 2, "is_manual_open": true })` → 找出 `is_free && is_available && !ad_only && !share_only` 且 `bought_count < limit_count` 的商品 → 调 `shop_call(Purchase, { "goods_id": <id>, "count": 1, "global_scene_id": 2 })`。
+8. **QQ 会员福利**：调 `misc_call(RefreshVipInfo)` → `misc_call(GetQQVipRewardsStatus)` → 有可领时调 `misc_call(ClaimQQVipRewards)`（微信账号或非会员报错 `code=1021001` 时直接跳过）。
+
+### 阶段 4：收尾复核
+调用 `overview { "auto_connect": false }` 输出最新 Markdown 表格，简明汇报本轮已领取的奖励、已完成任务，以及仍需等待/手动处理的项。
 
 ## 保活（自动，无需干预）
 

@@ -39,6 +39,7 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const WX_OAUTH_APP_ID: &str = "wxd44977328b36e647";
 const WX_QR_CONNECT_URL: &str = "https://open.weixin.qq.com/connect/qrconnect";
 const WX_QR_IMAGE_BASE: &str = "https://open.weixin.qq.com/connect/qrcode/";
+const WX_QR_CONFIRM_URL: &str = "https://open.weixin.qq.com/connect/confirm";
 const WX_QR_POLL_URL: &str = "https://long.open.weixin.qq.com/connect/l/qrconnect";
 const WX_CALLBACK_URL: &str = "https://yybadaccess.3g.qq.com/pc_yyb/pcyyb_oauth";
 const WX_LOGIN_BUFFER_URL: &str =
@@ -55,8 +56,11 @@ const DEFAULT_CREDENTIAL_EXPIRES_IN_SECONDS: i64 = 7200;
 /// 过期余量后实际约 5 分钟），足够完成 `connect`，超时则明确要求重新扫码。
 const QQ_AUTH_CODE_TTL_SECONDS: i64 = 600;
 
-/// QQ 农场小程序 AppID。
+/// QQ 农场小程序 AppID（QQ 扫码渠道用）。
 pub const FARM_APP_ID: &str = "1112386029";
+
+/// QQ 农场微信小游戏 AppID（微信 MMTLS `wx.login` 换码用，与 Node 版 TARGET_APP_ID 一致）。
+pub const WX_FARM_APP_ID: &str = "wx5306c5978fdb76e4";
 
 // ==================== 通用结构 ====================
 
@@ -426,7 +430,9 @@ impl WechatLogin {
         let uuid =
             extract_qr_uuid(&html).ok_or_else(|| anyhow!("无法从微信扫码页面解析出二维码标识"))?;
 
-        let image_url = format!("{WX_QR_IMAGE_BASE}{}", urlencoding::encode(&uuid));
+        let encoded_uuid = urlencoding::encode(&uuid);
+        let image_url = format!("{WX_QR_IMAGE_BASE}{encoded_uuid}");
+        let confirm_url = format!("{WX_QR_CONFIRM_URL}?uuid={encoded_uuid}");
         let (status, png, _) = get_with_cookies(&client, &jar, &image_url).await?;
         if !(200..300).contains(&status) {
             bail!("下载微信二维码失败（HTTP {status}）");
@@ -446,7 +452,7 @@ impl WechatLogin {
             session,
             QrCode {
                 image: png,
-                content: image_url,
+                content: confirm_url,
             },
         ))
     }
