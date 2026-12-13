@@ -251,7 +251,7 @@ message FertilizeRequest {
 message FertilizeReply {
     repeated LandInfo land = 1;
     repeated OperationLimit operation_limits = 2;
-    int64 fertilizer = 3;  // 剩余肥料时间
+    bytes fertilizer = 3;  // 剩余肥料信息（服务端实际返回 LengthDelimited）
 }
 
 // --- 放虫 ---

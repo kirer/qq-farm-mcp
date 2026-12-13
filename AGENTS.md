@@ -63,7 +63,8 @@ bash rust/scripts/check-upstream-sync.sh
 | **P0（登录/续期）** | `core/src/utils/qrlogin.js` / MMTLS 换码逻辑 | `rust/crates/login/src/{lib,mmtls}.rs`<br>`rust/crates/daemon/src/{login,store,manager}.rs` | **必须**，影响微信/QQ扫码与自动续期 |
 | **P1（协议定义）** | `core/src/proto/*.proto`<br>`core/src/services/ranch-codec.js`（内联牧场 proto） | `rust/crates/proto/proto/*.proto`<br>`rust/crates/proto/proto/ranchpb.proto`<br>`rust/crates/proto/src/lib.rs` | **必须**，有新增/改动字段或 RPC 时同步 |
 | **P1（网关/推送）** | `core/src/utils/network.js`（WS URL、GateMessage、Notify） | `rust/crates/gateway/src/lib.rs`<br>`rust/crates/daemon/src/keepalive.rs` | **必须**，核对 URL 参数与推送解码 |
-| **P2（游戏接口与日常规则）** | `core/src/services/{farm*,mall,share,friend*,ranch*,email,dog-skill-gifts,activity,task,shop,qqvip}.js` | `rust/crates/api/src/*.rs`<br>`rust/crates/daemon/src/{dispatch,overview,routine,tasks,mcp}.rs` | **按需同步**：接口签名/错误码/限购解析/任务条件有变则同步 |
+| **P2（游戏接口与日常规则）** | `core/src/services/{farm*,mall,share,friend*,ranch*,email,dog-skill-gifts,activity,task,shop,qqvip}.js` | `rust/crates/api/src/*.rs`<br>`rust/crates/daemon/src/{dispatch,overview,routine,actions,tasks,mcp}.rs` | **按需同步**：接口签名/错误码/限购解析/任务条件有变则同步 |
+| **P2（游戏静态字典）** | `core/src/gameConfig/{ItemInfo,EventItems,Plant,EventPlants,RanchManual}.json` | `rust/crates/daemon/assets/game_catalog.json` | **按需同步**：运行 `node rust/scripts/sync-game-catalog.mjs` 重新生成内嵌中文字典 |
 | **可忽略** | `web/`、`core/src/controllers/`、`core/src/services/evolution-*.js`、面板鉴权与 SQLite 面板表 | — | **无需同步**（Web 管理面板与 Node 自演化框架专属） |
 
 #### 已知的 Rust 侧合理差异（同步 proto 时勿误覆盖）
@@ -79,7 +80,7 @@ bash rust/scripts/check-upstream-sync.sh
 同步上游改动或扩展新能力时，务必遵守以下 Rust MCP 架构约定，**防止交互速度回退**：
 
 1. **高阶批处理优先（拒绝让 LLM 当 `for` 循环）**：
-   - 高频、多账号、确定性流程必须下沉到 `rust/crates/daemon/src/routine.rs` / `overview.rs`，通过高阶 MCP 工具（`overview`、`daily_routine`、`farm_maintain`、`ranch_maintain`、`daily_claim`、`friend_batch`）1 次调用完成。
+   - 高频、多账号、确定性流程必须下沉到 `rust/crates/daemon/src/{routine,actions,overview}.rs`，通过高阶 MCP 工具（`overview`、`daily_routine`、`farm_maintain`、`farm_fertilize`、`farm_plant`、`ranch_maintain`、`ranch_stock`、`daily_claim`、`friend_batch`、`friend_steal`）1 次调用完成。
    - 底层 `*_call`（`dispatch.rs`）只承担长尾/细分/排错接口，且默认剥离 `raw_base64`（仅当 `include_raw: true` 时返回）。
 2. **单账号写节流 + 跨账号并发**：
    - 每个在线 `Session` 持有独立的 `WriteThrottle`（`throttle.rs`），保证单账号写操作串行、最小间隔 350ms、遇 `code=1045235`/网络繁忙自动退避重试。

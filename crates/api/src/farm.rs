@@ -354,9 +354,18 @@ pub async fn bag(client: &GameClient) -> Result<itempb::BagReply> {
     client.call(service::ITEM, "Bag", &request).await
 }
 
-/// 查背包（GetBag 别名，牧场链路用）。
+/// 查背包（GetBag 别名，默认农场场景）。
 pub async fn get_bag(client: &GameClient) -> Result<itempb::BagReply> {
     let request = itempb::BagRequest {};
+    client.call(service::ITEM, "GetBag", &request).await
+}
+
+/// 查牧场背包（`global_scene_id = 2`：幼崽、产物、罐头等）。
+pub async fn get_ranch_bag(client: &GameClient) -> Result<qqfarm_proto::gamepb::ranchpb::GetBagReply> {
+    let request = qqfarm_proto::gamepb::ranchpb::GetBagRequest {
+        global_scene_id: 2,
+        tab_id: 0,
+    };
     client.call(service::ITEM, "GetBag", &request).await
 }
 

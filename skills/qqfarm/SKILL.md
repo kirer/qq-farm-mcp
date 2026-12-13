@@ -5,7 +5,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 
 # QQ 农场与牧场 MCP
 
-通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 23 个工具：16 个管理/高阶批处理工具 + 7 个底层业务分类工具）。
+通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 27 个工具：20 个管理/高阶批处理工具 + 7 个底层业务分类工具）。
 
 ## 核心原则
 
@@ -13,12 +13,16 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
    - **查概述 / 状态** → 直接调 `overview { "auto_connect": false }`（跨账号并发查询，返回 `markdown_table`）。
    - **日常一条龙 / 处理全部账号** → 直接调 `daily_routine {}`（一次调用在 daemon 内跨账号并发 + 单账号自动节流完成全部日常，严禁用底层 `*_call` 逐账号几十轮循环！）。
    - **只打理农场/收菜** → `farm_maintain {}`（默认 `replant: false`，收完菜不主动补种）。
+   - **一键施肥** → `farm_fertilize {}`（支持普通化肥 `1011` / 有机化肥 `1012`，默认催熟后自动顺带收菜并返回最新成熟北京时间）。
+   - **一键种菜** → `farm_plant { "crop": "红薯" }`（支持中文名或种子 ID，自动先铲除枯萎残茬、按缺口买种并种满全部空地）。
    - **只打理牧场/收获** → `ranch_maintain {}`（清理污物、触发产出、成熟动物与货架正常收获；不主动养殖、不消耗罐头）。
+   - **牧场补栏（买幼崽+放养）** → `ranch_stock {}`（自动按窝/棚匹配空位，默认挑已解锁最贵动物，也可传 `"animal": "鹅"` 指定动物）。
    - **只领每日任务与福利** → `daily_claim {}`（含随机找 1 位好友清虫/清草完成每日任务，绝不放虫放草；领分享、农场免费农药/化肥礼包、牧场免费罐头礼包、邮件、红包、图鉴、狗礼、月卡）。
-   - **指定好友批量放满草和虫子 / 批量清除草和虫子** → `friend_batch`（支持传 `host_gid` 或 `friend_name`，留空 `account_ids` 则用全部在线账号）。
-2. **多账号底层操作必须显式传 `account_id`**：仅当高阶工具未覆盖的细分需求（如指定买某种种子、偷特定好友菜、升级建筑）才调用底层 `*_call`，且多账号时务必显式传 `account_id`。
-3. **上线优先用 `connect`**：已保存账号不用重复扫码；批量上线传 `connect { "all": true }`。
-4. **节流与离场**：daemon 已为每个账号内置写操作节流队列与限流自动重试；手工调用 `social_call(Enter)` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
+   - **好友巡查/偷菜与偷牧场** → `friend_steal { "friend_name": "好友昵称" }`（一次完成农场+牧场进出与偷取，返回未成熟项的预计成熟北京时间，可加 `"dry_run": true` 仅巡查）。
+   - **指定好友批量放满草和虫子 / 批量清除草和虫子 / 双号循环互刷** → `friend_batch`（支持传 `host_gid` 或 `friend_name`，留空 `account_ids` 则用全部在线账号）。
+2. **多账号底层操作必须显式传 `account_id`**：仅当高阶工具未覆盖的细分需求（如买特定道具、看门狗/升级建筑）才调用底层 `*_call`，且多账号时务必显式传 `account_id`。
+3. **自动断线重连**：daemon 内置 30 秒退避重连守护，且调用高阶工具或 `*_call` 时遇到离线账号（非手动 `disconnect`）会自动按需重连；需要批量手动上线时传 `connect { "all": true }`。
+4. **节流与离场**：daemon 已为每个账号内置写操作节流队列与限流自动重试；手工调用 `social_call(Enter)` / `EnterHomestead` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
 
 ## 高阶一键工具速查
 
@@ -27,8 +31,12 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | 查全部账号概述 | `overview` | `{ "auto_connect": false }` |
 | 一键日常一条龙（农场+牧场+任务+福利） | `daily_routine` | `{}`（全部在线账号）；可加 `"dry_run": true` 先预览 |
 | 仅农场务农与收菜（不主动种菜） | `farm_maintain` | `{}` 或 `{ "account_ids": ["..."], "replant": false }` |
+| 农场一键施肥（可选催熟后自动收菜） | `farm_fertilize` | `{ "fertilizer": "normal" }` 或 `{ "fertilizer_id": 1012, "harvest_after": true }` |
+| 农场一键清枯茬 + 自动买种 + 种满空地 | `farm_plant` | `{ "crop": "红薯" }`（支持中文名或种子 ID；可加 `"dry_run": true` 预览花费） |
 | 仅牧场清理/触发产出/正常收获（不养殖） | `ranch_maintain` | `{}` 或 `{ "account_ids": ["..."] }` |
+| 牧场一键补栏（按窝/棚买幼崽并放满） | `ranch_stock` | `{ "strategy": "most_expensive" }` 或 `{ "animal": "鹅", "dry_run": true }` |
 | 仅领每日任务（随机好友清虫清草）与每日福利 | `daily_claim` | `{}`（覆盖分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡） |
+| 好友农场+牧场一键巡查与偷菜/偷产物 | `friend_steal` | `{ "friend_name": "1m2" }`（加 `"dry_run": true` 仅看状态与预计成熟时间） |
 | 指定好友批量**放满草和虫子** | `friend_batch` | `{ "mode": "put", "friend_name": "好友昵称" }` 或 `{ "mode": "put", "host_gid": 123456 }` |
 | 指定好友批量**清除草和虫子** | `friend_batch` | `{ "mode": "clean", "friend_name": "好友昵称" }`（可选 `"water": true`） |
 | **双号循环互刷**（A 放满 → B 清理，反复至额度耗尽） | `friend_batch` | `{ "mode": "loop", "friend_name": "TWT", "put_account": "Kirer", "clean_account": "自然而然" }`（1 次调用 3~5 秒跑完全部轮次，严禁手工循环调 `farm_call`！） |
@@ -86,5 +94,6 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 
 7 个分类工具（`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`），用 `action` 选接口。
 - 查参数说明：`endpoints { "category": "farm", "detail": true }`。
-- 响应默认省略 `raw_base64`，且地块写操作与 `AllLands`/`Enter` 默认返回精简结构以防上下文膨胀；排错需要完整嵌套结构或原始字节时在 `params` 中传 `"detail": true` / `"include_raw": true`。
-- 去好友家偷菜示例：`social_call(Enter, { "host_gid": 123456 })` → `farm_call(Harvest, { "host_gid": 123456, "land_ids": [...], "all": true })` → `social_call(Leave, { "host_gid": 123456 })`。
+- **自动中文名增强**：`Bag`/`GetBag`、`ShopInfo`（含牧场动物窝/棚类型）、`GetDogInfo`、`GetRanchDetail` 已自动注入中文名，无需手工查 ID。
+- **牧场商店与背包**：查牧场商店用 `shop_call(ShopProfiles, { "global_scene_id": 2 })` / `shop_call(ShopInfo, { "shop_id": 5 })`（动物）或 `shop_id: 6`（牧草）；查牧场背包用 `farm_call(GetBag, { "global_scene_id": 2 })`。
+- **邮件与紧凑响应**：`task_call(GetEmailList)` 省略 `box_type` 时自动合并收件箱 1+2；地块写操作、`AllLands`/`Enter`（附 `next_mature_at` 北京时间）、`AllCells`、`ShopInfo` 默认返回精简结构防上下文膨胀；排错需要完整原始字段时传 `"detail": true` / `"include_raw": true`。

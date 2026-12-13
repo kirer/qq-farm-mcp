@@ -1,0 +1,221 @@
+//! 内置游戏中文名称字典（物品、种子/作物、看门狗、牧场动物）
+//!
+//! 由 `node rust/scripts/sync-game-catalog.mjs` 从上游 `core/src/gameConfig/*.json`
+//! 提取并编译期嵌入，零运行时文件依赖。
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use anyhow::{bail, Result};
+use serde::Deserialize;
+
+const RAW_CATALOG: &str = include_str!("../assets/game_catalog.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlantEntry {
+    pub id: i64,
+    pub seed_id: i64,
+    pub fruit_id: i64,
+    pub name: String,
+    pub size: i32,
+    pub grow_secs: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnimalEntry {
+    pub id: i64,
+    pub cub_item_id: i64,
+    pub name: String,
+    /// `1` = 窝，`2` = 棚。
+    pub husbandry_type: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCatalog {
+    items: HashMap<String, String>,
+    plants: Vec<PlantEntry>,
+    animals: Vec<AnimalEntry>,
+}
+
+pub struct GameCatalog {
+    items: HashMap<i64, String>,
+    plants: Vec<PlantEntry>,
+    plants_by_seed: HashMap<i64, usize>,
+    animals: Vec<AnimalEntry>,
+    animals_by_id: HashMap<i64, usize>,
+}
+
+static CATALOG: OnceLock<GameCatalog> = OnceLock::new();
+
+pub fn catalog() -> &'static GameCatalog {
+    CATALOG.get_or_init(|| {
+        let raw: RawCatalog =
+            serde_json::from_str(RAW_CATALOG).expect("内置 game_catalog.json 解析失败");
+        let items: HashMap<i64, String> = raw
+            .items
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
+            .collect();
+        let plants_by_seed = raw
+            .plants
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.seed_id, i))
+            .collect();
+        let mut animals_by_id = HashMap::new();
+        for (i, a) in raw.animals.iter().enumerate() {
+            animals_by_id.insert(a.id, i);
+            animals_by_id.insert(a.cub_item_id, i);
+        }
+        GameCatalog {
+            items,
+            plants: raw.plants,
+            plants_by_seed,
+            animals: raw.animals,
+            animals_by_id,
+        }
+    })
+}
+
+/// 按物品/种子/果实/狗/动物 ID 查中文名。
+pub fn item_name(id: i64) -> Option<&'static str> {
+    catalog().items.get(&id).map(String::as_str)
+}
+
+/// 按 `seed_id` 查作物信息。
+pub fn plant_by_seed_id(seed_id: i64) -> Option<&'static PlantEntry> {
+    let cat = catalog();
+    cat.plants_by_seed.get(&seed_id).map(|&i| &cat.plants[i])
+}
+
+/// 按中文名（如 `"红薯"` 或 `"红薯种子"`）或数字 ID（支持 seed_id / fruit_id / plant_id）查找作物。
+pub fn resolve_plant(query: &str) -> Result<&'static PlantEntry> {
+    let cat = catalog();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("请提供作物名称或种子 ID");
+    }
+    if let Ok(num) = trimmed.parse::<i64>() {
+        if let Some(p) = plant_by_seed_id(num) {
+            return Ok(p);
+        }
+        if let Some(p) = cat.plants.iter().find(|p| p.id == num || p.fruit_id == num) {
+            return Ok(p);
+        }
+        bail!("未找到编号为 {num} 的作物/种子");
+    }
+
+    let cleaned = trimmed.strip_suffix("种子").unwrap_or(trimmed).trim();
+    if let Some(p) = cat.plants.iter().find(|p| p.name == cleaned) {
+        return Ok(p);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let matches: Vec<&PlantEntry> = cat
+        .plants
+        .iter()
+        .filter(|p| p.name.to_ascii_lowercase().contains(&lower))
+        .collect();
+    match matches.len() {
+        0 => bail!("未找到名为「{trimmed}」的作物"),
+        1 => Ok(matches[0]),
+        _ => {
+            let list: Vec<String> = matches
+                .iter()
+                .take(8)
+                .map(|p| format!("{}(seed_id={})", p.name, p.seed_id))
+                .collect();
+            bail!("匹配到多个作物「{trimmed}」，请更精确指定：{}", list.join("、"));
+        }
+    }
+}
+
+/// 按动物 ID 或幼崽物品 ID 查牧场动物配置。
+pub fn animal_by_id(id: i64) -> Option<&'static AnimalEntry> {
+    let cat = catalog();
+    cat.animals_by_id.get(&id).map(|&i| &cat.animals[i])
+}
+
+/// 按中文名或 ID 查牧场动物。
+pub fn resolve_animal(query: &str) -> Result<&'static AnimalEntry> {
+    let cat = catalog();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("请提供动物名称或 ID");
+    }
+    if let Ok(num) = trimmed.parse::<i64>() {
+        if let Some(a) = animal_by_id(num) {
+            return Ok(a);
+        }
+        bail!("未找到编号为 {num} 的牧场动物");
+    }
+    let cleaned = trimmed.strip_suffix("幼崽").unwrap_or(trimmed).trim();
+    if let Some(a) = cat.animals.iter().find(|a| a.name == cleaned) {
+        return Ok(a);
+    }
+    let matches: Vec<&AnimalEntry> = cat
+        .animals
+        .iter()
+        .filter(|a| a.name.contains(cleaned))
+        .collect();
+    match matches.len() {
+        0 => bail!("未找到名为「{trimmed}」的牧场动物"),
+        1 => Ok(matches[0]),
+        _ => {
+            let list: Vec<String> = matches
+                .iter()
+                .take(8)
+                .map(|a| format!("{}(id={})", a.name, a.id))
+                .collect();
+            bail!("匹配到多个牧场动物「{trimmed}」，请更精确指定：{}", list.join("、"));
+        }
+    }
+}
+
+pub fn husbandry_label(husbandry_type: i32) -> &'static str {
+    if husbandry_type == 1 {
+        "窝"
+    } else {
+        "棚"
+    }
+}
+
+/// 将 Unix 秒格式化为北京时间 `MM-DD HH:MM`。
+pub fn format_beijing_time(unix_secs: i64) -> String {
+    let secs = unix_secs + 8 * 3600;
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_sweet_potato_by_name_and_ids() {
+        let p = resolve_plant("红薯").unwrap();
+        assert_eq!(p.seed_id, 20307);
+        assert_eq!(p.fruit_id, 40307);
+        assert_eq!(resolve_plant("红薯种子").unwrap().seed_id, 20307);
+        assert_eq!(resolve_plant("40307").unwrap().seed_id, 20307);
+        assert_eq!(resolve_plant("1020307").unwrap().seed_id, 20307);
+    }
+
+    #[test]
+    fn looks_up_dog_and_animal_names() {
+        assert!(item_name(90031).is_some());
+        let chicken = animal_by_id(60001).unwrap();
+        assert_eq!(chicken.name, "鸡");
+        assert_eq!(chicken.husbandry_type, 1);
+    }
+}

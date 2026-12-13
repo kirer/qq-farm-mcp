@@ -3,9 +3,10 @@
 //! 每个账号一份独立连接 + 独立保活循环，互不影响。这是多开的基础：
 //! 一个号网络抖动不会拖累其他号。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -33,11 +34,21 @@ pub struct Session {
     pub connected_at: i64,
 }
 
+#[derive(Debug, Default, Clone)]
+struct ReconnectBackoff {
+    failures: u32,
+    next_retry_at: i64,
+}
+
 /// 账号管理器。
 pub struct Manager {
     tsdk_path: PathBuf,
     data_dir: PathBuf,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// 用户显式调用 `disconnect` 的账号集合，后台守护不自动重连它们。
+    manually_disconnected: Mutex<HashSet<String>>,
+    /// 断线自动重连退避状态（避免被顶号或服务端维护时高频抢连）。
+    reconnect_backoff: Mutex<HashMap<String, ReconnectBackoff>>,
 }
 
 impl Manager {
@@ -46,6 +57,8 @@ impl Manager {
             tsdk_path,
             data_dir,
             sessions: Mutex::new(BTreeMap::new()),
+            manually_disconnected: Mutex::new(HashSet::new()),
+            reconnect_backoff: Mutex::new(HashMap::new()),
         }
     }
 
@@ -64,13 +77,129 @@ impl Manager {
         if closed_ids.is_empty() {
             return;
         }
+        let now = crate::store::now_secs();
         let mut sessions = self.sessions.lock();
+        let mut backoff = self.reconnect_backoff.lock();
         for id in closed_ids {
             if let Some(session) = sessions.remove(&id) {
-                warn!(target: "manager", "账号 {id} 网关已断开，从在线会话移除（可调用 connect 重连）");
+                warn!(
+                    target: "manager",
+                    "账号 {id} 网关已断开，已移除会话并排期 60 秒后自动重连"
+                );
                 session.keepalive.stop();
+                // 首次断线延后 60 秒再自动重连：既能快速从隔夜断网恢复，
+                // 也给用户手机微信临时登录留出缓冲窗口。
+                backoff.entry(id).or_insert(ReconnectBackoff {
+                    failures: 0,
+                    next_retry_at: now + 60,
+                });
             }
         }
+    }
+
+    /// 计算重连失败后的退避秒数：60s -> 120s -> 240s -> 480s -> 上限 600s。
+    fn next_backoff_secs(failures: u32) -> i64 {
+        let shift = failures.saturating_sub(1).min(4);
+        (60i64 << shift).min(600)
+    }
+
+    /// 若账号当前未在线且未被手动断开，尝试按需自动重连。
+    pub async fn ensure_session(self: &Arc<Self>, account_id: Option<&str>) -> Result<Arc<Session>> {
+        self.reap_closed_sessions();
+        if let Some(id) = account_id {
+            if let Some(session) = self.session(id) {
+                return Ok(session);
+            }
+            if self.manually_disconnected.lock().contains(id) {
+                anyhow::bail!("账号 {id} 已手动断开，请先调用 connect 上线");
+            }
+            info!(target: "manager", "账号 {id} 当前离线，按需自动重连...");
+            return self.connect(Some(id)).await;
+        }
+
+        if let Some(session) = self.first_session() {
+            return Ok(session);
+        }
+        info!(target: "manager", "当前没有在线账号，尝试按需自动重连第一个可用账号...");
+        self.connect(None).await
+    }
+
+    /// 后台断线自动重连守护：每 30 秒巡检一次，把意外断线且有可用/可续期凭证的账号自动拉起。
+    pub fn spawn_reconnect_watchdog(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            // 启动初期让初始 connect_all_saved 先跑完
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+
+            loop {
+                tick.tick().await;
+                self.reap_closed_sessions();
+
+                let store = match AccountStore::load(&self.data_dir) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        warn!(target: "manager", "自动重连巡检读取账号库失败: {error}");
+                        continue;
+                    }
+                };
+
+                let now = crate::store::now_secs();
+                let mut due_ids = Vec::new();
+                {
+                    let sessions = self.sessions.lock();
+                    let manual = self.manually_disconnected.lock();
+                    let backoff = self.reconnect_backoff.lock();
+                    for account in &store.accounts {
+                        if sessions.contains_key(&account.id) || manual.contains(&account.id) {
+                            continue;
+                        }
+                        if !account.is_usable() && !account.can_refresh() {
+                            continue;
+                        }
+                        let ready = backoff
+                            .get(&account.id)
+                            .is_none_or(|state| now >= state.next_retry_at);
+                        if ready {
+                            due_ids.push(account.id.clone());
+                        }
+                    }
+                }
+
+                if due_ids.is_empty() {
+                    continue;
+                }
+
+                let mut set = tokio::task::JoinSet::new();
+                for id in due_ids {
+                    let manager = self.clone();
+                    set.spawn(async move {
+                        let res = manager.connect(Some(&id)).await.map(|_| ());
+                        (id, res)
+                    });
+                }
+
+                while let Some(joined) = set.join_next().await {
+                    let Ok((id, res)) = joined else { continue };
+                    match res {
+                        Ok(()) => {
+                            info!(target: "manager", "账号 {id} 后台自动重连成功");
+                        }
+                        Err(error) => {
+                            let mut backoff = self.reconnect_backoff.lock();
+                            let entry = backoff.entry(id.clone()).or_default();
+                            entry.failures = entry.failures.saturating_add(1);
+                            let wait = Self::next_backoff_secs(entry.failures);
+                            entry.next_retry_at = crate::store::now_secs() + wait;
+                            warn!(
+                                target: "manager",
+                                "账号 {id} 后台自动重连失败（第 {} 次，{wait}s 后重试）: {error:#}",
+                                entry.failures
+                            );
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// 当前在线账号 ID。
@@ -223,7 +352,7 @@ impl Manager {
             connected_at: crate::store::now_secs(),
         });
 
-        // 同一账号重连时先停掉旧的
+        // 同一账号重连时先停掉旧的，并清除手动断开与退避记录
         if let Some(previous) = self
             .sessions
             .lock()
@@ -231,6 +360,8 @@ impl Manager {
         {
             previous.keepalive.stop();
         }
+        self.manually_disconnected.lock().remove(&account_id);
+        self.reconnect_backoff.lock().remove(&account_id);
 
         info!(
             target: "manager",
@@ -240,8 +371,12 @@ impl Manager {
         Ok(session)
     }
 
-    /// 断开指定账号。
+    /// 断开指定账号（标记为手动断开，后台守护不会自动拉起）。
     pub fn disconnect(&self, account_id: &str) -> bool {
+        self.manually_disconnected
+            .lock()
+            .insert(account_id.to_string());
+        self.reconnect_backoff.lock().remove(account_id);
         match self.sessions.lock().remove(account_id) {
             Some(session) => {
                 session.keepalive.stop();
@@ -252,14 +387,17 @@ impl Manager {
         }
     }
 
-    /// 断开全部账号。
+    /// 断开全部账号（均标记为手动断开）。
     pub fn disconnect_all(&self) -> usize {
         let mut sessions = self.sessions.lock();
         let count = sessions.len();
-        for session in sessions.values() {
+        let mut manual = self.manually_disconnected.lock();
+        for (id, session) in sessions.iter() {
+            manual.insert(id.clone());
             session.keepalive.stop();
         }
         sessions.clear();
+        self.reconnect_backoff.lock().clear();
         info!(target: "manager", "已断开全部 {count} 个账号");
         count
     }

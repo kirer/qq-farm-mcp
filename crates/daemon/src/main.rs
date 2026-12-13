@@ -6,7 +6,9 @@
 //! 这样拆分的原因：MCP server 由 agent 启动，agent 一退出进程就没了，
 //! 心跳和定时任务会全部中断——那等于账号掉线、农场停摆。
 
+mod actions;
 mod api;
+mod catalog;
 mod dispatch;
 mod keepalive;
 mod login;
@@ -82,7 +84,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 启动定时任务
+    // 启动断线自动重连守护与定时任务
+    let watchdog_handle = manager.clone().spawn_reconnect_watchdog();
     let scheduler_handle = scheduler.clone().spawn();
 
     // 启动控制接口，并监听 SIGINT/SIGTERM 以便 Docker 重建时毫秒级优雅退出（免等 10 秒超时）
@@ -101,6 +104,7 @@ async fn main() -> Result<()> {
         res = api::serve(listen, state) => res,
         _ = shutdown_signal() => {
             info!(target: "daemon", "收到退出信号，正在优雅关闭...");
+            watchdog_handle.abort();
             scheduler_handle.abort();
             shutdown_manager.disconnect_all();
             Ok(())

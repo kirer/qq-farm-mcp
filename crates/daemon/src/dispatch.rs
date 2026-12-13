@@ -236,7 +236,132 @@ pub async fn dispatch(
     if !detail {
         compact_land_payload(category, action, &mut result);
     }
+    enrich_names(category, action, &mut result);
     Ok(result)
+}
+
+/// 为背包、商店、看门狗、牧场详情等返回体自动注入中文名称（零额外请求）。
+fn enrich_names(category: &str, action: &str, result: &mut Value) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    let annotate_items = |arr: &mut Vec<Value>| {
+        for item in arr.iter_mut() {
+            if let Some(map) = item.as_object_mut() {
+                if let Some(id) = map.get("id").and_then(|v| v.as_i64()) {
+                    if let Some(name) = crate::catalog::item_name(id) {
+                        map.entry("name".to_string())
+                            .or_insert_with(|| Value::String(name.to_string()));
+                    }
+                }
+            }
+        }
+    };
+
+    match (category, action) {
+        ("farm", "Bag") | ("farm", "GetBag") => {
+            if let Some(items) = obj
+                .get_mut("item_bag")
+                .and_then(|v| v.get_mut("items"))
+                .and_then(|v| v.as_array_mut())
+            {
+                annotate_items(items);
+            }
+            for key in ["physical_items", "virtual_items"] {
+                if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    annotate_items(items);
+                }
+            }
+        }
+        ("shop", "ShopInfo") => {
+            if let Some(goods) = obj.get_mut("goods_list").and_then(|v| v.as_array_mut()) {
+                for g in goods.iter_mut() {
+                    if let Some(map) = g.as_object_mut() {
+                        if let Some(item_id) = map.get("item_id").and_then(|v| v.as_i64()) {
+                            if let Some(name) = crate::catalog::item_name(item_id) {
+                                map.insert("name".to_string(), Value::String(name.to_string()));
+                            }
+                            if let Some(animal) = crate::catalog::animal_by_id(item_id) {
+                                map.insert(
+                                    "husbandry_type".to_string(),
+                                    Value::String(
+                                        crate::catalog::husbandry_label(animal.husbandry_type)
+                                            .to_string(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ("misc", "GetDogInfo") => {
+            for key in ["dogs", "foods"] {
+                if let Some(items) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    annotate_items(items);
+                }
+            }
+        }
+        ("ranch", "GetRanchDetail") => {
+            if let Some(ranches) = obj.get_mut("ranches").and_then(|v| v.as_array_mut()) {
+                for r in ranches.iter_mut() {
+                    if let Some(rmap) = r.as_object_mut() {
+                        if let Some(ht) = rmap.get("husbandry_type").and_then(|v| v.as_i64()) {
+                            rmap.insert(
+                                "husbandry_label".to_string(),
+                                Value::String(
+                                    crate::catalog::husbandry_label(ht as i32).to_string(),
+                                ),
+                            );
+                        }
+                        if let Some(animals) =
+                            rmap.get_mut("animals").and_then(|v| v.as_array_mut())
+                        {
+                            for a in animals.iter_mut() {
+                                if let Some(amap) = a.as_object_mut() {
+                                    if let Some(aid) =
+                                        amap.get("animal_id").and_then(|v| v.as_i64())
+                                    {
+                                        if let Some(entry) = crate::catalog::animal_by_id(aid) {
+                                            amap.insert(
+                                                "animal_name".to_string(),
+                                                Value::String(entry.name.clone()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(shelves) =
+                            rmap.get_mut("shelves").and_then(|v| v.as_array_mut())
+                        {
+                            for s in shelves.iter_mut() {
+                                if let Some(lots) =
+                                    s.get_mut("lots").and_then(|v| v.as_array_mut())
+                                {
+                                    for lot in lots.iter_mut() {
+                                        if let Some(lmap) = lot.as_object_mut() {
+                                            if let Some(iid) =
+                                                lmap.get("item_id").and_then(|v| v.as_i64())
+                                            {
+                                                if let Some(name) = crate::catalog::item_name(iid) {
+                                                    lmap.insert(
+                                                        "item_name".to_string(),
+                                                        Value::String(name.to_string()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 精简地块相关响应，避免单次 `PutInsects`/`WeedOut`/`Enter` 返回 ~54 KB 全量嵌套结构撑爆上下文。
@@ -282,17 +407,72 @@ fn compact_land_payload(category: &str, action: &str, result: &mut Value) {
         return;
     }
 
-    // 2. AllLands / Enter：保留全部可操作字段，剔除冗长的 phases 列表、buff 与升级条件（~54 KB -> ~3 KB）。
+    // 2. AllLands / Enter：保留全部可操作字段并计算预计成熟北京时间，剔除冗长的 phases/buff/升级条件（~54 KB -> ~6 KB）。
     let is_land_read = (category == "farm" && action == "AllLands")
         || (category == "social" && action == "Enter");
     if is_land_read {
+        let now = crate::store::now_secs();
+        let mut next_mature_at: Option<i64> = None;
         if let Some(lands) = obj.get_mut("lands").and_then(|v| v.as_array_mut()) {
             for land in lands.iter_mut() {
+                if let Some(mature_at) = extract_land_mature_at(land) {
+                    if mature_at > now {
+                        next_mature_at =
+                            Some(next_mature_at.map_or(mature_at, |prev| prev.min(mature_at)));
+                    }
+                }
                 *land = compact_single_land(land);
             }
             obj.insert("compact".to_string(), Value::Bool(true));
         }
+        if let Some(ts) = next_mature_at {
+            obj.insert("next_mature_in_seconds".to_string(), json!(ts - now));
+            obj.insert(
+                "next_mature_at".to_string(),
+                Value::String(crate::catalog::format_beijing_time(ts)),
+            );
+        }
+        return;
     }
+
+    // 3. AllCells：剔除数百个原始空网格（~48.8 KB -> ~2 KB），保留设施列表与尺寸。
+    if category == "ranch" && action == "AllCells" {
+        if let Some(cells) = obj.remove("cells").and_then(|v| v.as_array().cloned()) {
+            obj.insert("cell_count".to_string(), json!(cells.len()));
+            obj.insert("compact".to_string(), Value::Bool(true));
+        }
+        return;
+    }
+
+    // 4. ShopInfo：压缩掉非关键条件字段（~38.5 KB -> ~10 KB），方便快速扫描价格与 item_id。
+    if category == "shop" && action == "ShopInfo" {
+        if let Some(goods) = obj.get_mut("goods_list").and_then(|v| v.as_array_mut()) {
+            for g in goods.iter_mut() {
+                if let Some(map) = g.as_object_mut() {
+                    map.remove("conds");
+                    map.remove("show_conds");
+                }
+            }
+            obj.insert("compact".to_string(), Value::Bool(true));
+        }
+    }
+}
+
+fn extract_land_mature_at(land: &Value) -> Option<i64> {
+    let last = land
+        .get("plant")
+        .and_then(|p| p.get("phases"))
+        .and_then(|ph| ph.as_array())
+        .and_then(|arr| arr.last())?;
+    let raw = last.get("begin_time").and_then(|v| v.as_i64())?;
+    if raw <= 0 {
+        return None;
+    }
+    Some(if raw > 1_000_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    })
 }
 
 struct CompactLandSummary {
@@ -495,7 +675,13 @@ async fn dispatch_inner(
             let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
             json_of(farm::farming_for(client, host_gid, &i64_list("land_ids")).await?)
         }
-        ("farm", "Bag") | ("farm", "GetBag") => json_of(farm::bag(client).await?),
+        ("farm", "Bag") | ("farm", "GetBag") => {
+            if i32_of("global_scene_id") == Some(2) {
+                json_of(farm::get_ranch_bag(client).await?)
+            } else {
+                json_of(farm::bag(client).await?)
+            }
+        }
         ("farm", "Use") | ("farm", "BatchUse") | ("farm", "Sell") => {
             let items = parse_items(params)?;
             match action {
@@ -519,7 +705,13 @@ async fn dispatch_inner(
         ("farm", "Login") => Ok(json!({ "already_connected": true, "user": client.user() })),
 
         // ── 商店 ──
-        ("shop", "ShopProfiles") => json_of(shop::shop_profiles(client).await?),
+        ("shop", "ShopProfiles") => {
+            if let Some(scene_id) = i32_of("global_scene_id").filter(|&id| id > 0) {
+                json_of(shop::shop_profiles_for_scene(client, scene_id).await?)
+            } else {
+                json_of(shop::shop_profiles(client).await?)
+            }
+        }
         ("shop", "ShopInfo") => json_of(shop::shop_info(client, need_i64("shop_id")?).await?),
         ("shop", "BuyGoods") => json_of(
             shop::buy_goods(
@@ -645,7 +837,33 @@ async fn dispatch_inner(
             json_of(task::report_task_progress(client, request).await?)
         }
         ("task", "GetEmailList") => {
-            json_of(task::get_email_list(client, i32_of("box_type").unwrap_or(0)).await?)
+            if let Some(box_type) = i32_of("box_type").filter(|&b| b > 0) {
+                json_of(task::get_email_list(client, box_type).await?)
+            } else {
+                // 未传 box_type 时默认合并系统邮件(1)与好友邮件(2)，避免 box_type=0 返回空数组导致漏领。
+                let (box1, box2) = tokio::join!(
+                    task::get_email_list(client, 1),
+                    task::get_email_list(client, 2),
+                );
+                let mut merged = Vec::new();
+                for (box_type, res) in [(1, box1), (2, box2)] {
+                    if let Ok(reply) = res {
+                        for email in reply.emails {
+                            let mut item = debug_to_json(&email);
+                            if let Some(map) = item.as_object_mut() {
+                                map.insert("box_type".to_string(), json!(box_type));
+                            }
+                            merged.push(item);
+                        }
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "box_types": [1, 2],
+                    "count": merged.len(),
+                    "emails": merged,
+                }))
+            }
         }
         ("task", "ClaimEmail") => json_of(
             task::claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?,
@@ -709,10 +927,19 @@ async fn dispatch_inner(
         ("activity", "ClaimShareReward") => json_of(activity::claim_share_reward(client).await?),
 
         // ── 牧场 ──
-        ("ranch", "GetRanchDetail") => json_of(
-            ranch::get_ranch_detail(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids"))
-                .await?,
-        ),
+        ("ranch", "GetRanchDetail") => {
+            let host_gid = i64_of("host_gid").unwrap_or_else(|| client.gid());
+            let inst_ids = i64_list("ranch_inst_ids");
+            let reply = match ranch::get_ranch_detail(client, host_gid, &inst_ids).await {
+                Ok(r) => r,
+                Err(_) if host_gid == client.gid() => {
+                    let _ = ranch::player_scene_login(client, 2).await;
+                    ranch::get_ranch_detail(client, host_gid, &inst_ids).await?
+                }
+                Err(err) => return Err(err),
+            };
+            json_of(reply)
+        }
         ("ranch", "PlaceAnimal") => {
             let items = params
                 .get("items")

@@ -187,9 +187,13 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
         }
         "daily_routine" => handle_daily_routine(&args, state).await,
         "farm_maintain" => handle_farm_maintain(&args, state).await,
+        "farm_fertilize" => handle_farm_fertilize(&args, state).await,
+        "farm_plant" => handle_farm_plant(&args, state).await,
         "ranch_maintain" => handle_ranch_maintain(&args, state).await,
+        "ranch_stock" => handle_ranch_stock(&args, state).await,
         "daily_claim" => handle_daily_claim(&args, state).await,
         "friend_batch" => handle_friend_batch(&args, state).await,
+        "friend_steal" => handle_friend_steal(&args, state).await,
         "endpoints" => Ok(endpoints(args)),
         _ => {
             let Some(category) = name.strip_suffix("_call") else {
@@ -202,15 +206,9 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
             let params = args.get("params").cloned().unwrap_or(json!({}));
             let account_id = args.get("account_id").and_then(|v| v.as_str());
 
-            let session = match account_id {
-                Some(id) => state
-                    .manager
-                    .session(id)
-                    .ok_or_else(|| anyhow::anyhow!("账号 {id} 未在线"))?,
-                None => state
-                    .manager
-                    .first_session()
-                    .ok_or_else(|| anyhow::anyhow!("没有在线账号，请先 connect"))?,
+            let session = match account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(q) => crate::routine::ensure_session_by_query(state, q).await?,
+                None => state.manager.ensure_session(None).await?,
             };
 
             let is_write = catalog()
@@ -380,6 +378,96 @@ async fn handle_daily_claim(args: &Value, state: &Arc<ApiState>) -> anyhow::Resu
         dry_run,
     };
     crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+}
+
+async fn handle_farm_fertilize(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let fertilizer_id = crate::actions::parse_fertilizer_id(
+        args.get("fertilizer_id").or_else(|| args.get("fertilizer")),
+    )?;
+    let harvest_after = bool_arg(args, "harvest_after", true);
+    let dry_run = bool_arg(args, "dry_run", false);
+    crate::actions::run_farm_fertilize(
+        state,
+        account_ids.as_deref(),
+        fertilizer_id,
+        harvest_after,
+        dry_run,
+    )
+    .await
+}
+
+async fn handle_farm_plant(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let crop = args
+        .get("crop")
+        .or_else(|| args.get("seed"))
+        .or_else(|| args.get("seed_id"))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    if crop.trim().is_empty() {
+        anyhow::bail!("缺少 crop（可传作物中文名如 '红薯'、'白萝卜' 或种子 ID 如 '20307'）");
+    }
+    let auto_buy = bool_arg(args, "auto_buy", true);
+    let remove_dead = bool_arg(args, "remove_dead", true);
+    let dry_run = bool_arg(args, "dry_run", false);
+    crate::actions::run_farm_plant(
+        state,
+        account_ids.as_deref(),
+        &crop,
+        auto_buy,
+        remove_dead,
+        dry_run,
+    )
+    .await
+}
+
+async fn handle_ranch_stock(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let animal = args.get("animal").map(|v| match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    });
+    let strategy =
+        crate::actions::RanchStockStrategy::parse(args.get("strategy").and_then(|v| v.as_str()))?;
+    let auto_buy = bool_arg(args, "auto_buy", true);
+    let dry_run = bool_arg(args, "dry_run", false);
+    crate::actions::run_ranch_stock(
+        state,
+        account_ids.as_deref(),
+        animal.as_deref(),
+        strategy,
+        auto_buy,
+        dry_run,
+    )
+    .await
+}
+
+async fn handle_friend_steal(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let account_ids = parse_account_ids(args);
+    let host_gid = args.get("host_gid").and_then(|v| v.as_i64());
+    let friend_name = args
+        .get("friend_name")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let farm = bool_arg(args, "farm", true);
+    let ranch = bool_arg(args, "ranch", true);
+    let dry_run = bool_arg(args, "dry_run", false);
+    crate::actions::run_friend_steal(
+        state,
+        account_ids.as_deref(),
+        host_gid,
+        friend_name.as_deref(),
+        farm,
+        ranch,
+        dry_run,
+    )
+    .await
 }
 
 async fn handle_friend_batch(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
@@ -635,8 +723,8 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
+                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
                     "care": { "type": "boolean", "description": "是否浇水/除草/杀虫，默认 true" },
                     "harvest": { "type": "boolean", "description": "是否收成熟作物，默认 true" },
                     "replant": { "type": "boolean", "description": "是否自动补种，默认 false" },
@@ -645,17 +733,63 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "farm_fertilize",
+            "description": "跨账号并发一键施肥：对生长中的地块批量施普通化肥(1011)或有机化肥(1012)；若催熟了作物且 harvest_after=true（默认），立即顺带收菜并返回最新预计成熟北京时间。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
+                    "fertilizer_id": { "type": "integer", "enum": [1011, 1012], "description": "1011=普通化肥（默认），1012=有机化肥" },
+                    "fertilizer": { "type": "string", "description": "化肥别名：normal/普通 或 organic/有机（与 fertilizer_id 二选一）" },
+                    "harvest_after": { "type": "boolean", "description": "施肥后若有作物成熟是否顺带收获，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅预览目标地块不写入，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "farm_plant",
+            "description": "跨账号并发一键种菜：支持传中文作物名（如 '红薯'、'白萝卜'）或种子 ID，自动先铲除枯萎残茬(phase=7)、按缺口从种子商店补买种子并种满全部空地。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "crop": { "type": "string", "description": "作物中文名（如 '红薯'、'红薯种子'）或种子/果实 ID" },
+                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
+                    "auto_buy": { "type": "boolean", "description": "背包种子不足时是否自动从种子商店补买，默认 true" },
+                    "remove_dead": { "type": "boolean", "description": "播种前是否自动铲除枯萎残茬，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅预览缺口、花费与预计种植数，默认 false" }
+                },
+                "required": ["crop"]
+            }
+        }),
+        json!({
             "name": "ranch_maintain",
             "description": "跨账号并发一键打理牧场：清理污物、触发待产动物产出、正常收获货架产物与成熟动物（不主动放养新动物，不消耗加速罐头）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
+                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
                     "clean": { "type": "boolean", "description": "是否清理污物，默认 true" },
                     "produce": { "type": "boolean", "description": "是否触发产出，默认 true" },
                     "harvest": { "type": "boolean", "description": "是否正常收获货架与成熟动物，默认 true" },
                     "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "ranch_stock",
+            "description": "跨账号并发一键牧场补栏：自动按窝(1)/棚(2)匹配空位，优先消耗牧场背包已有幼崽，缺口自动从动物商店(shop_id=5)按策略（默认 most_expensive=最贵已解锁动物）或指定动物购买并放满。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
+                    "animal": { "type": "string", "description": "可选：指定动物中文名或 ID（如 '鹅'、'奶牛'、'60003'）；留空按 strategy 自动挑选" },
+                    "strategy": { "type": "string", "enum": ["most_expensive", "cheapest"], "description": "未指定 animal 时的选品策略，默认 most_expensive（已解锁最贵）" },
+                    "auto_buy": { "type": "boolean", "description": "牧场背包幼崽不足时是否自动购买，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅预览空位、选品和预计金币花费，默认 false" }
                 }
             }
         }),
@@ -701,6 +835,22 @@ fn tool_definitions() -> Vec<Value> {
                     "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
                 },
                 "required": ["mode"]
+            }
+        }),
+        json!({
+            "name": "friend_steal",
+            "description": "一键巡查并偷取指定好友（支持 host_gid 或 friend_name）的成熟农场作物与可偷牧场货架产物，自动完成进出串门，并返回未成熟作物/牧场动物的下次预计成熟北京时间（可传 dry_run=true 仅巡查不偷）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host_gid": { "type": "integer", "description": "目标好友 GID（与 friend_name 二选一）" },
+                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一）" },
+                    "account_id": { "type": "string", "description": "指定执行账号（ID/昵称/GID，留空用全部在线账号）" },
+                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个执行账号" },
+                    "farm": { "type": "boolean", "description": "是否巡查/偷取好友农场，默认 true" },
+                    "ranch": { "type": "boolean", "description": "是否巡查/偷取好友牧场货架，默认 true" },
+                    "dry_run": { "type": "boolean", "description": "仅巡查成熟状态与预计时间，不执行偷取，默认 false" }
+                }
             }
         }),
         json!({
@@ -768,8 +918,8 @@ mod tests {
     #[test]
     fn tool_list_is_complete() {
         let tools = tool_definitions();
-        // 16 个管理与高阶批处理工具 + 7 个底层业务分类
-        assert_eq!(tools.len(), 23, "工具数应为 23，实际 {}", tools.len());
+        // 20 个管理与高阶批处理工具 + 7 个底层业务分类
+        assert_eq!(tools.len(), 27, "工具数应为 27，实际 {}", tools.len());
 
         let names: Vec<&str> = tools
             .iter()
@@ -788,9 +938,13 @@ mod tests {
             "tasks_update",
             "daily_routine",
             "farm_maintain",
+            "farm_fertilize",
+            "farm_plant",
             "ranch_maintain",
+            "ranch_stock",
             "daily_claim",
             "friend_batch",
+            "friend_steal",
             "endpoints",
         ] {
             assert!(names.contains(&expected), "缺少工具 {expected}");

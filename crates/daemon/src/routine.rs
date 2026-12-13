@@ -1320,6 +1320,54 @@ pub fn resolve_target_sessions(
     Ok(sessions)
 }
 
+/// 解析单个账号会话（支持 ID/昵称/GID），若当前离线且未手动断开则按需自动重连。
+pub async fn ensure_session_by_query(state: &Arc<ApiState>, query: &str) -> Result<Arc<Session>> {
+    if let Ok(session) = resolve_session_by_query(state, query) {
+        return Ok(session);
+    }
+    // 尝试从账号库按 ID / 昵称 / GID 定位离线账号并按需重连
+    let trimmed = query.trim();
+    if let Ok(store) = crate::store::AccountStore::load(state.manager.data_dir()) {
+        let lower = trimmed.to_ascii_lowercase();
+        let found = store.accounts.iter().find(|a| {
+            a.id == trimmed
+                || a.nickname == trimmed
+                || (!a.nickname.is_empty() && a.nickname.to_ascii_lowercase() == lower)
+                || (a.gid > 0 && a.gid.to_string() == trimmed)
+        });
+        if let Some(acc) = found {
+            return state.manager.ensure_session(Some(&acc.id)).await;
+        }
+    }
+    // 若直接传了 account_id，再走一次 ensure_session 兜底
+    if state.manager.ensure_session(Some(trimmed)).await.is_ok() {
+        return resolve_session_by_query(state, trimmed);
+    }
+    resolve_session_by_query(state, trimmed)
+}
+
+/// 解析目标会话列表；若目标账号离线且未手动断开则自动重连。
+pub async fn ensure_target_sessions(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+) -> Result<Vec<Arc<Session>>> {
+    match account_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                out.push(ensure_session_by_query(state, id).await?);
+            }
+            Ok(out)
+        }
+        _ => {
+            if state.manager.online_ids().is_empty() {
+                let _ = state.manager.connect_all_saved().await;
+            }
+            resolve_target_sessions(state, None)
+        }
+    }
+}
+
 /// 跨账号并发执行日常一条龙（农场 + 牧场 + 每日任务与福利）。
 pub async fn run_routine_all(
     state: &Arc<ApiState>,
@@ -1327,7 +1375,7 @@ pub async fn run_routine_all(
     options: RoutineOptions,
 ) -> Result<Value> {
     let started = Instant::now();
-    let sessions = resolve_target_sessions(state, account_ids)?;
+    let sessions = ensure_target_sessions(state, account_ids).await?;
     let mut set = JoinSet::new();
 
     for (idx, session) in sessions.into_iter().enumerate() {
@@ -1401,7 +1449,7 @@ pub async fn run_routine_all(
 // ==================== 5. 好友定向批量放满 / 清除草和虫子 ====================
 
 /// 通过 `host_gid` 或好友昵称/备注解析目标好友 GID（优先匹配已在线自有账号，省去额外 GetAll）。
-async fn resolve_friend_target(
+pub async fn resolve_friend_target(
     state: &Arc<ApiState>,
     session: &Session,
     host_gid: Option<i64>,
@@ -1703,8 +1751,8 @@ async fn run_friend_pest_loop(state: &Arc<ApiState>, req: FriendBatchRequest) ->
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("loop 模式缺少 clean_account（负责清理虫草的账号 ID/昵称）"))?;
 
-    let put_session = resolve_session_by_query(state, put_query)?;
-    let clean_session = resolve_session_by_query(state, clean_query)?;
+    let put_session = ensure_session_by_query(state, put_query).await?;
+    let clean_session = ensure_session_by_query(state, clean_query).await?;
 
     let (target_gid, target_label) = resolve_friend_target(
         state,
@@ -1973,7 +2021,7 @@ pub async fn run_friend_batch(
         bail!("至少启用一项操作（weed / bug / water）");
     }
 
-    let sessions = resolve_target_sessions(state, account_ids)?;
+    let sessions = ensure_target_sessions(state, account_ids).await?;
 
     // 用第一个能找到该好友的在线账号解析目标 GID（优先匹配在线自有账号，再按好友昵称/备注查找）
     let mut resolved: Option<(i64, String)> = None;
@@ -2035,6 +2083,25 @@ pub async fn run_friend_batch(
         let mut remaining_quota: Option<usize> = None;
         let mut limit_reached = false;
         let mut errors = Vec::new();
+        let mut growing_lands = 0usize;
+        let mut mature_lands = 0usize;
+        let mut dead_lands = 0usize;
+        let mut empty_lands = 0usize;
+        for land in &enter_reply.lands {
+            if !land.unlocked {
+                continue;
+            }
+            if land.plant.is_none() {
+                empty_lands += 1;
+            } else if is_dead(land) {
+                dead_lands += 1;
+            } else if is_mature(land) {
+                mature_lands += 1;
+            } else {
+                growing_lands += 1;
+            }
+        }
+        let mut note: Option<String> = None;
 
         match req.mode {
             FriendBatchMode::Put => {
@@ -2059,7 +2126,15 @@ pub async fn run_friend_batch(
                     }
                 }
 
-                if req.dry_run {
+                if weed_targets.is_empty() && bug_targets.is_empty() {
+                    note = Some(if growing_lands == 0 {
+                        format!(
+                            "目标农场无生长中地块（{mature_lands}块已成熟/{dead_lands}块枯萎/{empty_lands}块空地），游戏规则禁止在非生长期放虫草"
+                        )
+                    } else {
+                        format!("目标农场 {growing_lands} 块生长中地块均已满草/虫或本号已放过")
+                    });
+                } else if req.dry_run {
                     acc_weeds = weed_targets.len();
                     acc_bugs = bug_targets.len();
                 } else {
@@ -2125,6 +2200,9 @@ pub async fn run_friend_batch(
                     acc_waters = cwa;
                     errors.extend(c_errs);
                 }
+                if acc_weeds == 0 && acc_bugs == 0 && acc_waters == 0 && errors.is_empty() {
+                    note = Some("目标农场当前无待清理的草/虫".to_string());
+                }
             }
             FriendBatchMode::Loop => unreachable!("Loop 已提前分发"),
         }
@@ -2142,8 +2220,11 @@ pub async fn run_friend_batch(
             "weeds": acc_weeds,
             "bugs": acc_bugs,
             "waters": acc_waters,
+            "growing_lands": growing_lands,
+            "mature_lands": mature_lands,
             "remaining_quota": remaining_quota,
             "limit_reached": limit_reached,
+            "note": note,
             "errors": errors,
         }));
 

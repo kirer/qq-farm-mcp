@@ -7,9 +7,18 @@ use qqfarm_proto::service;
 
 use crate::GameClient;
 
-/// 查商店列表。
+/// 查商店列表（农场默认）。
 pub async fn shop_profiles(client: &GameClient) -> Result<shoppb::ShopProfilesReply> {
     let request = shoppb::ShopProfilesRequest {};
+    client.call(service::SHOP, "ShopProfiles", &request).await
+}
+
+/// 按场景查商店列表（`global_scene_id = 2` 返回牧场动物商店 `shop_id=5` 与牧草商店 `shop_id=6`）。
+pub async fn shop_profiles_for_scene(
+    client: &GameClient,
+    global_scene_id: i32,
+) -> Result<ranchpb::ShopProfilesReply> {
+    let request = ranchpb::ShopProfilesRequest { global_scene_id };
     client.call(service::SHOP, "ShopProfiles", &request).await
 }
 
