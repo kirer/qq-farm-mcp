@@ -31,7 +31,7 @@ function parseGrowSecs(growPhases) {
 }
 
 const items = {};
-for (const file of ['ItemInfo.json', 'EventItems.json']) {
+for (const file of ['ItemInfo.json', 'EventItems.json', 'TravelItems.json']) {
   const list = readJson(file);
   if (!Array.isArray(list)) continue;
   for (const row of list) {

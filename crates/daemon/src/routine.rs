@@ -349,8 +349,8 @@ fn parse_mall_limit_counts(raw: &[u8]) -> (u64, u64) {
 
 /// 解析农场商城 `slot_type = 1` 中当前可直接免费领取的商品（如每日免费农药/化肥）。
 ///
-/// 过滤掉看广告礼包（如 `goods_id=1052`「看广告礼包」，不可直接 `Purchase`）
-/// 以及今日限购次数已满的商品（`limit_count > 0 && bought_count >= limit_count`）。
+/// 过滤掉看广告礼包（`ad_only` / `ad_id > 0` / 含「广告」）、分享礼包（`share.share_only` / 含「分享」）、
+/// 已拥有项（`is_owned`）以及今日限购次数已满的商品（`limit_count > 0 && bought_count >= limit_count`）。
 pub fn decode_free_farm_mall_goods(
     reply: &mallpb::GetMallListBySlotTypeResponse,
 ) -> Vec<mallpb::MallGoods> {
@@ -359,10 +359,16 @@ pub fn decode_free_farm_mall_goods(
         .iter()
         .filter_map(|raw| mallpb::MallGoods::decode(&raw[..]).ok())
         .filter(|g| {
-            if !g.is_free || g.goods_id <= 0 {
+            if !g.is_free || g.goods_id <= 0 || g.goods_id > i64::from(i32::MAX) {
                 return false;
             }
-            if g.name.contains("广告") || g.name.contains("分享") {
+            if g.ad_only
+                || g.ad_id > 0
+                || g.is_owned
+                || g.share.as_ref().is_some_and(|s| s.share_only)
+                || g.name.contains("广告")
+                || g.name.contains("分享")
+            {
                 return false;
             }
             let (bought, limit) = parse_mall_limit_counts(&g.limit);
@@ -379,6 +385,7 @@ pub fn filter_free_ranch_mall_goods(reply: &ranchpb::RanchMallListReply) -> Vec<
         .filter(|g| {
             g.is_free
                 && g.is_available
+                && !g.is_owned
                 && !g.ad_only
                 && !g.share_only
                 && g.goods_id > 0
@@ -845,7 +852,9 @@ pub async fn claim_daily(
             } else {
                 let mut all_handled = true;
                 for goods in &free_goods {
-                    let goods_id = goods.goods_id;
+                    let Ok(goods_id) = i32::try_from(goods.goods_id) else {
+                        continue;
+                    };
                     let req = mallpb::PurchaseRequest { goods_id, count: 1 };
                     match session
                         .write_throttle
@@ -2311,7 +2320,6 @@ mod tests {
             goods_id: 1001,
             name: "每日福利".to_string(),
             is_free: true,
-            enabled: true,
             // field 1=1, field 3=1 (未购买)
             limit: vec![0x08, 0x01, 0x18, 0x01].into(),
             ..Default::default()
@@ -2320,7 +2328,6 @@ mod tests {
             goods_id: 1009,
             name: "已领福利".to_string(),
             is_free: true,
-            enabled: true,
             // field 1=1, field 2=1 (已买1次), field 3=1 (限购1次)
             limit: vec![0x08, 0x01, 0x10, 0x01, 0x18, 0x01].into(),
             ..Default::default()
@@ -2329,14 +2336,23 @@ mod tests {
             goods_id: 1052,
             name: "看广告礼包".to_string(),
             is_free: true,
-            enabled: true,
+            ad_only: true,
+            ..Default::default()
+        };
+        let share_gift = mallpb::MallGoods {
+            goods_id: 1053,
+            name: "礼包".to_string(),
+            is_free: true,
+            share: Some(mallpb::MallShareInfo {
+                share_only: true,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let paid = mallpb::MallGoods {
             goods_id: 1002,
             name: "有机化肥".to_string(),
             is_free: false,
-            enabled: true,
             ..Default::default()
         };
         let reply = mallpb::GetMallListBySlotTypeResponse {
@@ -2344,6 +2360,7 @@ mod tests {
                 free.encode_to_vec().into(),
                 claimed.encode_to_vec().into(),
                 ad_gift.encode_to_vec().into(),
+                share_gift.encode_to_vec().into(),
                 paid.encode_to_vec().into(),
                 vec![0xff, 0xff].into(),
             ],

@@ -37,6 +37,9 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 
 /// 微信开放平台 OAuth AppID（QQ 农场用的那个）。
 const WX_OAUTH_APP_ID: &str = "wxd44977328b36e647";
+const WX_QR_SESSION_REGISTRY: &str = "wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe";
+const WX_YYB_UA: &str = "YYBAppClient/5.10.8200.6949";
+const WX_QR_CONNECT_ORIGIN: &str = "https://open.weixin.qq.com/";
 const WX_QR_CONNECT_URL: &str = "https://open.weixin.qq.com/connect/qrconnect";
 const WX_QR_IMAGE_BASE: &str = "https://open.weixin.qq.com/connect/qrcode/";
 const WX_QR_CONFIRM_URL: &str = "https://open.weixin.qq.com/connect/confirm";
@@ -385,12 +388,60 @@ fn resolve_url(base: &str, location: &str) -> String {
 
 // ==================== 微信扫码 ====================
 
+/// 向应用宝会话注册端点预注册一次性微信扫码会话（16 字节随机 hex `guid`），
+/// 对应上游 `core/src/services/wx-login/qr-registration.js`（修复 #89）。
+async fn register_wx_qr_session() -> Result<String> {
+    use futures_util::{SinkExt, StreamExt};
+    use rand::RngCore;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let mut raw = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let guid = hex::encode(raw);
+
+    let payload = serde_json::json!({ "guid": guid, "type": 2 })
+        .to_string()
+        .into_bytes();
+
+    let fut = async {
+        let (mut stream, _) = tokio_tungstenite::connect_async(WX_QR_SESSION_REGISTRY)
+            .await
+            .context("连接微信扫码会话注册服务失败")?;
+        stream
+            .send(WsMessage::Ping(payload))
+            .await
+            .context("发送微信扫码会话注册 Ping 失败")?;
+        while let Some(frame) = stream.next().await {
+            match frame {
+                Ok(WsMessage::Pong(_)) => {
+                    let _ = stream.close(None).await;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                Ok(WsMessage::Close(_)) => {
+                    bail!("微信扫码会话注册连接提前关闭");
+                }
+                Ok(_) => continue,
+                Err(error) => return Err(error).context("微信扫码会话注册读取失败"),
+            }
+        }
+        bail!("微信扫码会话注册未收到 Pong 响应")
+    };
+
+    tokio::time::timeout(Duration::from_secs(12), fut)
+        .await
+        .map_err(|_| anyhow!("微信扫码会话注册超时，请检查网络后重新获取二维码"))?
+        .context("微信扫码会话注册失败，请检查网络后重新获取二维码")?;
+
+    Ok(guid)
+}
+
 /// 微信扫码会话。
 #[derive(Debug)]
 pub struct WechatLogin {
     client: reqwest::Client,
     jar: CookieJar,
     uuid: String,
+    guid: String,
     oauth_code: Option<String>,
     oauth_callback_done: bool,
     oauth_callback_attempted: bool,
@@ -398,8 +449,9 @@ pub struct WechatLogin {
 }
 
 impl WechatLogin {
-    /// 第一步：创建会话并取二维码图片。
+    /// 第一步：预注册一次性 `guid` 会话并取二维码图片。
     pub async fn create() -> Result<(Self, QrCode)> {
+        let guid = register_wx_qr_session().await?;
         let client = client()?;
         let jar = CookieJar::new();
 
@@ -411,7 +463,7 @@ impl WechatLogin {
             ),
             ("response_type", "code"),
             ("scope", "snsapi_login,snsapi_runtime_pcsdk"),
-            ("state", "web"),
+            ("state", guid.as_str()),
             ("fast_login", "1"),
             ("self_redirect", "true"),
         ];
@@ -443,6 +495,7 @@ impl WechatLogin {
             client,
             jar,
             uuid,
+            guid,
             oauth_code: None,
             oauth_callback_done: false,
             oauth_callback_attempted: false,
@@ -459,7 +512,7 @@ impl WechatLogin {
 
     /// 第二步：轮询扫码状态。
     pub async fn poll(&mut self) -> Result<ScanState> {
-        if self.oauth_code.is_some() {
+        if self.oauth_code.is_some() || self.oauth_callback_done {
             return Ok(ScanState::Authorized);
         }
         let url = format!(
@@ -494,24 +547,46 @@ impl WechatLogin {
             return Ok(credentials.clone());
         }
         if !self.oauth_callback_done {
+            // OAuth code 是一次性的：已经尝试过或 guid 失效就不能重放。
+            if self.oauth_callback_attempted || self.guid.len() != 32 {
+                bail!("扫码授权会话已失效，请重新获取二维码");
+            }
             let code = self
                 .oauth_code
-                .clone()
+                .take()
                 .ok_or_else(|| anyhow!("尚未完成扫码授权"))?;
-            // OAuth code 是一次性的：已经尝试过就不能重放。
-            if self.oauth_callback_attempted {
-                bail!("扫码授权兑换未完成，请重新获取二维码");
-            }
             self.oauth_callback_attempted = true;
 
             let url = format!(
-                "{WX_CALLBACK_URL}?login_type=WX&code={}&state=web",
-                urlencoding::encode(&code)
+                "{WX_CALLBACK_URL}?login_type=WX&code={}&state={}",
+                urlencoding::encode(&code),
+                urlencoding::encode(&self.guid)
             );
-            let (status, _, _) = get_with_cookies(&self.client, &self.jar, &url).await?;
-            if !(200..400).contains(&status) {
-                bail!("微信授权回调失败（HTTP {status}）");
+            // 仅带当前会话的 guid cookie，且不自动跟随 302 跳转（避免凭据泄露到落地页）。
+            let callback_jar = CookieJar::new();
+            callback_jar.insert("guid".to_string(), self.guid.clone());
+            let mut request = self
+                .client
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, WX_YYB_UA)
+                .header(reqwest::header::REFERER, WX_QR_CONNECT_ORIGIN)
+                .header("Ual-Access-Guid", &self.guid);
+            if let Some(cookie) = callback_jar.header() {
+                request = request.header(reqwest::header::COOKIE, cookie);
             }
+            let response = request
+                .send()
+                .await
+                .context("微信授权兑换网络异常，请重新获取二维码")?;
+            callback_jar.absorb(response.headers());
+            let status = response.status().as_u16();
+            if !(200..400).contains(&status) {
+                bail!("微信授权兑换失败（HTTP {status}），请重新获取二维码并在微信内确认");
+            }
+            if callback_jar.get("openid").is_none() || callback_jar.get("accesstoken").is_none() {
+                bail!("微信授权兑换未返回凭据，请重新获取二维码并在微信内确认");
+            }
+            self.jar = callback_jar;
             self.oauth_callback_done = true;
         }
 

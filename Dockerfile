@@ -41,8 +41,10 @@ WORKDIR /app
 
 COPY --from=builder /usr/local/bin/qqfarm-daemon /usr/local/bin/qqfarm-daemon
 COPY --from=builder /build/crates/tsdk/assets/tsdk.wasm /app/tsdk.wasm
+COPY --from=builder /build/crates/tsdk/assets/tsdk-wx.wasm /app/tsdk-wx.wasm
 
 ENV QQFARM_TSDK_WASM=/app/tsdk.wasm
+ENV QQFARM_TSDK_WX_WASM=/app/tsdk-wx.wasm
 ENV QQFARM_DATA_DIR=/data
 ENV QQFARM_LISTEN=0.0.0.0:9527
 

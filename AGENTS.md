@@ -5,7 +5,7 @@
 
 ## 当前上游对齐基线（每次完成同步后务必更新）
 
-- last_synced_main: `49cf4391ca3a4a44754af70de83f220ca7832c90`（2026-12-01，`feat: configure fruit sale scope and improve ranch rotation (#57)`）
+- last_synced_main: `5fbb295415491c2f822a83febd1be4e7170f6d53`（2026-12-13，`v2.3.83`，`refactor: 优化农牧概览和好友调度，修复施肥、礼包与游历回执`）
 - 一键巡检命令：`bash rust/scripts/check-upstream-sync.sh`（自动以上述基线与 `main` 比对，即使 `main` 已被提前合并也能准确检出全部未同步改动）
 
 ---
@@ -58,9 +58,9 @@ bash rust/scripts/check-upstream-sync.sh
 
 | 优先级 | 上游 Node 变更路径 | 对应 Rust 目标路径 | 是否必须同步 |
 | --- | --- | --- | --- |
-| **P0（断连/踢线）** | `core/src/runtime/client-runtime-version.js`<br>`core/src/config/config.js` | `rust/crates/gateway/src/lib.rs`（`DEFAULT_CLIENT_VERSION`） | **必须**，缺或过旧会触发 `KickoutNotify reason=10` |
-| **P0（加密/反作弊）** | `core/src/utils/tsdk-runtime.js`（权威 `OFFICIAL_SHA256` 与宿主导入）<br>`core/src/services/ace-service.js` | `rust/crates/tsdk/assets/tsdk.wasm`<br>`rust/crates/tsdk/src/lib.rs`（`OFFICIAL_SHA256`）<br>`rust/crates/daemon/src/keepalive.rs` | **必须**，WASM 更新须同步二进制 + 校验和 + 宿主导入函数 |
-| **P0（登录/续期）** | `core/src/utils/qrlogin.js` / MMTLS 换码逻辑 | `rust/crates/login/src/{lib,mmtls}.rs`<br>`rust/crates/daemon/src/{login,store,manager}.rs` | **必须**，影响微信/QQ扫码与自动续期 |
+| **P0（断连/踢线）** | `core/src/gameConfig/GameClientReference.json`<br>`core/src/runtime/client-runtime-version.js` | `rust/crates/gateway/src/lib.rs`（`DEFAULT_CLIENT_VERSION`）<br>`rust/crates/api/src/farm.rs`（1.15+ 两段式 `PlayerLogin` + `PlayerSceneLogin`） | **必须**，缺或过旧会触发 `KickoutNotify reason=10` |
+| **P0（加密/反作弊）** | `core/src/utils/tsdk-runtime.js`（权威 `TSDK_BUILDS.{qq,wx}.sha256` 与宿主导入）<br>`core/src/utils/tsdk-wx.wasm`<br>`core/src/services/ace-service.js` | `rust/crates/tsdk/assets/{tsdk,tsdk-wx}.wasm`<br>`rust/crates/tsdk/src/lib.rs`（`OFFICIAL_SHA256` / `WX_OFFICIAL_SHA256`）<br>`rust/crates/daemon/src/keepalive.rs` | **必须**，QQ/微信双端 WASM 须成对同步二进制 + 校验和 + 版本号 |
+| **P0（登录/续期）** | `core/src/services/wx-login/{service,qr-registration}.js`<br>`core/src/utils/qrlogin.js` / MMTLS 换码逻辑 | `rust/crates/login/src/{lib,mmtls}.rs`<br>`rust/crates/daemon/src/{login,store,manager}.rs` | **必须**，影响微信/QQ扫码（含 `guid` 预注册）与自动续期 |
 | **P1（协议定义）** | `core/src/proto/*.proto`<br>`core/src/services/ranch-codec.js`（内联牧场 proto） | `rust/crates/proto/proto/*.proto`<br>`rust/crates/proto/proto/ranchpb.proto`<br>`rust/crates/proto/src/lib.rs` | **必须**，有新增/改动字段或 RPC 时同步 |
 | **P1（网关/推送）** | `core/src/utils/network.js`（WS URL、GateMessage、Notify） | `rust/crates/gateway/src/lib.rs`<br>`rust/crates/daemon/src/keepalive.rs` | **必须**，核对 URL 参数与推送解码 |
 | **P2（游戏接口与日常规则）** | `core/src/services/{farm*,mall,share,friend*,ranch*,email,dog-skill-gifts,activity,task,shop,qqvip}.js` | `rust/crates/api/src/*.rs`<br>`rust/crates/daemon/src/{dispatch,overview,routine,actions,tasks,mcp}.rs` | **按需同步**：接口签名/错误码/限购解析/任务条件有变则同步 |

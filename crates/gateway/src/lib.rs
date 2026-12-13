@@ -36,7 +36,7 @@ use qqfarm_tsdk::TsdkRuntime;
 pub const DEFAULT_SERVER_URL: &str = "wss://gate-obt.nqf.qq.com/prod/ws";
 
 /// 已验证的官方客户端版本。握手 Referer 会取它的主版本号。
-pub const DEFAULT_CLIENT_VERSION: &str = "1.17.0.4_20261117";
+pub const DEFAULT_CLIENT_VERSION: &str = "1.18.1.14_20261210";
 
 /// QQ 农场小程序 AppID。
 pub const FARM_APP_ID: &str = "1112386029";
@@ -390,6 +390,11 @@ impl Gateway {
     /// 已分配的客户端序号（下一个可用值）。
     pub fn next_seq(&self) -> i64 {
         self.next_seq.load(Ordering::Relaxed)
+    }
+
+    /// 取当前网关配置（平台、客户端版本等）。
+    pub fn config(&self) -> &GatewayConfig {
+        &self.config
     }
 
     /// 取 TSDK 运行时（用于 ACE 上报等）。

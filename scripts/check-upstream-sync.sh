@@ -46,7 +46,10 @@ fi
 
 echo
 echo "## 3. P0 检查：客户端版本号 (Node vs Rust)"
-NODE_VER="$(sed -n "s/.*VERIFIED_CLIENT_VERSION[[:space:]]*=[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" core/src/runtime/client-runtime-version.js | head -n 1 || true)"
+NODE_VER="$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' core/src/gameConfig/GameClientReference.json 2>/dev/null | head -n 1 || true)"
+if [[ -z "$NODE_VER" ]]; then
+  NODE_VER="$(sed -n "s/.*VERIFIED_CLIENT_VERSION[[:space:]]*=[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" core/src/runtime/client-runtime-version.js | head -n 1 || true)"
+fi
 RUST_VER="$(sed -n 's/.*DEFAULT_CLIENT_VERSION.*"\([^"]*\)".*/\1/p' rust/crates/gateway/src/lib.rs | head -n 1 || true)"
 echo "  Node : ${NODE_VER:-<未找到>}"
 echo "  Rust : ${RUST_VER:-<未找到>}"
@@ -57,17 +60,28 @@ else
 fi
 
 echo
-echo "## 4. P0 检查：TSDK WASM SHA-256 三方比对 (Node tsdk-runtime.js vs Rust)"
-NODE_CONST_SHA="$(sed -n "s/.*OFFICIAL_SHA256[[:space:]]*=[[:space:]]*['\"]\([0-9a-fA-F]*\)['\"].*/\1/p" core/src/utils/tsdk-runtime.js | head -n 1 || true)"
-RUST_WASM_SHA="$(shasum -a 256 rust/crates/tsdk/assets/tsdk.wasm | awk '{print $1}')"
-RUST_CONST_SHA="$(awk '/OFFICIAL_SHA256/{getline; gsub(/[^0-9a-fA-F]/, ""); print; exit}' rust/crates/tsdk/src/lib.rs)"
-echo "  Node 常量  : ${NODE_CONST_SHA:-<未找到>}"
-echo "  Rust WASM  : $RUST_WASM_SHA"
-echo "  Rust 常量  : $RUST_CONST_SHA"
-if [[ -n "$NODE_CONST_SHA" && "$NODE_CONST_SHA" == "$RUST_WASM_SHA" && "$RUST_WASM_SHA" == "$RUST_CONST_SHA" ]]; then
-  echo "  状态       : 三方一致 ✓"
+echo "## 4. P0 检查：TSDK WASM SHA-256 双端比对 (QQ + WeChat)"
+NODE_QQ_SHA="$(awk '/qq:/,/}/' core/src/utils/tsdk-runtime.js | sed -n "s/.*sha256:[[:space:]]*['\"]\([0-9a-fA-F]*\)['\"].*/\1/p" | head -n 1 || true)"
+NODE_WX_SHA="$(awk '/wx:/,/}/' core/src/utils/tsdk-runtime.js | sed -n "s/.*sha256:[[:space:]]*['\"]\([0-9a-fA-F]*\)['\"].*/\1/p" | head -n 1 || true)"
+RUST_QQ_WASM_SHA="$(shasum -a 256 rust/crates/tsdk/assets/tsdk.wasm | awk '{print $1}')"
+RUST_WX_WASM_SHA="$(shasum -a 256 rust/crates/tsdk/assets/tsdk-wx.wasm 2>/dev/null | awk '{print $1}' || true)"
+RUST_QQ_CONST_SHA="$(awk '/pub const OFFICIAL_SHA256/{getline; gsub(/[^0-9a-fA-F]/, ""); print; exit}' rust/crates/tsdk/src/lib.rs)"
+RUST_WX_CONST_SHA="$(awk '/pub const WX_OFFICIAL_SHA256/{getline; gsub(/[^0-9a-fA-F]/, ""); print; exit}' rust/crates/tsdk/src/lib.rs)"
+echo "  [QQ] Node  : ${NODE_QQ_SHA:-<未找到>}"
+echo "  [QQ] WASM  : $RUST_QQ_WASM_SHA"
+echo "  [QQ] Const : $RUST_QQ_CONST_SHA"
+if [[ -n "$NODE_QQ_SHA" && "$NODE_QQ_SHA" == "$RUST_QQ_WASM_SHA" && "$RUST_QQ_WASM_SHA" == "$RUST_QQ_CONST_SHA" ]]; then
+  echo "  [QQ] 状态  : 三方一致 ✓"
 else
-  echo "  状态       : 不一致！请核对 core/src/utils/tsdk-runtime.js 并更新 rust/crates/tsdk/"
+  echo "  [QQ] 状态  : 不一致！请核对 core/src/utils/tsdk-runtime.js 并更新 rust/crates/tsdk/"
+fi
+echo "  [WX] Node  : ${NODE_WX_SHA:-<未找到>}"
+echo "  [WX] WASM  : ${RUST_WX_WASM_SHA:-<未找到>}"
+echo "  [WX] Const : ${RUST_WX_CONST_SHA:-<未找到>}"
+if [[ -n "$NODE_WX_SHA" && "$NODE_WX_SHA" == "$RUST_WX_WASM_SHA" && "$RUST_WX_WASM_SHA" == "$RUST_WX_CONST_SHA" ]]; then
+  echo "  [WX] 状态  : 三方一致 ✓"
+else
+  echo "  [WX] 状态  : 不一致！请核对 core/src/utils/tsdk-wx.wasm 并更新 rust/crates/tsdk/"
 fi
 
 echo

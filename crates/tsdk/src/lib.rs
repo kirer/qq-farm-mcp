@@ -21,15 +21,25 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 use wasmtime::{Caller, Engine, Extern, Instance, Linker, Memory, Module, Store};
 
-/// 官方版本号，随 WASM 一起发布。
+/// 官方 QQ 端版本号，随 `tsdk.wasm` 一起发布。
 pub const OFFICIAL_VERSION: &str = "v3.9.0.1787057219";
 
-/// 官方 v3.9.0 WASM 的 SHA-256。
+/// 官方 QQ 端 v3.9.0 WASM 的 SHA-256。
 pub const OFFICIAL_SHA256: &str =
     "98cc5301cff10f5b87a014d0a4af92630e4a6e91292cc7de5eb86422275f0070";
 
+/// 官方微信端版本号，随 `tsdk-wx.wasm` 一起发布。
+pub const WX_OFFICIAL_VERSION: &str = "v3.9.0.1796372452";
+
+/// 官方微信端 v3.9.0 WASM 的 SHA-256。
+pub const WX_OFFICIAL_SHA256: &str =
+    "90bc7cad94e5e59c576d2eef0efeb582824ab696002c96f7f42164ddb2df7e64";
+
 /// QQ 农场小程序 AppID。
 pub const DEFAULT_APP_ID: &str = "1112386029";
+
+/// QQ 农场微信小游戏 AppID。
+pub const WX_APP_ID: &str = "wx5306c5978fdb76e4";
 
 /// 游戏 ID。
 pub const DEFAULT_GAME_ID: i32 = 3167;
@@ -37,8 +47,62 @@ pub const DEFAULT_GAME_ID: i32 = 3167;
 /// 默认 app key（官方客户端传字符串 "0"）。
 pub const DEFAULT_APP_KEY: &str = "0";
 
+/// TSDK 运行平台（QQ 与微信使用各自独立的 WASM 二进制与版本号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TsdkPlatform {
+    Qq,
+    Wx,
+}
+
+impl TsdkPlatform {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "wx" | "wechat" => Self::Wx,
+            _ => Self::Qq,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Qq => "qq",
+            Self::Wx => "wx",
+        }
+    }
+
+    pub fn version(self) -> &'static str {
+        match self {
+            Self::Qq => OFFICIAL_VERSION,
+            Self::Wx => WX_OFFICIAL_VERSION,
+        }
+    }
+
+    pub fn sha256(self) -> &'static str {
+        match self {
+            Self::Qq => OFFICIAL_SHA256,
+            Self::Wx => WX_OFFICIAL_SHA256,
+        }
+    }
+
+    pub fn default_app_id(self) -> &'static str {
+        match self {
+            Self::Qq => DEFAULT_APP_ID,
+            Self::Wx => WX_APP_ID,
+        }
+    }
+
+    pub fn wasm_filename(self) -> &'static str {
+        match self {
+            Self::Qq => "tsdk.wasm",
+            Self::Wx => "tsdk-wx.wasm",
+        }
+    }
+}
+
 /// mergewasm data section 的解密密钥。
 const MERGED_DATA_KEY: i32 = 1_871_261_153;
+
+/// 微信端 mergewasm 元数据段：(指针, 长度)；先解密此段再调 `decrypt_all_data`。
+const WX_MERGED_DATA_METADATA: (i32, i32) = (67_371_008, 404);
 
 /// 需要在构造前解密的 data section 片段：(指针, 长度)。
 const MERGED_DATA_SEGMENTS: &[(i32, i32)] = &[
@@ -93,6 +157,7 @@ mod exports {
     pub const DETECT_SPEED_HACK: &str = "fa";
     pub const WASM_CALL_CTORS: &str = "__wasm_call_ctors";
     pub const DECRYPT_STRINGS: &str = "__mergewasm_shared____wasm_decrypt_strings";
+    pub const DECRYPT_ALL_DATA: &str = "decrypt_all_data";
 }
 
 /// 设备信息，供 WASM 采集指纹。
@@ -140,6 +205,8 @@ impl DeviceInfo {
 /// 宿主状态：WASM 导入函数回调时需要读写的所有上下文。
 struct HostState {
     data_dir: PathBuf,
+    platform: TsdkPlatform,
+    version: String,
     app_id: String,
     game_id: i32,
     app_key: String,
@@ -269,6 +336,31 @@ fn write_c_string(
     )
 }
 
+/// 写入诊断调用栈：当栈文本超过容量时按 UTF-8 字符边界安全截断，返回含结尾 `0` 的字节数。
+fn write_diagnostic_stack(
+    caller: &mut Caller<'_, HostState>,
+    stack: &str,
+    ptr: i32,
+    capacity: usize,
+) -> i32 {
+    if ptr == 0 || capacity == 0 {
+        return 0;
+    }
+    let max_bytes = capacity - 1;
+    let mut end = stack.len().min(max_bytes);
+    while end > 0 && !stack.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &stack.as_bytes()[..end];
+    if !write_bytes(caller, ptr, slice, capacity) {
+        return 0;
+    }
+    if !write_bytes(caller, ptr + end as i32, &[0], capacity - end) {
+        return 0;
+    }
+    (end + 1) as i32
+}
+
 /// TSDK 运行时封装。
 pub struct TsdkRuntime {
     store: Store<HostState>,
@@ -294,10 +386,21 @@ impl TsdkRuntime {
         Self::with_options(wasm_path, data_dir, DeviceInfo::default(), DEFAULT_APP_KEY)
     }
 
-    /// 带设备信息与 app key 创建。
+    /// 带设备信息与 app key 创建（默认 QQ 平台构建）。
     pub fn with_options(
         wasm_path: impl AsRef<Path>,
         data_dir: impl AsRef<Path>,
+        device: DeviceInfo,
+        app_key: &str,
+    ) -> Result<Self> {
+        Self::with_platform(wasm_path, data_dir, TsdkPlatform::Qq, device, app_key)
+    }
+
+    /// 按指定平台（QQ 或微信）创建运行时，校验对应平台 SHA-256 并使用匹配的 AppID、版本号与段解密方式。
+    pub fn with_platform(
+        wasm_path: impl AsRef<Path>,
+        data_dir: impl AsRef<Path>,
+        platform: TsdkPlatform,
         device: DeviceInfo,
         app_key: &str,
     ) -> Result<Self> {
@@ -305,10 +408,12 @@ impl TsdkRuntime {
         let wasm = std::fs::read(wasm_path)
             .with_context(|| format!("读取 TSDK WASM 失败: {}", wasm_path.display()))?;
 
+        let expected_sha = platform.sha256();
         let digest = hex::encode(Sha256::digest(&wasm));
-        if digest != OFFICIAL_SHA256 {
+        if digest != expected_sha {
             bail!(
-                "TSDK WASM 校验和不匹配：期望 {OFFICIAL_SHA256}，实际 {digest}（文件 {}）",
+                "TSDK WASM ({}) 校验和不匹配：期望 {expected_sha}，实际 {digest}（文件 {}）",
+                platform.as_str(),
                 wasm_path.display()
             );
         }
@@ -323,7 +428,9 @@ impl TsdkRuntime {
         let server_time_offset_ms = Arc::new(AtomicI64::new(0));
         let state = HostState {
             data_dir: data_dir.clone(),
-            app_id: DEFAULT_APP_ID.to_string(),
+            platform,
+            version: platform.version().to_string(),
+            app_id: platform.default_app_id().to_string(),
             game_id: DEFAULT_GAME_ID,
             app_key: app_key.to_string(),
             device,
@@ -364,13 +471,33 @@ impl TsdkRuntime {
             .get_typed_func::<(i32, i32, i32), ()>(&mut self.store, exports::DECRYPT_STRINGS)
             .context("TSDK 缺少 mergewasm data 解密导出")?;
 
-        for &(ptr, len) in MERGED_DATA_SEGMENTS {
-            let start = usize::try_from(ptr)?;
-            let end = start + usize::try_from(len)?;
-            if end > memory.data_size(&self.store) {
-                bail!("TSDK data section 片段越界: ptr={ptr}, len={len}");
+        let platform = self.store.data().platform;
+        match platform {
+            TsdkPlatform::Wx => {
+                // 微信构建先解密元数据段，再调用二进制导出的 decrypt_all_data 整体解密其余数据段。
+                let (ptr, len) = WX_MERGED_DATA_METADATA;
+                let start = usize::try_from(ptr)?;
+                let end = start + usize::try_from(len)?;
+                if end > memory.data_size(&self.store) {
+                    bail!("TSDK(wx) 元数据段越界: ptr={ptr}, len={len}");
+                }
+                decrypt_strings.call(&mut self.store, (ptr, len, MERGED_DATA_KEY))?;
+                let decrypt_all = self
+                    .instance
+                    .get_typed_func::<(), ()>(&mut self.store, exports::DECRYPT_ALL_DATA)
+                    .context("TSDK(wx) 缺少 decrypt_all_data 导出")?;
+                decrypt_all.call(&mut self.store, ())?;
             }
-            decrypt_strings.call(&mut self.store, (ptr, len, MERGED_DATA_KEY))?;
+            TsdkPlatform::Qq => {
+                for &(ptr, len) in MERGED_DATA_SEGMENTS {
+                    let start = usize::try_from(ptr)?;
+                    let end = start + usize::try_from(len)?;
+                    if end > memory.data_size(&self.store) {
+                        bail!("TSDK data section 片段越界: ptr={ptr}, len={len}");
+                    }
+                    decrypt_strings.call(&mut self.store, (ptr, len, MERGED_DATA_KEY))?;
+                }
+            }
         }
 
         if let Ok(ctors) = self
@@ -393,7 +520,12 @@ impl TsdkRuntime {
         result?;
 
         self.ready = true;
-        info!(target: "tsdk", "TSDK 运行时初始化完成（{OFFICIAL_VERSION}）");
+        info!(
+            target: "tsdk",
+            "TSDK 运行时初始化完成（{} / {}）",
+            platform.version(),
+            platform.as_str()
+        );
         Ok(())
     }
 
@@ -825,27 +957,23 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
         },
     )?;
 
-    // c: 抓取调用栈。Rust 侧没有 JS 栈，返回占位文本。
+    // c: 抓取调用栈。超出缓冲时按 UTF-8 字符边界安全截断，避免深层/中文目录初始化中断。
     linker.func_wrap(
         "a",
         "c",
         |mut caller: Caller<'_, HostState>, ptr: i32, capacity: i32| -> i32 {
             let stack = std::backtrace::Backtrace::force_capture().to_string();
-            let written = write_c_string(&mut caller, &stack, ptr, capacity.max(0) as usize);
-            if written {
-                stack.len() as i32 + 1
-            } else {
-                0
-            }
+            write_diagnostic_stack(&mut caller, &stack, ptr, capacity.max(0) as usize)
         },
     )?;
 
-    // d: 提供官方版本号。
+    // d: 提供当前平台对应的官方版本号。
     linker.func_wrap(
         "a",
         "d",
         |mut caller: Caller<'_, HostState>, ptr: i32, capacity: i32| -> i32 {
-            if write_c_string(&mut caller, OFFICIAL_VERSION, ptr, capacity.max(0) as usize) {
+            let version = caller.data().version.clone();
+            if write_c_string(&mut caller, &version, ptr, capacity.max(0) as usize) {
                 ptr
             } else {
                 0
@@ -1006,12 +1134,13 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
         },
     )?;
 
-    // n: 默认 AppID。
+    // n: 默认 AppID（与当前平台 app_id 保持一致）。
     linker.func_wrap(
         "a",
         "n",
         |mut caller: Caller<'_, HostState>, ptr: i32, capacity: i32| -> i32 {
-            if write_c_string(&mut caller, DEFAULT_APP_ID, ptr, capacity.max(0) as usize) {
+            let value = caller.data().app_id.clone();
+            if write_c_string(&mut caller, &value, ptr, capacity.max(0) as usize) {
                 ptr
             } else {
                 0
@@ -1284,6 +1413,31 @@ mod tests {
         let encrypted = runtime.encrypt(plain).expect("加密失败");
         assert_ne!(&encrypted[..], &plain[..], "加密结果不应与明文相同");
         let decrypted = runtime.decrypt(&encrypted).expect("解密失败");
+        assert_eq!(&decrypted[..], &plain[..], "解密后应还原明文");
+    }
+
+    #[test]
+    fn wx_runtime_encrypt_roundtrip() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("crates/tsdk/assets/tsdk-wx.wasm");
+        if !path.exists() {
+            eprintln!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = TsdkRuntime::with_platform(
+            &path,
+            dir.path(),
+            TsdkPlatform::Wx,
+            DeviceInfo::default(),
+            DEFAULT_APP_KEY,
+        )
+        .expect("初始化微信 TSDK 失败");
+        let plain = b"hello wx qq farm 1.18";
+        let encrypted = runtime.encrypt(plain).expect("微信 TSDK 加密失败");
+        assert_ne!(&encrypted[..], &plain[..], "加密结果不应与明文相同");
+        let decrypted = runtime.decrypt(&encrypted).expect("微信 TSDK 解密失败");
         assert_eq!(&decrypted[..], &plain[..], "解密后应还原明文");
     }
 }

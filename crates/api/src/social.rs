@@ -18,6 +18,7 @@ pub async fn get_all_friends(client: &GameClient) -> Result<friendpb::GetAllRepl
 pub async fn get_game_friends(client: &GameClient, gids: &[i64]) -> Result<friendpb::GetAllReply> {
     let request = friendpb::GetGameFriendsRequest {
         gids: gids.to_vec(),
+        global_scene_id: 0,
     };
     client
         .call(service::FRIEND, "GetGameFriends", &request)
@@ -58,6 +59,7 @@ pub async fn sync_all_friends(
 ) -> Result<friendpb::SyncAllReply> {
     let request = friendpb::SyncAllRequest {
         open_ids: open_ids.to_vec(),
+        global_scene_id: 0,
     };
     client.call(service::FRIEND, "SyncAll", &request).await
 }

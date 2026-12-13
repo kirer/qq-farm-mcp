@@ -3,37 +3,89 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use qqfarm_proto::gamepb::{itempb, plantpb, userpb};
+use qqfarm_proto::gamepb::{globalscenepb, itempb, plantpb, userpb};
 use qqfarm_proto::{corepb, service};
 
 use crate::{DeviceProfile, GameClient, UserState};
 
 // ==================== 用户 ====================
 
-/// 登录。成功后会话状态被填充。
+/// 客户端 1.15 起把登录拆成 `PlayerLogin` + `PlayerSceneLogin(1)` 两段；
+/// 1.18 客户端继续发旧版 `Login` 会被网关按过期客户端踢下线（code=10）。
+fn uses_player_scene_login(client_version: &str) -> bool {
+    let mut parts = client_version.trim().split('.');
+    let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    major > 1 || (major == 1 && minor >= 15)
+}
+
+/// 登录（1.15+ 自动采用 `PlayerLogin` + `PlayerSceneLogin(1)` 两段式登录）。成功后会话状态被填充。
 pub async fn login(client: &GameClient) -> Result<UserState> {
     let device = client.device();
-    let request = userpb::LoginRequest {
-        sharer_id: 0,
-        sharer_open_id: String::new(),
-        device_info: Some(to_device_info(device)),
-        share_cfg_id: 0,
-        scene_id: "1256".to_string(),
-        report_data: Some(userpb::ReportData {
-            callback: String::new(),
-            cd_extend_info: String::new(),
-            click_id: String::new(),
-            clue_token: String::new(),
-            minigame_channel: "other".to_string(),
-            minigame_platid: 2,
-            req_id: String::new(),
-            trackid: String::new(),
-        }),
+    let gw_cfg = client.gateway().config();
+    let is_wechat = matches!(
+        gw_cfg.platform.trim().to_ascii_lowercase().as_str(),
+        "wx" | "wechat"
+    );
+    let modern = uses_player_scene_login(&device.client_version);
+
+    let basic = if modern {
+        let request = userpb::PlayerLoginRequest {
+            sharer_id: 0,
+            sharer_open_id: String::new(),
+            device_info: Some(to_device_info(device)),
+            share_cfg_id: 0,
+            // 微信独立 Code 不提供入口场景；QQ 保留原入口场景值。
+            scene_id: if is_wechat {
+                String::new()
+            } else {
+                "1234567".to_string()
+            },
+            report_data: Some(userpb::ReportData {
+                callback: String::new(),
+                cd_extend_info: String::new(),
+                click_id: String::new(),
+                clue_token: String::new(),
+                minigame_channel: if is_wechat { "other" } else { "other-qq" }.to_string(),
+                minigame_platid: 2,
+                req_id: String::new(),
+                trackid: String::new(),
+            }),
+            share_key: String::new(),
+            experiment_keys: Vec::new(),
+            ark_biz_type: 0,
+            ark_biz_param: Default::default(),
+            game_scene_id: 1,
+        };
+        let reply: userpb::PlayerLoginReply =
+            client.call(service::USER, "PlayerLogin", &request).await?;
+        reply
+            .basic
+            .ok_or_else(|| anyhow::anyhow!("PlayerLogin 响应缺少 basic 信息"))?
+    } else {
+        let request = userpb::LoginRequest {
+            sharer_id: 0,
+            sharer_open_id: String::new(),
+            device_info: Some(to_device_info(device)),
+            share_cfg_id: 0,
+            scene_id: "1256".to_string(),
+            report_data: Some(userpb::ReportData {
+                callback: String::new(),
+                cd_extend_info: String::new(),
+                click_id: String::new(),
+                clue_token: String::new(),
+                minigame_channel: "other".to_string(),
+                minigame_platid: 2,
+                req_id: String::new(),
+                trackid: String::new(),
+            }),
+        };
+        let reply: userpb::LoginReply = client.call(service::USER, "Login", &request).await?;
+        reply
+            .basic
+            .ok_or_else(|| anyhow::anyhow!("登录响应缺少 basic 信息"))?
     };
-    let reply: userpb::LoginReply = client.call(service::USER, "Login", &request).await?;
-    let basic = reply
-        .basic
-        .ok_or_else(|| anyhow::anyhow!("登录响应缺少 basic 信息"))?;
+
     let state = UserState {
         gid: basic.gid,
         name: basic.name.clone(),
@@ -52,6 +104,25 @@ pub async fn login(client: &GameClient) -> Result<UserState> {
             client.gateway().set_next_auth_token(init_info);
         }
     }
+
+    // 第二阶段：两段式登录必须先把农场场景(1)登录完成，后续业务请求才能下发。
+    if modern {
+        let scene_req = globalscenepb::PlayerSceneLoginRequest {
+            global_scene_id: 1,
+            experiment_keys: Vec::new(),
+        };
+        let scene_reply: globalscenepb::PlayerSceneLoginReply = client
+            .call(service::GLOBAL_SCENE, "PlayerSceneLogin", &scene_req)
+            .await?;
+        if scene_reply.global_scene_id != 1 {
+            tracing::warn!(
+                target: "api",
+                "农场场景登录返回异常 global_scene_id={}",
+                scene_reply.global_scene_id
+            );
+        }
+    }
+
     Ok(state)
 }
 

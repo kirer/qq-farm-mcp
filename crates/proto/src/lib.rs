@@ -24,13 +24,6 @@ pub mod gamepb {
 
     pub mod activitypb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.activitypb.rs"));
-
-        pub mod sweetpotato {
-            include!(concat!(
-                env!("OUT_DIR"),
-                "/gamepb.activitypb.sweetpotato.rs"
-            ));
-        }
     }
 
     pub mod bulletinboardpb {
@@ -51,6 +44,10 @@ pub mod gamepb {
 
     pub mod friendpb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.friendpb.rs"));
+    }
+
+    pub mod globalscenepb {
+        include!(concat!(env!("OUT_DIR"), "/gamepb.globalscenepb.rs"));
     }
 
     pub mod illustratedpb {

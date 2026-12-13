@@ -66,6 +66,26 @@ impl Manager {
         &self.data_dir
     }
 
+    /// 按平台定位对应的 TSDK WASM 文件（微信端优先读取 `QQFARM_TSDK_WX_WASM` 或同目录 `tsdk-wx.wasm`）。
+    fn resolve_wasm_path(&self, platform: qqfarm_tsdk::TsdkPlatform) -> PathBuf {
+        if platform == qqfarm_tsdk::TsdkPlatform::Qq {
+            return self.tsdk_path.clone();
+        }
+        if let Ok(value) = std::env::var("QQFARM_TSDK_WX_WASM") {
+            let path = PathBuf::from(value);
+            if path.exists() {
+                return path;
+            }
+        }
+        if let Some(parent) = self.tsdk_path.parent() {
+            let sibling = parent.join(platform.wasm_filename());
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+        PathBuf::from("crates/tsdk/assets").join(platform.wasm_filename())
+    }
+
     fn reap_closed_sessions(&self) {
         let closed_ids: Vec<String> = self
             .sessions
@@ -290,11 +310,18 @@ impl Manager {
             }
         };
 
-        // 2. TSDK 运行时（每个账号独立数据目录，避免互相干扰）
+        // 2. TSDK 运行时（每个账号独立数据目录，按 QQ / 微信平台加载对应的独立 WASM 构建）
+        let tsdk_platform = if is_qq {
+            qqfarm_tsdk::TsdkPlatform::Qq
+        } else {
+            qqfarm_tsdk::TsdkPlatform::Wx
+        };
+        let wasm_path = self.resolve_wasm_path(tsdk_platform);
         let tsdk_dir = self.data_dir.join("tsdk").join(sanitize(&account_id));
-        let tsdk = TsdkRuntime::with_options(
-            &self.tsdk_path,
+        let tsdk = TsdkRuntime::with_platform(
+            &wasm_path,
             &tsdk_dir,
+            tsdk_platform,
             qqfarm_tsdk::DeviceInfo::default(),
             qqfarm_tsdk::DEFAULT_APP_KEY,
         )
