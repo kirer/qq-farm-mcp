@@ -17,8 +17,8 @@ mod mcp;
 mod overview;
 mod routine;
 mod store;
-mod tasks;
 mod throttle;
+mod workflow;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::manager::Manager;
-use crate::tasks::{Scheduler, TaskConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -45,7 +44,11 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
 
-    info!(target: "daemon", "QQ 农场常驻服务启动");
+    info!(
+        target: "daemon",
+        "QQ 农场常驻服务启动 v{}",
+        env!("CARGO_PKG_VERSION")
+    );
     info!(target: "daemon", "TSDK: {}", tsdk_path.display());
     info!(target: "daemon", "数据目录: {}", data_dir.display());
 
@@ -61,12 +64,7 @@ async fn main() -> Result<()> {
 
     let manager = Arc::new(Manager::new(tsdk_path, data_dir.clone()));
     let daily_tracker = Arc::new(throttle::DailyTracker::new());
-    let config = TaskConfig::load(&data_dir)?;
-    let scheduler = Arc::new(Scheduler::new(
-        manager.clone(),
-        daily_tracker.clone(),
-        config,
-    ));
+    let workflows = Arc::new(workflow::WorkflowEngine::load(&data_dir)?);
 
     // 后台并发恢复已保存账号，不阻塞 HTTP 控制端口监听（/health 与 /mcp 秒级就绪）
     let restore_manager = manager.clone();
@@ -84,20 +82,20 @@ async fn main() -> Result<()> {
         }
     });
 
-    // 启动断线自动重连守护与定时任务
-    let watchdog_handle = manager.clone().spawn_reconnect_watchdog();
-    let scheduler_handle = scheduler.clone().spawn();
-
     // 启动控制接口，并监听 SIGINT/SIGTERM 以便 Docker 重建时毫秒级优雅退出（免等 10 秒超时）
     let listen = std::env::var("QQFARM_LISTEN").unwrap_or_else(|_| "127.0.0.1:9527".to_string());
     let shutdown_manager = manager.clone();
     let state = Arc::new(api::ApiState {
-        manager,
-        scheduler,
+        manager: manager.clone(),
+        workflows: workflows.clone(),
         login: Arc::new(login::LoginFlow::new()),
         daily_tracker,
         token,
     });
+
+    // 启动断线自动重连守护与统一工作流引擎（含内置日常巡检和用户自定义流程）
+    let watchdog_handle = manager.spawn_reconnect_watchdog();
+    let workflow_handle = workflows.spawn(state.clone());
 
     info!(target: "daemon", "常驻服务就绪");
     tokio::select! {
@@ -105,7 +103,7 @@ async fn main() -> Result<()> {
         _ = shutdown_signal() => {
             info!(target: "daemon", "收到退出信号，正在优雅关闭...");
             watchdog_handle.abort();
-            scheduler_handle.abort();
+            workflow_handle.abort();
             shutdown_manager.disconnect_all();
             Ok(())
         }

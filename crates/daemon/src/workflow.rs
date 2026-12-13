@@ -1,0 +1,2590 @@
+//! 动态后台工作流引擎
+//!
+//! 让用户与 Agent 对话商定任意农牧自动化流程后，动态写入 `/data/workflows.json`，
+//! 由常驻服务脱离 Agent 独立按计划执行（0 Token、跨重启持久化、单账号自动节流），
+//! 并将每次执行的摘要、告警与分步结果持久化到 `/data/workflow_logs.jsonl`。
+
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tracing::{info, warn};
+
+use qqfarm_api::{farm, social};
+
+use crate::actions::{self, FarmPlantStrategy, RanchStockStrategy};
+use crate::api::ApiState;
+use crate::catalog;
+use crate::routine::{
+    self, DailyClaimOptions, FarmMaintainOptions, FriendBatchMode, FriendBatchRequest,
+    RanchMaintainOptions, RoutineOptions,
+};
+use crate::store::now_secs;
+
+const WORKFLOWS_FILE: &str = "workflows.json";
+const WORKFLOW_LOGS_FILE: &str = "workflow_logs.jsonl";
+const MAX_LOG_ENTRIES: usize = 500;
+const LOG_TRIM_THRESHOLD: usize = 600;
+const MAX_WORKFLOWS: usize = 64;
+const MAX_STEPS_PER_WORKFLOW: usize = 32;
+const MIN_INTERVAL_SECS: u64 = 60;
+const MAX_DELAY_SECS: u64 = 60;
+const MAX_STAGGER_SECS: u64 = 300;
+const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
+
+// ==================== 北京时间与 Cron 调度 ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BeijingDateTime {
+    year: i32,
+    month: u32,  // 1..=12
+    day: u32,    // 1..=31
+    hour: u32,   // 0..=23
+    minute: u32, // 0..=59
+    second: u32, // 0..=59
+    /// 星期：1=周一 .. 7=周日。
+    weekday: u8,
+}
+
+fn beijing_datetime(unix_secs: i64) -> BeijingDateTime {
+    let secs = unix_secs + BEIJING_OFFSET_SECS;
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400) as u32;
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+
+    // 1970-01-01 为周四 (4)
+    let weekday = ((days + 3).rem_euclid(7) + 1) as u8;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = (y + if month <= 2 { 1 } else { 0 }) as i32;
+
+    BeijingDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        weekday,
+    }
+}
+
+fn beijing_to_unix(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let y = i64::from(if month <= 2 { year - 1 } else { year });
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let unix = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+        - BEIJING_OFFSET_SECS;
+    // 回算校验日期是否合法（如 2 月 30 日会回算错位）
+    let check = beijing_datetime(unix);
+    if check.year != year || check.month != month || check.day != day {
+        return None;
+    }
+    Some(unix)
+}
+
+pub fn format_beijing_full(unix_secs: i64) -> String {
+    let dt = beijing_datetime(unix_secs);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+fn parse_hhmm(raw: &str) -> Result<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed
+        .split_once(':')
+        .ok_or_else(|| anyhow!("时间格式应为 HH:MM（北京时间），实际为「{raw}」"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| anyhow!("无效小时「{h_str}」"))?;
+    let m: u32 = m_str
+        .parse()
+        .map_err(|_| anyhow!("无效分钟「{m_str}」"))?;
+    if h > 23 || m > 59 {
+        bail!("时间超出范围（00:00~23:59）：「{raw}」");
+    }
+    Ok((h, m))
+}
+
+/// 解析北京时间 `YYYY-MM-DD HH:MM` 或 `YYYY-MM-DD HH:MM:SS`（也兼容 `T` 分隔）。
+fn parse_beijing_datetime(raw: &str) -> Result<i64> {
+    let normalized = raw.trim().replace('T', " ");
+    let (date_part, time_part) = normalized
+        .split_once(' ')
+        .ok_or_else(|| anyhow!("一次性时间格式应为 YYYY-MM-DD HH:MM（北京时间），实际为「{raw}」"))?;
+    let d: Vec<&str> = date_part.split('-').collect();
+    if d.len() != 3 {
+        bail!("无效日期部分「{date_part}」");
+    }
+    let year: i32 = d[0].parse().map_err(|_| anyhow!("无效年份「{}」", d[0]))?;
+    let month: u32 = d[1].parse().map_err(|_| anyhow!("无效月份「{}」", d[1]))?;
+    let day: u32 = d[2].parse().map_err(|_| anyhow!("无效日期「{}」", d[2]))?;
+
+    let t: Vec<&str> = time_part.trim().split(':').collect();
+    if t.len() < 2 || t.len() > 3 {
+        bail!("无效时间部分「{time_part}」");
+    }
+    let hour: u32 = t[0].parse().map_err(|_| anyhow!("无效小时"))?;
+    let minute: u32 = t[1].parse().map_err(|_| anyhow!("无效分钟"))?;
+    let second: u32 = if t.len() == 3 {
+        t[2].parse().map_err(|_| anyhow!("无效秒"))?
+    } else {
+        0
+    };
+
+    beijing_to_unix(year, month, day, hour, minute, second)
+        .ok_or_else(|| anyhow!("日期时间不存在或越界：「{raw}」"))
+}
+
+/// 轻量 5 段 Cron 解析器（按北京时间：分 时 日 月 星期，星期 0/7 均表示周日）。
+#[derive(Debug, Clone)]
+struct CronSchedule {
+    minutes: Vec<bool>,  // len 60
+    hours: Vec<bool>,    // len 24
+    days: Vec<bool>,     // len 32 (1..=31)
+    months: Vec<bool>,   // len 13 (1..=12)
+    weekdays: Vec<bool>, // len 8 (1=Mon..=7=Sun)
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+impl CronSchedule {
+    fn parse(expr: &str) -> Result<Self> {
+        let parts: Vec<&str> = expr.split_whitespace().collect();
+        if parts.len() != 5 {
+            bail!("Cron 表达式必须是 5 段（分 时 日 月 星期），实际 {} 段：「{expr}」", parts.len());
+        }
+        let minutes = parse_cron_field(parts[0], 0, 59, false)?;
+        let hours = parse_cron_field(parts[1], 0, 23, false)?;
+        let days = parse_cron_field(parts[2], 1, 31, false)?;
+        let months = parse_cron_field(parts[3], 1, 12, false)?;
+        let weekdays = parse_cron_field(parts[4], 1, 7, true)?;
+
+        Ok(Self {
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            dom_wildcard: parts[2] == "*",
+            dow_wildcard: parts[4] == "*",
+        })
+    }
+
+    fn matches(&self, dt: BeijingDateTime) -> bool {
+        if !self.minutes[dt.minute as usize]
+            || !self.hours[dt.hour as usize]
+            || !self.months[dt.month as usize]
+        {
+            return false;
+        }
+        let dom_match = self.days[dt.day as usize];
+        let dow_match = self.weekdays[dt.weekday as usize];
+        match (self.dom_wildcard, self.dow_wildcard) {
+            (true, true) => true,
+            (true, false) => dow_match,
+            (false, true) => dom_match,
+            // 标准 Vixie cron：日与星期均非 `*` 时取并集
+            (false, false) => dom_match || dow_match,
+        }
+    }
+
+    /// 查找严格大于 `after_unix` 的下一个整分触发时间（最多前瞻 366 天）。
+    fn next_after(&self, after_unix: i64) -> Option<i64> {
+        let start = ((after_unix / 60) + 1) * 60;
+        let max_minutes = 366 * 24 * 60;
+        for step in 0..max_minutes {
+            let ts = start + step * 60;
+            let dt = beijing_datetime(ts);
+            if self.matches(dt) {
+                return Some(ts);
+            }
+        }
+        None
+    }
+}
+
+fn parse_cron_field(field: &str, min: usize, max: usize, is_dow: bool) -> Result<Vec<bool>> {
+    let mut table = vec![false; max + 1];
+    let norm = |v: usize| -> Result<usize> {
+        if is_dow && v == 0 {
+            return Ok(7);
+        }
+        if v < min || v > max {
+            bail!("Cron 字段值 {v} 超出 [{min}, {max}]");
+        }
+        Ok(v)
+    };
+
+    for segment in field.split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            bail!("Cron 字段包含空项：「{field}」");
+        }
+        let (range_part, step) = match seg.split_once('/') {
+            Some((r, s)) => {
+                let step: usize = s
+                    .parse()
+                    .map_err(|_| anyhow!("无效 Cron 步长「{s}」"))?;
+                if step == 0 {
+                    bail!("Cron 步长不能为 0");
+                }
+                (r, step)
+            }
+            None => (seg, 1),
+        };
+
+        if range_part == "*" {
+            let mut v = min;
+            while v <= max {
+                table[v] = true;
+                v += step;
+            }
+        } else if let Some((a_str, b_str)) = range_part.split_once('-') {
+            let a_raw: usize = a_str
+                .parse()
+                .map_err(|_| anyhow!("无效 Cron 起点「{a_str}」"))?;
+            let b_raw: usize = b_str
+                .parse()
+                .map_err(|_| anyhow!("无效 Cron 终点「{b_str}」"))?;
+            let a = norm(a_raw)?;
+            let b = norm(b_raw)?;
+            if a > b {
+                bail!("Cron 范围起点大于终点：{a_str}-{b_str}");
+            }
+            let mut v = a;
+            while v <= b {
+                table[v] = true;
+                v += step;
+            }
+        } else {
+            let v_raw: usize = range_part
+                .parse()
+                .map_err(|_| anyhow!("无效 Cron 数值「{range_part}」"))?;
+            let v = norm(v_raw)?;
+            table[v] = true;
+        }
+    }
+
+    if !table.iter().any(|&b| b) {
+        bail!("Cron 字段「{field}」未匹配任何值");
+    }
+    Ok(table)
+}
+
+// ==================== 工作流数据结构 ====================
+
+/// 触发器定义（所有时间均为北京时间 `Asia/Shanghai`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkflowTrigger {
+    /// 固定间隔（秒，最小 60）。
+    Interval { seconds: u64 },
+    /// 每日定点（北京时间 `HH:MM`；可选 `days` 限定星期 1=周一..7=周日，留空为每天）。
+    Daily {
+        time: String,
+        #[serde(default)]
+        days: Vec<u8>,
+    },
+    /// 标准 5 段北京时间 Cron（分 时 日 月 星期）。
+    Cron { expr: String },
+    /// 一次性北京时间定时（`YYYY-MM-DD HH:MM`，执行一次后自动关闭）。
+    Once { at: String },
+}
+
+impl WorkflowTrigger {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Interval { seconds } => {
+                if *seconds < MIN_INTERVAL_SECS {
+                    bail!("interval.seconds 最小为 {MIN_INTERVAL_SECS} 秒（当前 {seconds}）");
+                }
+                Ok(())
+            }
+            Self::Daily { time, days } => {
+                parse_hhmm(time)?;
+                for &d in days {
+                    if !(1..=7).contains(&d) {
+                        bail!("daily.days 只允许 1(周一)~7(周日)，实际包含 {d}");
+                    }
+                }
+                Ok(())
+            }
+            Self::Cron { expr } => {
+                CronSchedule::parse(expr)?;
+                Ok(())
+            }
+            Self::Once { at } => {
+                parse_beijing_datetime(at)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 计算下一次应执行的时间戳（Unix 秒）。
+    pub fn next_run_after(&self, now: i64, last_run_at: Option<i64>) -> Option<i64> {
+        match self {
+            Self::Interval { seconds } => {
+                let sec = *seconds as i64;
+                match last_run_at {
+                    Some(prev) => Some(prev + sec),
+                    None => Some(now + sec),
+                }
+            }
+            Self::Daily { time, days } => {
+                let (h, m) = parse_hhmm(time).ok()?;
+                let anchor = last_run_at.unwrap_or(now - 1);
+                let dt = beijing_datetime(anchor);
+                // 扫描今天起未来 8 天
+                for offset_days in 0..=8 {
+                    let day_probe = beijing_datetime(anchor + offset_days * 86_400);
+                    let Some(candidate) =
+                        beijing_to_unix(day_probe.year, day_probe.month, day_probe.day, h, m, 0)
+                    else {
+                        continue;
+                    };
+                    if candidate <= anchor {
+                        continue;
+                    }
+                    let c_dt = beijing_datetime(candidate);
+                    let _ = dt;
+                    if days.is_empty() || days.contains(&c_dt.weekday) {
+                        return Some(candidate);
+                    }
+                }
+                None
+            }
+            Self::Cron { expr } => {
+                let cron = CronSchedule::parse(expr).ok()?;
+                let anchor = last_run_at.unwrap_or(now - 1);
+                cron.next_after(anchor)
+            }
+            Self::Once { at } => {
+                let target = parse_beijing_datetime(at).ok()?;
+                if last_run_at.is_some() {
+                    None
+                } else {
+                    Some(target)
+                }
+            }
+        }
+    }
+}
+
+/// 检查目标好友/账号地块生长中数量的守卫。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetFarmGuard {
+    /// 目标好友昵称/备注或 GID 字符串（如 `"好友昵称"` 或 `"123456789"`）。
+    pub friend: String,
+    /// 至少需要多少块生长中地块（默认 1）。
+    #[serde(default = "default_one")]
+    pub min_growing: usize,
+    /// 条件不满足时是否写入告警（如“目标农田已空”）。
+    #[serde(default = "default_true")]
+    pub warn_if_unmet: bool,
+}
+
+/// 单步执行条件（全部满足才执行该步，否则跳过）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StepCondition {
+    /// 当前北京时间需 >= `HH:MM`。
+    #[serde(default)]
+    pub time_after: Option<String>,
+    /// 当前北京时间需 < `HH:MM`（如 `"23:50"` 超时停止保护）。
+    #[serde(default)]
+    pub time_before: Option<String>,
+    /// 农场最早成熟剩余秒数需落在 `[min, max]` 内（例如 `[1, 1500]` 表示 1秒~25分钟）。
+    #[serde(default)]
+    pub farm_next_mature_secs_between: Option<[i64; 2]>,
+    /// 农场已成熟地块数 >= N。
+    #[serde(default)]
+    pub farm_mature_gte: Option<usize>,
+    /// 农场空地 + 枯萎地块数 >= N。
+    #[serde(default)]
+    pub farm_empty_or_dead_gte: Option<usize>,
+    /// 农场生长中地块数 >= N。
+    #[serde(default)]
+    pub farm_growing_gte: Option<usize>,
+    /// 牧场最早产出/成熟剩余秒数需落在 `[min, max]` 内。
+    #[serde(default)]
+    pub ranch_next_ready_secs_between: Option<[i64; 2]>,
+    /// 牧场空位数 >= N。
+    #[serde(default)]
+    pub ranch_empty_slots_gte: Option<usize>,
+    /// 牧场可收获货架/成熟动物数 >= N。
+    #[serde(default)]
+    pub ranch_harvestable_gte: Option<usize>,
+    /// 目标好友/账号农场生长中地块守卫（如放虫草前确认目标农田未空）。
+    #[serde(default)]
+    pub target_farm_growing: Option<TargetFarmGuard>,
+}
+
+impl StepCondition {
+    fn validate(&self) -> Result<()> {
+        if let Some(t) = &self.time_after {
+            parse_hhmm(t)?;
+        }
+        if let Some(t) = &self.time_before {
+            parse_hhmm(t)?;
+        }
+        if let Some([min, max]) = self.farm_next_mature_secs_between {
+            if min > max || min < 0 {
+                bail!("farm_next_mature_secs_between 区间非法: [{min}, {max}]");
+            }
+        }
+        if let Some([min, max]) = self.ranch_next_ready_secs_between {
+            if min > max || min < 0 {
+                bail!("ranch_next_ready_secs_between 区间非法: [{min}, {max}]");
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_own_farm(&self) -> bool {
+        self.farm_next_mature_secs_between.is_some()
+            || self.farm_mature_gte.is_some()
+            || self.farm_empty_or_dead_gte.is_some()
+            || self.farm_growing_gte.is_some()
+    }
+
+    fn needs_own_ranch(&self) -> bool {
+        self.ranch_next_ready_secs_between.is_some()
+            || self.ranch_empty_slots_gte.is_some()
+            || self.ranch_harvestable_gte.is_some()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_one() -> usize {
+    1
+}
+fn default_max_rounds() -> usize {
+    10
+}
+fn default_fertilizer() -> String {
+    "normal".to_string()
+}
+fn default_bucket_type() -> i32 {
+    2
+}
+fn default_stock_strategy() -> String {
+    "most_expensive".to_string()
+}
+fn default_on_error() -> String {
+    "continue".to_string()
+}
+
+/// 单步动作定义。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StepAction {
+    FarmMaintain {
+        #[serde(default = "default_true")]
+        care: bool,
+        #[serde(default = "default_true")]
+        harvest: bool,
+        #[serde(default)]
+        replant: bool,
+    },
+    FarmFertilize {
+        #[serde(default = "default_fertilizer")]
+        fertilizer: String,
+        #[serde(default = "default_true")]
+        harvest_after: bool,
+    },
+    FarmPlant {
+        /// 指定单个作物中文名/ID（与 `strategy`/`prefer_crops` 二选一）。
+        #[serde(default)]
+        crop: Option<String>,
+        /// 策略模式下的优先种子列表（如 `["红薯"]`）。
+        #[serde(default)]
+        prefer_crops: Vec<String>,
+        /// 未传固定 `crop` 时生效：`prefer_then_highest` / `bag_first` / `highest_unlocked`。
+        #[serde(default)]
+        strategy: Option<String>,
+        #[serde(default = "default_true")]
+        auto_buy: bool,
+        #[serde(default = "default_true")]
+        remove_dead: bool,
+    },
+    RanchMaintain {
+        #[serde(default = "default_true")]
+        clean: bool,
+        #[serde(default = "default_true")]
+        produce: bool,
+        #[serde(default = "default_true")]
+        harvest: bool,
+    },
+    RanchFeed {
+        /// `1`=高级罐头，`2`=普通罐头（默认 2）。
+        #[serde(default = "default_bucket_type")]
+        bucket_type: i32,
+        #[serde(default = "default_true")]
+        harvest_after: bool,
+    },
+    RanchStock {
+        #[serde(default)]
+        animal: Option<String>,
+        #[serde(default = "default_stock_strategy")]
+        strategy: String,
+        #[serde(default = "default_true")]
+        auto_buy: bool,
+    },
+    DailyClaim {
+        #[serde(default = "default_true")]
+        tasks: bool,
+        #[serde(default = "default_true")]
+        friend_interact: bool,
+        #[serde(default = "default_true")]
+        share: bool,
+        #[serde(default = "default_true")]
+        farm_mall: bool,
+        #[serde(default = "default_true")]
+        ranch_mall: bool,
+        #[serde(default = "default_true")]
+        email: bool,
+        #[serde(default = "default_true")]
+        red_packet: bool,
+        #[serde(default = "default_true")]
+        illustrated: bool,
+        #[serde(default = "default_true")]
+        dog_gifts: bool,
+        #[serde(default = "default_true")]
+        month_card: bool,
+    },
+    DailyRoutine {
+        #[serde(default = "default_true")]
+        farm: bool,
+        #[serde(default = "default_true")]
+        ranch: bool,
+        #[serde(default = "default_true")]
+        daily: bool,
+        #[serde(default)]
+        replant: bool,
+    },
+    FriendBatch {
+        mode: String,
+        #[serde(default)]
+        host_gid: Option<i64>,
+        #[serde(default)]
+        friend_name: Option<String>,
+        #[serde(default)]
+        put_account: Option<String>,
+        #[serde(default)]
+        clean_account: Option<String>,
+        #[serde(default = "default_max_rounds")]
+        max_rounds: usize,
+        #[serde(default = "default_true")]
+        weed: bool,
+        #[serde(default = "default_true")]
+        bug: bool,
+        #[serde(default)]
+        water: bool,
+    },
+    FriendSteal {
+        #[serde(default)]
+        host_gid: Option<i64>,
+        #[serde(default)]
+        friend_name: Option<String>,
+        #[serde(default = "default_true")]
+        farm: bool,
+        #[serde(default = "default_true")]
+        ranch: bool,
+    },
+    /// 万能底层接口逃生舱：可调用任意已注册的 100 个游戏 RPC。
+    RpcCall {
+        category: String,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    /// 步骤间延时（秒，上限 60）。
+    Delay { seconds: u64 },
+}
+
+impl StepAction {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::FarmMaintain { .. } => "farm_maintain",
+            Self::FarmFertilize { .. } => "farm_fertilize",
+            Self::FarmPlant { .. } => "farm_plant",
+            Self::RanchMaintain { .. } => "ranch_maintain",
+            Self::RanchFeed { .. } => "ranch_feed",
+            Self::RanchStock { .. } => "ranch_stock",
+            Self::DailyClaim { .. } => "daily_claim",
+            Self::DailyRoutine { .. } => "daily_routine",
+            Self::FriendBatch { .. } => "friend_batch",
+            Self::FriendSteal { .. } => "friend_steal",
+            Self::RpcCall { .. } => "rpc_call",
+            Self::Delay { .. } => "delay",
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::FarmFertilize { fertilizer, .. } => {
+                actions::parse_fertilizer_id(Some(&Value::String(fertilizer.clone())))?;
+            }
+            Self::FarmPlant {
+                crop,
+                prefer_crops,
+                strategy,
+                ..
+            } => {
+                if let Some(c) = crop.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let p = catalog::resolve_plant(c)?;
+                    if p.size >= 2 {
+                        bail!("工作流 farm_plant 暂不支持 2×2 大作物「{}」", p.name);
+                    }
+                } else {
+                    FarmPlantStrategy::parse(strategy.as_deref())?;
+                    for q in prefer_crops {
+                        if !q.trim().is_empty() {
+                            catalog::resolve_plant(q)?;
+                        }
+                    }
+                }
+            }
+            Self::RanchFeed { bucket_type, .. } => {
+                if !matches!(bucket_type, 1 | 2) {
+                    bail!("ranch_feed.bucket_type 仅支持 1(高级罐头) 或 2(普通罐头)");
+                }
+            }
+            Self::RanchStock {
+                animal, strategy, ..
+            } => {
+                if let Some(a) = animal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    catalog::resolve_animal(a)?;
+                }
+                RanchStockStrategy::parse(Some(strategy))?;
+            }
+            Self::FriendBatch {
+                mode,
+                host_gid,
+                friend_name,
+                put_account,
+                clean_account,
+                ..
+            } => {
+                let parsed = FriendBatchMode::parse(mode)?;
+                if host_gid.is_none()
+                    && friend_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    bail!("friend_batch 需要提供 host_gid 或 friend_name");
+                }
+                if parsed == FriendBatchMode::Loop
+                    && (put_account
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                        || clean_account
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty))
+                {
+                    bail!("friend_batch mode=loop 必须提供 put_account 和 clean_account");
+                }
+            }
+            Self::FriendSteal {
+                host_gid,
+                friend_name,
+                farm,
+                ranch,
+            } => {
+                if !farm && !ranch {
+                    bail!("friend_steal 的 farm 和 ranch 不能同时为 false");
+                }
+                if host_gid.is_none()
+                    && friend_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    bail!("friend_steal 需要提供 host_gid 或 friend_name");
+                }
+            }
+            Self::RpcCall {
+                category, method, ..
+            } => {
+                let exists = qqfarm_api::catalog()
+                    .iter()
+                    .any(|e| e.category == category && e.method == method);
+                if !exists {
+                    bail!("rpc_call 找不到接口 {category}.{method}");
+                }
+            }
+            Self::Delay { seconds } if *seconds > MAX_DELAY_SECS => {
+                bail!("delay.seconds 不能超过 {MAX_DELAY_SECS} 秒");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// 工作流单步。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowStep {
+    /// 可选步骤备注（便于日志可读）。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 可选覆盖本步执行账号列表（留空继承工作流级 accounts）。
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// 可选条件守卫，全部满足才执行。
+    #[serde(default)]
+    pub when: Option<StepCondition>,
+    #[serde(flatten)]
+    pub action: StepAction,
+}
+
+/// 一条完整的工作流定义（含持久化运行元信息）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// 是否为随程序预置的通用内置工作流（同样可自由修改、停用或删除）。
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 默认执行账号列表（支持 ID/昵称/GID；留空表示全部在线账号）。
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// 为 true 时，对每个目标账号独立依次执行全部 steps（适合“单号进入窗口就催熟->收菜->补种”）。
+    #[serde(default)]
+    pub per_account: bool,
+    /// 仅 `per_account = true` 时生效：多账号之间的错峰等待秒数（0~300，dry_run 时跳过）。
+    #[serde(default)]
+    pub stagger_seconds: u64,
+    pub trigger: WorkflowTrigger,
+    pub steps: Vec<WorkflowStep>,
+    /// `continue`（默认）或 `stop`（某步报错即终止后续步骤）。
+    #[serde(default = "default_on_error")]
+    pub on_error: String,
+
+    // ---- 运行态统计（自动维护）----
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub last_run_at: Option<i64>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+    #[serde(default)]
+    pub run_count: u64,
+}
+
+impl WorkflowDef {
+    pub fn validate(&self) -> Result<()> {
+        let id = self.id.trim();
+        if id.is_empty() || id.len() > 64 {
+            bail!("workflow id 长度需在 1~64 之间");
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!("workflow id 仅允许英文字母、数字、'-' 和 '_'，实际为「{id}」");
+        }
+        if self.name.trim().is_empty() {
+            bail!("workflow name 不能为空");
+        }
+        if self.steps.is_empty() {
+            bail!("workflow steps 不能为空");
+        }
+        if self.steps.len() > MAX_STEPS_PER_WORKFLOW {
+            bail!("单个 workflow 最多包含 {MAX_STEPS_PER_WORKFLOW} 步");
+        }
+        if !matches!(self.on_error.as_str(), "continue" | "stop") {
+            bail!("on_error 仅支持 continue 或 stop");
+        }
+        if self.stagger_seconds > MAX_STAGGER_SECS {
+            bail!("stagger_seconds 不能超过 {MAX_STAGGER_SECS} 秒");
+        }
+        self.trigger.validate()?;
+        for (i, step) in self.steps.iter().enumerate() {
+            if let Some(cond) = &step.when {
+                cond.validate()
+                    .with_context(|| format!("第 {} 步条件配置非法", i + 1))?;
+            }
+            step.action
+                .validate()
+                .with_context(|| format!("第 {} 步动作配置非法", i + 1))?;
+        }
+        Ok(())
+    }
+}
+
+/// 单步执行日志。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepLogEntry {
+    pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_account: Option<String>,
+    pub name: String,
+    pub action: String,
+    /// `executed` | `skipped` | `error`
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+/// 一次工作流运行的完整日志记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRunLog {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    /// `scheduled` | `manual` | `dry_run`
+    pub trigger: String,
+    pub started_at: i64,
+    pub started_at_bj: String,
+    pub elapsed_ms: u64,
+    /// `ok` | `noop` | `partial` | `error`
+    pub status: String,
+    /// 是否有实际写操作、告警或错误（用于 `only_meaningful` 过滤空巡检）。
+    pub meaningful: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<StepLogEntry>,
+}
+
+// ==================== 持久化存储与调度引擎 ====================
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct WorkflowStoreFile {
+    #[serde(default = "store_version")]
+    version: u32,
+    #[serde(default)]
+    seeded_builtins: bool,
+    #[serde(default)]
+    workflows: Vec<WorkflowDef>,
+}
+
+fn store_version() -> u32 {
+    1
+}
+
+/// 首次初始化时预置的 3 条通用内置工作流（不含任何私有账号/好友信息，可随时修改或停用）。
+pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
+    vec![
+        WorkflowDef {
+            id: "builtin-care".to_string(),
+            name: "农牧日常维护与正常收获".to_string(),
+            description: "每 10 分钟错峰巡检全部在线账号：农场浇水/除草/杀虫与成熟收菜（不补种），牧场清理污物、触发产出与正常收获（不放养、不耗罐头）。".to_string(),
+            builtin: true,
+            enabled: true,
+            accounts: Vec::new(),
+            per_account: true,
+            stagger_seconds: 20,
+            trigger: WorkflowTrigger::Interval { seconds: 600 },
+            steps: vec![
+                WorkflowStep {
+                    name: Some("农场务农与收菜".to_string()),
+                    accounts: Vec::new(),
+                    when: None,
+                    action: StepAction::FarmMaintain {
+                        care: true,
+                        harvest: true,
+                        replant: false,
+                    },
+                },
+                WorkflowStep {
+                    name: Some("牧场清理与正常收获".to_string()),
+                    accounts: Vec::new(),
+                    when: None,
+                    action: StepAction::RanchMaintain {
+                        clean: true,
+                        produce: true,
+                        harvest: true,
+                    },
+                },
+            ],
+            on_error: "continue".to_string(),
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            last_status: None,
+            last_summary: None,
+            run_count: 0,
+        },
+        WorkflowDef {
+            id: "builtin-daily-claim".to_string(),
+            name: "每日任务与全量每日福利".to_string(),
+            description: "每 30 分钟错峰巡检全部在线账号：缺好友互动任务时随机帮 1 位好友清虫/清草（绝不放虫草），领取农牧任务奖励与活跃宝箱、每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼与月卡。".to_string(),
+            builtin: true,
+            enabled: true,
+            accounts: Vec::new(),
+            per_account: true,
+            stagger_seconds: 20,
+            trigger: WorkflowTrigger::Interval { seconds: 1800 },
+            steps: vec![WorkflowStep {
+                name: Some("领每日任务与全量福利".to_string()),
+                accounts: Vec::new(),
+                when: None,
+                action: StepAction::DailyClaim {
+                    tasks: true,
+                    friend_interact: true,
+                    share: true,
+                    farm_mall: true,
+                    ranch_mall: true,
+                    email: true,
+                    red_packet: true,
+                    illustrated: true,
+                    dog_gifts: true,
+                    month_card: true,
+                },
+            }],
+            on_error: "continue".to_string(),
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            last_status: None,
+            last_summary: None,
+            run_count: 0,
+        },
+        WorkflowDef {
+            id: "builtin-ripen-and-restock".to_string(),
+            name: "临近成熟催熟抢收与自动补种补栏".to_string(),
+            description: "【默认关闭】每 10 分钟按单号检查：农场剩余 1~25 分钟时普通化肥催熟抢收并按策略补种（优先背包余种→商店最高档单格种子）；牧场剩余 1~25 分钟时普通罐头催产收获并买最高档解锁动物补栏。如需启用或指定优先作物，请通过 workflows_upsert 修改。".to_string(),
+            builtin: true,
+            enabled: false,
+            accounts: Vec::new(),
+            per_account: true,
+            stagger_seconds: 5,
+            trigger: WorkflowTrigger::Interval { seconds: 600 },
+            steps: vec![
+                WorkflowStep {
+                    name: Some("农场临近成熟普通化肥催熟抢收".to_string()),
+                    accounts: Vec::new(),
+                    when: Some(StepCondition {
+                        farm_next_mature_secs_between: Some([1, 1500]),
+                        ..Default::default()
+                    }),
+                    action: StepAction::FarmFertilize {
+                        fertilizer: "normal".to_string(),
+                        harvest_after: true,
+                    },
+                },
+                WorkflowStep {
+                    name: Some("农场空地/枯茬策略补种".to_string()),
+                    accounts: Vec::new(),
+                    when: Some(StepCondition {
+                        farm_empty_or_dead_gte: Some(1),
+                        ..Default::default()
+                    }),
+                    action: StepAction::FarmPlant {
+                        crop: None,
+                        prefer_crops: Vec::new(),
+                        strategy: Some("prefer_then_highest".to_string()),
+                        auto_buy: true,
+                        remove_dead: true,
+                    },
+                },
+                WorkflowStep {
+                    name: Some("牧场临近产出普通罐头催产收获".to_string()),
+                    accounts: Vec::new(),
+                    when: Some(StepCondition {
+                        ranch_next_ready_secs_between: Some([1, 1500]),
+                        ..Default::default()
+                    }),
+                    action: StepAction::RanchFeed {
+                        bucket_type: 2,
+                        harvest_after: true,
+                    },
+                },
+                WorkflowStep {
+                    name: Some("牧场空位自动买最高档动物补栏".to_string()),
+                    accounts: Vec::new(),
+                    when: Some(StepCondition {
+                        ranch_empty_slots_gte: Some(1),
+                        ..Default::default()
+                    }),
+                    action: StepAction::RanchStock {
+                        animal: None,
+                        strategy: "most_expensive".to_string(),
+                        auto_buy: true,
+                    },
+                },
+            ],
+            on_error: "continue".to_string(),
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            last_status: None,
+            last_summary: None,
+            run_count: 0,
+        },
+    ]
+}
+
+/// 进程内持久化工作流引擎。
+pub struct WorkflowEngine {
+    data_dir: PathBuf,
+    workflows: Mutex<Vec<WorkflowDef>>,
+    /// 正在运行中的 workflow_id，防同一流程重入叠加。
+    running: Mutex<HashSet<String>>,
+    /// 写文件串行锁。
+    io_lock: Mutex<()>,
+}
+
+impl WorkflowEngine {
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join(WORKFLOWS_FILE);
+        let (mut workflows, needs_seed) = if path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("读取工作流文件失败: {}", path.display()))?;
+            if text.trim().is_empty() {
+                (Vec::new(), true)
+            } else {
+                let file: WorkflowStoreFile = serde_json::from_str(&text)
+                    .with_context(|| format!("解析工作流文件失败: {}", path.display()))?;
+                let seed = !file.seeded_builtins && file.workflows.is_empty();
+                (file.workflows, seed)
+            }
+        } else {
+            (Vec::new(), true)
+        };
+
+        let engine = Self {
+            data_dir: data_dir.to_path_buf(),
+            workflows: Mutex::new(Vec::new()),
+            running: Mutex::new(HashSet::new()),
+            io_lock: Mutex::new(()),
+        };
+
+        if needs_seed {
+            workflows = default_builtin_workflows(now_secs());
+            engine.save_locked(&workflows)?;
+            info!(
+                target: "workflow",
+                "首次初始化：已预置 {} 条通用内置工作流",
+                workflows.len()
+            );
+        } else if !workflows.is_empty() {
+            info!(target: "workflow", "已加载 {} 个后台工作流", workflows.len());
+        }
+
+        *engine.workflows.lock() = workflows;
+        Ok(engine)
+    }
+
+    fn save_locked(&self, list: &[WorkflowDef]) -> Result<()> {
+        let _guard = self.io_lock.lock();
+        std::fs::create_dir_all(&self.data_dir)?;
+        let path = self.data_dir.join(WORKFLOWS_FILE);
+        let tmp = self.data_dir.join(format!("{WORKFLOWS_FILE}.tmp"));
+        let payload = serde_json::to_string_pretty(&WorkflowStoreFile {
+            version: 1,
+            seeded_builtins: true,
+            workflows: list.to_vec(),
+        })?;
+        std::fs::write(&tmp, payload.as_bytes())?;
+        set_private(&tmp);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn append_log(&self, entry: &WorkflowRunLog) -> Result<()> {
+        let _guard = self.io_lock.lock();
+        std::fs::create_dir_all(&self.data_dir)?;
+        let path = self.data_dir.join(WORKFLOW_LOGS_FILE);
+        let line = serde_json::to_string(entry)?;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            writeln!(file, "{line}")?;
+        }
+        set_private(&path);
+
+        // 超过阈值自动裁剪，保留最新 MAX_LOG_ENTRIES 条
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.len() > LOG_TRIM_THRESHOLD {
+                let keep = &lines[lines.len() - MAX_LOG_ENTRIES..];
+                let tmp = self.data_dir.join(format!("{WORKFLOW_LOGS_FILE}.tmp"));
+                let mut content = keep.join("\n");
+                content.push('\n');
+                std::fs::write(&tmp, content.as_bytes())?;
+                set_private(&tmp);
+                std::fs::rename(&tmp, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 供 `status` 接口返回的精简工作流概览。
+    pub fn summary_for_status(&self) -> Value {
+        let now = now_secs();
+        let list = self.workflows.lock().clone();
+        let running = self.running.lock().clone();
+        let enabled_count = list.iter().filter(|w| w.enabled).count();
+        let items: Vec<Value> = list
+            .iter()
+            .map(|wf| {
+                let next = if wf.enabled {
+                    wf.trigger.next_run_after(now, wf.last_run_at)
+                } else {
+                    None
+                };
+                json!({
+                    "id": wf.id,
+                    "name": wf.name,
+                    "builtin": wf.builtin,
+                    "enabled": wf.enabled,
+                    "running": running.contains(&wf.id),
+                    "last_status": wf.last_status,
+                    "last_run_at": wf.last_run_at.map(format_beijing_full),
+                    "next_run_at": next.map(format_beijing_full),
+                })
+            })
+            .collect();
+        json!({
+            "total": list.len(),
+            "enabled": enabled_count,
+            "items": items,
+        })
+    }
+
+    pub fn list(&self) -> Value {
+        let now = now_secs();
+        let list = self.workflows.lock().clone();
+        let running = self.running.lock().clone();
+        let items: Vec<Value> = list
+            .iter()
+            .map(|wf| {
+                let next = if wf.enabled {
+                    wf.trigger.next_run_after(now, wf.last_run_at)
+                } else {
+                    None
+                };
+                json!({
+                    "id": wf.id,
+                    "name": wf.name,
+                    "description": wf.description,
+                    "builtin": wf.builtin,
+                    "enabled": wf.enabled,
+                    "running": running.contains(&wf.id),
+                    "accounts": wf.accounts,
+                    "per_account": wf.per_account,
+                    "stagger_seconds": wf.stagger_seconds,
+                    "trigger": wf.trigger,
+                    "step_count": wf.steps.len(),
+                    "steps": wf.steps,
+                    "on_error": wf.on_error,
+                    "run_count": wf.run_count,
+                    "last_run_at": wf.last_run_at.map(format_beijing_full),
+                    "last_status": wf.last_status,
+                    "last_summary": wf.last_summary,
+                    "next_run_at": next.map(format_beijing_full),
+                    "next_run_in_seconds": next.map(|ts| (ts - now).max(0)),
+                })
+            })
+            .collect();
+        json!({
+            "count": items.len(),
+            "workflows": items,
+        })
+    }
+
+    pub fn get(&self, id: &str) -> Option<WorkflowDef> {
+        self.workflows.lock().iter().find(|w| w.id == id).cloned()
+    }
+
+    pub fn upsert(&self, mut wf: WorkflowDef) -> Result<Value> {
+        wf.id = wf.id.trim().to_string();
+        wf.name = wf.name.trim().to_string();
+        wf.validate()?;
+
+        let now = now_secs();
+        let mut list = self.workflows.lock();
+        let created;
+        if let Some(existing) = list.iter_mut().find(|w| w.id == wf.id) {
+            created = false;
+            wf.created_at = if existing.created_at > 0 {
+                existing.created_at
+            } else {
+                now
+            };
+            wf.updated_at = now;
+            wf.last_run_at = existing.last_run_at;
+            wf.last_status = existing.last_status.clone();
+            wf.last_summary = existing.last_summary.clone();
+            wf.run_count = existing.run_count;
+            *existing = wf.clone();
+        } else {
+            if list.len() >= MAX_WORKFLOWS {
+                bail!("最多只能创建 {MAX_WORKFLOWS} 个工作流，请先清理无用工作流");
+            }
+            created = true;
+            wf.created_at = now;
+            wf.updated_at = now;
+            // 新建定时任务若为 interval，默认从当前时刻起算（或允许立即手动 run）
+            wf.last_run_at = None;
+            wf.last_status = None;
+            wf.last_summary = None;
+            wf.run_count = 0;
+            list.push(wf.clone());
+        }
+        self.save_locked(&list)?;
+
+        let next = if wf.enabled {
+            wf.trigger.next_run_after(now, wf.last_run_at)
+        } else {
+            None
+        };
+        info!(
+            target: "workflow",
+            "{}工作流 {} ({}) enabled={}",
+            if created { "创建" } else { "更新" },
+            wf.id,
+            wf.name,
+            wf.enabled
+        );
+        Ok(json!({
+            "ok": true,
+            "created": created,
+            "id": wf.id,
+            "name": wf.name,
+            "enabled": wf.enabled,
+            "next_run_at": next.map(format_beijing_full),
+            "next_run_in_seconds": next.map(|ts| (ts - now).max(0)),
+        }))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<Value> {
+        let mut list = self.workflows.lock();
+        let before = list.len();
+        list.retain(|w| w.id != id);
+        let deleted = list.len() < before;
+        if deleted {
+            self.save_locked(&list)?;
+            info!(target: "workflow", "已删除工作流 {id}");
+        }
+        Ok(json!({ "ok": true, "id": id, "deleted": deleted }))
+    }
+
+    pub fn query_logs(
+        &self,
+        workflow_id: Option<&str>,
+        limit: usize,
+        only_meaningful: bool,
+        include_steps: bool,
+    ) -> Result<Value> {
+        let path = self.data_dir.join(WORKFLOW_LOGS_FILE);
+        if !path.exists() {
+            return Ok(json!({ "count": 0, "logs": [] }));
+        }
+        let text = {
+            let _guard = self.io_lock.lock();
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("读取工作流日志失败: {}", path.display()))?
+        };
+        let cap = limit.clamp(1, 200);
+        let mut matched: Vec<WorkflowRunLog> = text
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<WorkflowRunLog>(line).ok())
+            .filter(|log| workflow_id.is_none_or(|id| log.workflow_id == id))
+            .filter(|log| !only_meaningful || log.meaningful)
+            .take(cap)
+            .collect();
+        if !include_steps {
+            for log in &mut matched {
+                log.steps.clear();
+            }
+        }
+        Ok(json!({
+            "count": matched.len(),
+            "only_meaningful": only_meaningful,
+            "logs": matched,
+        }))
+    }
+
+    /// 手动或定时执行指定工作流（支持 `dry_run` 预览）。
+    pub async fn execute_by_id(
+        self: &Arc<Self>,
+        state: &Arc<ApiState>,
+        workflow_id: &str,
+        trigger: &str,
+        dry_run: bool,
+    ) -> Result<WorkflowRunLog> {
+        let wf = self
+            .get(workflow_id)
+            .ok_or_else(|| anyhow!("找不到工作流「{workflow_id}」"))?;
+        self.execute_workflow(state, wf, trigger, dry_run).await
+    }
+
+    /// 现场即席执行一组临时 `steps`（不写入 `workflows.json`；用于单次口头指令如临时种菜/偷好友/互刷）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_adhoc(
+        &self,
+        state: &Arc<ApiState>,
+        name: Option<String>,
+        accounts: Vec<String>,
+        per_account: bool,
+        stagger_seconds: u64,
+        steps: Vec<WorkflowStep>,
+        on_error: String,
+        dry_run: bool,
+        save_log: bool,
+    ) -> Result<WorkflowRunLog> {
+        let wf = WorkflowDef {
+            id: "_adhoc".to_string(),
+            name: name.unwrap_or_else(|| "临时执行".to_string()),
+            description: String::new(),
+            builtin: false,
+            enabled: false,
+            accounts,
+            per_account,
+            stagger_seconds,
+            trigger: WorkflowTrigger::Interval { seconds: 60 },
+            steps,
+            on_error,
+            created_at: 0,
+            updated_at: 0,
+            last_run_at: None,
+            last_status: None,
+            last_summary: None,
+            run_count: 0,
+        };
+        wf.validate()?;
+
+        let started_unix = now_secs();
+        let started_inst = Instant::now();
+        let run_id = format!("adhoc-{}-{}", started_unix, rand::random::<u16>());
+        let outcome = run_workflow_steps(state, &wf, dry_run).await;
+        let elapsed_ms = started_inst.elapsed().as_millis() as u64;
+
+        let log = WorkflowRunLog {
+            run_id,
+            workflow_id: wf.id,
+            workflow_name: wf.name,
+            trigger: if dry_run {
+                "dry_run".to_string()
+            } else {
+                "adhoc".to_string()
+            },
+            started_at: started_unix,
+            started_at_bj: format_beijing_full(started_unix),
+            elapsed_ms,
+            status: outcome.status,
+            meaningful: outcome.meaningful,
+            summary: outcome.summary,
+            warnings: outcome.warnings,
+            errors: outcome.errors,
+            steps: outcome.steps,
+        };
+
+        if save_log && !dry_run {
+            let _ = self.append_log(&log);
+        }
+        Ok(log)
+    }
+
+    async fn execute_workflow(
+        self: &Arc<Self>,
+        state: &Arc<ApiState>,
+        wf: WorkflowDef,
+        trigger: &str,
+        dry_run: bool,
+    ) -> Result<WorkflowRunLog> {
+        if !dry_run {
+            let mut running = self.running.lock();
+            if running.contains(&wf.id) {
+                bail!("工作流「{}」正在执行中，已跳过本次重复触发", wf.id);
+            }
+            running.insert(wf.id.clone());
+        }
+
+        let started_unix = now_secs();
+        let started_inst = Instant::now();
+        let run_id = format!("run-{}-{}", started_unix, rand::random::<u16>());
+
+        let outcome = run_workflow_steps(state, &wf, dry_run).await;
+
+        if !dry_run {
+            self.running.lock().remove(&wf.id);
+        }
+
+        let elapsed_ms = started_inst.elapsed().as_millis() as u64;
+        let log = WorkflowRunLog {
+            run_id,
+            workflow_id: wf.id.clone(),
+            workflow_name: wf.name.clone(),
+            trigger: if dry_run {
+                "dry_run".to_string()
+            } else {
+                trigger.to_string()
+            },
+            started_at: started_unix,
+            started_at_bj: format_beijing_full(started_unix),
+            elapsed_ms,
+            status: outcome.status.clone(),
+            meaningful: outcome.meaningful,
+            summary: outcome.summary.clone(),
+            warnings: outcome.warnings,
+            errors: outcome.errors,
+            steps: outcome.steps,
+        };
+
+        if !dry_run {
+            if let Err(err) = self.append_log(&log) {
+                warn!(target: "workflow", "写入工作流日志失败: {err:#}");
+            }
+            // 更新运行统计；若是一次性任务则自动关闭
+            let mut list = self.workflows.lock();
+            if let Some(entry) = list.iter_mut().find(|w| w.id == wf.id) {
+                entry.last_run_at = Some(started_unix);
+                entry.last_status = Some(log.status.clone());
+                entry.last_summary = Some(log.summary.clone());
+                entry.run_count = entry.run_count.saturating_add(1);
+                if matches!(entry.trigger, WorkflowTrigger::Once { .. }) && trigger == "scheduled" {
+                    entry.enabled = false;
+                }
+                if let Err(err) = self.save_locked(&list) {
+                    warn!(target: "workflow", "保存工作流状态失败: {err:#}");
+                }
+            }
+        }
+
+        if log.meaningful {
+            info!(
+                target: "workflow",
+                "[{}] {} ({}ms): {}",
+                log.workflow_id,
+                log.status,
+                log.elapsed_ms,
+                log.summary
+            );
+        }
+        Ok(log)
+    }
+
+    /// 启动后台调度循环（每 10 秒检查一次到期工作流，独立任务并发触发）。
+    pub fn spawn(self: Arc<Self>, state: Arc<ApiState>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            // 等待开机账号并发恢复
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                ticker.tick().await;
+                let now = now_secs();
+                let due: Vec<WorkflowDef> = {
+                    let list = self.workflows.lock();
+                    let running = self.running.lock();
+                    list.iter()
+                        .filter(|wf| wf.enabled && !running.contains(&wf.id))
+                        .filter(|wf| {
+                            wf.trigger
+                                .next_run_after(now, wf.last_run_at)
+                                .is_some_and(|next| next <= now)
+                        })
+                        .cloned()
+                        .collect()
+                };
+
+                for wf in due {
+                    let engine = self.clone();
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = engine
+                            .execute_workflow(&st, wf.clone(), "scheduled", false)
+                            .await
+                        {
+                            warn!(target: "workflow", "定时执行工作流 {} 异常: {err:#}", wf.id);
+                        }
+                    });
+                }
+            }
+        })
+    }
+}
+
+fn set_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+// ==================== 步骤执行与条件求值 ====================
+
+struct RunOutcome {
+    status: String,
+    meaningful: bool,
+    summary: String,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    steps: Vec<StepLogEntry>,
+}
+
+async fn run_workflow_steps(
+    state: &Arc<ApiState>,
+    wf: &WorkflowDef,
+    dry_run: bool,
+) -> RunOutcome {
+    let mut step_logs = Vec::new();
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    let mut meaningful_notes = Vec::new();
+    let mut executed_count = 0usize;
+
+    if wf.per_account {
+        // 按账号逐个运行完整流程（每个账号独立求值条件，如仅对进入防偷窗口的账号催熟+收菜+补种）
+        let target_ids_opt = (!wf.accounts.is_empty()).then_some(wf.accounts.as_slice());
+        let sessions = match routine::ensure_target_sessions(state, target_ids_opt).await {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("解析目标账号失败: {err:#}");
+                return RunOutcome {
+                    status: "error".to_string(),
+                    meaningful: true,
+                    summary: msg.clone(),
+                    warnings,
+                    errors: vec![msg],
+                    steps: step_logs,
+                };
+            }
+        };
+
+        for (acc_idx, session) in sessions.into_iter().enumerate() {
+            if acc_idx > 0 && wf.stagger_seconds > 0 && !dry_run {
+                tokio::time::sleep(Duration::from_secs(wf.stagger_seconds.min(MAX_STAGGER_SECS)))
+                    .await;
+            }
+            let scope_label = if !session.nickname.is_empty() {
+                session.nickname.clone()
+            } else {
+                session.account_id.clone()
+            };
+            let single_account = vec![session.account_id.clone()];
+            for (idx, step) in wf.steps.iter().enumerate() {
+                let effective_accounts = if !step.accounts.is_empty() {
+                    Some(step.accounts.as_slice())
+                } else {
+                    Some(single_account.as_slice())
+                };
+                let stop = execute_one_step(
+                    state,
+                    idx + 1,
+                    Some(scope_label.clone()),
+                    step,
+                    effective_accounts,
+                    dry_run,
+                    &mut step_logs,
+                    &mut warnings,
+                    &mut errors,
+                    &mut meaningful_notes,
+                    &mut executed_count,
+                )
+                .await;
+                if stop && wf.on_error == "stop" {
+                    break;
+                }
+            }
+        }
+    } else {
+        for (idx, step) in wf.steps.iter().enumerate() {
+            let effective_accounts = if !step.accounts.is_empty() {
+                Some(step.accounts.as_slice())
+            } else if !wf.accounts.is_empty() {
+                Some(wf.accounts.as_slice())
+            } else {
+                None
+            };
+            let stop = execute_one_step(
+                state,
+                idx + 1,
+                None,
+                step,
+                effective_accounts,
+                dry_run,
+                &mut step_logs,
+                &mut warnings,
+                &mut errors,
+                &mut meaningful_notes,
+                &mut executed_count,
+            )
+            .await;
+            if stop && wf.on_error == "stop" {
+                break;
+            }
+        }
+    }
+
+    let meaningful = !meaningful_notes.is_empty() || !warnings.is_empty() || !errors.is_empty();
+    let status = if !errors.is_empty() {
+        if executed_count > 0 && !meaningful_notes.is_empty() {
+            "partial"
+        } else {
+            "error"
+        }
+    } else if !meaningful {
+        "noop"
+    } else {
+        "ok"
+    }
+    .to_string();
+
+    let summary = if !meaningful_notes.is_empty() {
+        meaningful_notes.join("；")
+    } else if !warnings.is_empty() {
+        format!("告警：{}", warnings.join("；"))
+    } else if !errors.is_empty() {
+        format!("执行失败：{}", errors[0])
+    } else {
+        "巡检完成，无待处理窗口".to_string()
+    };
+
+    RunOutcome {
+        status,
+        meaningful,
+        summary,
+        warnings,
+        errors,
+        steps: step_logs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_step(
+    state: &Arc<ApiState>,
+    step_no: usize,
+    scope_account: Option<String>,
+    step: &WorkflowStep,
+    accounts: Option<&[String]>,
+    dry_run: bool,
+    step_logs: &mut Vec<StepLogEntry>,
+    warnings: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    meaningful_notes: &mut Vec<String>,
+    executed_count: &mut usize,
+) -> bool {
+    let step_name = step
+        .name
+        .clone()
+        .unwrap_or_else(|| step.action.label().to_string());
+    let action_name = step.action.label().to_string();
+
+    // 1. 求值条件守卫
+    if let Some(cond) = &step.when {
+        match evaluate_condition(state, cond, accounts).await {
+            Ok(CondEval::Pass) => {}
+            Ok(CondEval::Skip { reason, warning }) => {
+                if let Some(w) = warning {
+                    warnings.push(w);
+                }
+                step_logs.push(StepLogEntry {
+                    step: step_no,
+                    scope_account,
+                    name: step_name,
+                    action: action_name,
+                    status: "skipped".to_string(),
+                    reason: Some(reason),
+                    summary: None,
+                    detail: None,
+                });
+                return false;
+            }
+            Err(err) => {
+                let msg = format!("步骤 {step_no}({step_name}) 条件检查失败: {err:#}");
+                errors.push(msg.clone());
+                step_logs.push(StepLogEntry {
+                    step: step_no,
+                    scope_account,
+                    name: step_name,
+                    action: action_name,
+                    status: "error".to_string(),
+                    reason: Some(msg),
+                    summary: None,
+                    detail: None,
+                });
+                return true;
+            }
+        }
+    }
+
+    // 2. 执行动作
+    *executed_count += 1;
+    let res = dispatch_step_action(state, &step.action, accounts, dry_run).await;
+    match res {
+        Ok(value) => {
+            let (did_work, step_summary, step_errs) = summarize_step_result(&step.action, &value);
+            if !step_errs.is_empty() {
+                errors.extend(step_errs);
+            }
+            if did_work {
+                let prefix = scope_account
+                    .as_deref()
+                    .map(|s| format!("[{s}] "))
+                    .unwrap_or_default();
+                meaningful_notes.push(format!("{prefix}{step_summary}"));
+            }
+            step_logs.push(StepLogEntry {
+                step: step_no,
+                scope_account,
+                name: step_name,
+                action: action_name,
+                status: "executed".to_string(),
+                reason: None,
+                summary: Some(step_summary),
+                detail: Some(value),
+            });
+            false
+        }
+        Err(err) => {
+            let msg = format!("步骤 {step_no}({step_name}) 执行失败: {err:#}");
+            errors.push(msg.clone());
+            step_logs.push(StepLogEntry {
+                step: step_no,
+                scope_account,
+                name: step_name,
+                action: action_name,
+                status: "error".to_string(),
+                reason: Some(msg),
+                summary: None,
+                detail: None,
+            });
+            true
+        }
+    }
+}
+
+enum CondEval {
+    Pass,
+    Skip {
+        reason: String,
+        warning: Option<String>,
+    },
+}
+
+async fn evaluate_condition(
+    state: &Arc<ApiState>,
+    cond: &StepCondition,
+    accounts: Option<&[String]>,
+) -> Result<CondEval> {
+    let now = now_secs();
+    let dt = beijing_datetime(now);
+    let now_min = dt.hour * 60 + dt.minute;
+
+    if let Some(after) = &cond.time_after {
+        let (h, m) = parse_hhmm(after)?;
+        if now_min < h * 60 + m {
+            return Ok(CondEval::Skip {
+                reason: format!("当前北京时间早于 {after}"),
+                warning: None,
+            });
+        }
+    }
+    if let Some(before) = &cond.time_before {
+        let (h, m) = parse_hhmm(before)?;
+        if now_min >= h * 60 + m {
+            return Ok(CondEval::Skip {
+                reason: format!("当前北京时间已达到或超过截止时间 {before}"),
+                warning: None,
+            });
+        }
+    }
+
+    if cond.needs_own_farm() {
+        let sessions = routine::ensure_target_sessions(state, accounts).await?;
+        let mut any_match = false;
+        let mut last_reason = String::new();
+        for s in &sessions {
+            let reply = farm::all_lands(&s.client).await?;
+            let mut mature = 0usize;
+            let mut growing = 0usize;
+            let mut empty_or_dead = 0usize;
+            for land in &reply.lands {
+                if !land.unlocked {
+                    continue;
+                }
+                if land.plant.is_none() || routine::is_dead(land) {
+                    empty_or_dead += 1;
+                } else if routine::is_mature(land) {
+                    mature += 1;
+                } else {
+                    growing += 1;
+                }
+            }
+            let next_in = actions::earliest_mature_sec(&reply.lands, now).map(|ts| ts - now);
+            let mut ok = true;
+            if let Some([min_s, max_s]) = cond.farm_next_mature_secs_between {
+                match next_in {
+                    Some(rem) if rem >= min_s && rem <= max_s => {}
+                    Some(rem) => {
+                        ok = false;
+                        last_reason = format!(
+                            "{} 农场距成熟 {rem}s，未进入 [{min_s}s, {max_s}s] 窗口",
+                            s.nickname
+                        );
+                    }
+                    None => {
+                        ok = false;
+                        last_reason = format!("{} 农场无生长中作物", s.nickname);
+                    }
+                }
+            }
+            if ok && cond.farm_mature_gte.is_some_and(|n| mature < n) {
+                ok = false;
+                last_reason = format!("{} 成熟地块 {mature} 块未达阈值", s.nickname);
+            }
+            if ok && cond.farm_empty_or_dead_gte.is_some_and(|n| empty_or_dead < n) {
+                ok = false;
+                last_reason = format!("{} 空/枯地块 {empty_or_dead} 块未达阈值", s.nickname);
+            }
+            if ok && cond.farm_growing_gte.is_some_and(|n| growing < n) {
+                ok = false;
+                last_reason = format!("{} 生长中地块 {growing} 块未达阈值", s.nickname);
+            }
+            if ok {
+                any_match = true;
+                break;
+            }
+        }
+        if !any_match {
+            return Ok(CondEval::Skip {
+                reason: last_reason,
+                warning: None,
+            });
+        }
+    }
+
+    if cond.needs_own_ranch() {
+        let sessions = routine::ensure_target_sessions(state, accounts).await?;
+        let mut any_match = false;
+        let mut last_reason = String::new();
+        for s in &sessions {
+            let detail = actions::fetch_own_ranch_detail(s).await?;
+            let mut empty_slots = 0usize;
+            let mut harvestable = 0usize;
+            for r in &detail.ranches {
+                let occ = if r.animals.is_empty() {
+                    r.animal_count.max(0)
+                } else {
+                    r.animals.len() as i32
+                };
+                empty_slots += (r.capacity - occ).max(0) as usize;
+                harvestable += r
+                    .shelves
+                    .iter()
+                    .filter(|sh| sh.can_collect || sh.total_remain > 0)
+                    .count();
+                harvestable += r.animals.iter().filter(|a| a.can_harvest).count();
+            }
+            let next_in = actions::earliest_ranch_ready_sec(&detail.ranches, now).map(|ts| ts - now);
+            let mut ok = true;
+            if let Some([min_s, max_s]) = cond.ranch_next_ready_secs_between {
+                match next_in {
+                    Some(rem) if rem >= min_s && rem <= max_s => {}
+                    Some(rem) => {
+                        ok = false;
+                        last_reason = format!(
+                            "{} 牧场距产出 {rem}s，未进入 [{min_s}s, {max_s}s] 窗口",
+                            s.nickname
+                        );
+                    }
+                    None => {
+                        ok = false;
+                        last_reason = format!("{} 牧场暂无待产出倒计时", s.nickname);
+                    }
+                }
+            }
+            if ok && cond.ranch_empty_slots_gte.is_some_and(|n| empty_slots < n) {
+                ok = false;
+                last_reason = format!("{} 牧场空位 {empty_slots} 个未达阈值", s.nickname);
+            }
+            if ok && cond.ranch_harvestable_gte.is_some_and(|n| harvestable < n) {
+                ok = false;
+                last_reason = format!("{} 牧场可收项 {harvestable} 未达阈值", s.nickname);
+            }
+            if ok {
+                any_match = true;
+                break;
+            }
+        }
+        if !any_match {
+            return Ok(CondEval::Skip {
+                reason: last_reason,
+                warning: None,
+            });
+        }
+    }
+
+    if let Some(guard) = &cond.target_farm_growing {
+        let sessions = routine::ensure_target_sessions(state, accounts).await?;
+        let probe = &sessions[0];
+        let (target_gid, label) = if let Ok(gid) = guard.friend.trim().parse::<i64>() {
+            routine::resolve_friend_target(state, probe, Some(gid), None).await?
+        } else {
+            routine::resolve_friend_target(state, probe, None, Some(&guard.friend)).await?
+        };
+        let lands = if probe.gid == target_gid {
+            farm::all_lands(&probe.client).await?.lands
+        } else {
+            let enter = social::enter_farm(&probe.client, target_gid, 0).await?;
+            let _ = social::leave_farm(&probe.client, target_gid).await;
+            enter.lands
+        };
+        let growing = lands.iter().filter(|l| routine::is_growing(l)).count();
+        if growing < guard.min_growing {
+            let reason = format!("目标农场「{label}」生长中地块仅 {growing} 块（需 ≥ {} 块）", guard.min_growing);
+            return Ok(CondEval::Skip {
+                warning: guard.warn_if_unmet.then(|| reason.clone()),
+                reason,
+            });
+        }
+    }
+
+    Ok(CondEval::Pass)
+}
+
+async fn dispatch_step_action(
+    state: &Arc<ApiState>,
+    action: &StepAction,
+    accounts: Option<&[String]>,
+    dry_run: bool,
+) -> Result<Value> {
+    match action {
+        StepAction::FarmMaintain {
+            care,
+            harvest,
+            replant,
+        } => {
+            routine::run_routine_all(
+                state,
+                accounts,
+                RoutineOptions {
+                    farm: Some(FarmMaintainOptions {
+                        care: *care,
+                        harvest: *harvest,
+                        replant: *replant,
+                        dry_run,
+                    }),
+                    ranch: None,
+                    daily: None,
+                    dry_run,
+                },
+            )
+            .await
+        }
+        StepAction::FarmFertilize {
+            fertilizer,
+            harvest_after,
+        } => {
+            let fid = actions::parse_fertilizer_id(Some(&Value::String(fertilizer.clone())))?;
+            actions::run_farm_fertilize(state, accounts, fid, *harvest_after, dry_run).await
+        }
+        StepAction::FarmPlant {
+            crop,
+            prefer_crops,
+            strategy,
+            auto_buy,
+            remove_dead,
+        } => {
+            if let Some(c) = crop.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                actions::run_farm_plant(state, accounts, c, *auto_buy, *remove_dead, dry_run).await
+            } else {
+                let strat = FarmPlantStrategy::parse(strategy.as_deref())?;
+                actions::run_farm_plant_smart(
+                    state,
+                    accounts,
+                    prefer_crops,
+                    strat,
+                    *auto_buy,
+                    *remove_dead,
+                    dry_run,
+                )
+                .await
+            }
+        }
+        StepAction::RanchMaintain {
+            clean,
+            produce,
+            harvest,
+        } => {
+            routine::run_routine_all(
+                state,
+                accounts,
+                RoutineOptions {
+                    farm: None,
+                    ranch: Some(RanchMaintainOptions {
+                        clean: *clean,
+                        produce: *produce,
+                        harvest: *harvest,
+                        dry_run,
+                    }),
+                    daily: None,
+                    dry_run,
+                },
+            )
+            .await
+        }
+        StepAction::RanchFeed {
+            bucket_type,
+            harvest_after,
+        } => actions::run_ranch_feed(state, accounts, *bucket_type, *harvest_after, dry_run).await,
+        StepAction::RanchStock {
+            animal,
+            strategy,
+            auto_buy,
+        } => {
+            let strat = RanchStockStrategy::parse(Some(strategy))?;
+            actions::run_ranch_stock(
+                state,
+                accounts,
+                animal.as_deref(),
+                strat,
+                *auto_buy,
+                dry_run,
+            )
+            .await
+        }
+        StepAction::DailyClaim {
+            tasks,
+            friend_interact,
+            share,
+            farm_mall,
+            ranch_mall,
+            email,
+            red_packet,
+            illustrated,
+            dog_gifts,
+            month_card,
+        } => {
+            routine::run_routine_all(
+                state,
+                accounts,
+                RoutineOptions {
+                    farm: None,
+                    ranch: None,
+                    daily: Some(DailyClaimOptions {
+                        tasks: *tasks,
+                        friend_interact: *friend_interact,
+                        share: *share,
+                        farm_mall: *farm_mall,
+                        ranch_mall: *ranch_mall,
+                        email: *email,
+                        red_packet: *red_packet,
+                        illustrated: *illustrated,
+                        dog_gifts: *dog_gifts,
+                        month_card: *month_card,
+                        dry_run,
+                    }),
+                    dry_run,
+                },
+            )
+            .await
+        }
+        StepAction::DailyRoutine {
+            farm,
+            ranch,
+            daily,
+            replant,
+        } => {
+            routine::run_routine_all(
+                state,
+                accounts,
+                RoutineOptions {
+                    farm: farm.then_some(FarmMaintainOptions {
+                        care: true,
+                        harvest: true,
+                        replant: *replant,
+                        dry_run,
+                    }),
+                    ranch: ranch.then_some(RanchMaintainOptions {
+                        clean: true,
+                        produce: true,
+                        harvest: true,
+                        dry_run,
+                    }),
+                    daily: daily.then_some(DailyClaimOptions {
+                        dry_run,
+                        ..Default::default()
+                    }),
+                    dry_run,
+                },
+            )
+            .await
+        }
+        StepAction::FriendBatch {
+            mode,
+            host_gid,
+            friend_name,
+            put_account,
+            clean_account,
+            max_rounds,
+            weed,
+            bug,
+            water,
+        } => {
+            let parsed = FriendBatchMode::parse(mode)?;
+            routine::run_friend_batch(
+                state,
+                accounts,
+                FriendBatchRequest {
+                    host_gid: *host_gid,
+                    friend_name: friend_name.clone(),
+                    mode: parsed,
+                    put_account: put_account.clone(),
+                    clean_account: clean_account.clone(),
+                    max_rounds: *max_rounds,
+                    weed: *weed,
+                    bug: *bug,
+                    water: *water,
+                    dry_run,
+                },
+            )
+            .await
+        }
+        StepAction::FriendSteal {
+            host_gid,
+            friend_name,
+            farm,
+            ranch,
+        } => {
+            actions::run_friend_steal(
+                state,
+                accounts,
+                *host_gid,
+                friend_name.as_deref(),
+                *farm,
+                *ranch,
+                dry_run,
+            )
+            .await
+        }
+        StepAction::RpcCall {
+            category,
+            method,
+            params,
+        } => {
+            if dry_run {
+                return Ok(json!({
+                    "dry_run": true,
+                    "would_call": format!("{category}.{method}"),
+                    "params": params,
+                }));
+            }
+            let sessions = routine::ensure_target_sessions(state, accounts).await?;
+            let is_write = qqfarm_api::catalog()
+                .iter()
+                .find(|e| e.category == category && e.method == method)
+                .is_some_and(|e| e.writes);
+            let mut results = Vec::new();
+            for s in sessions {
+                let res = if is_write {
+                    s.write_throttle
+                        .run(|| crate::dispatch::dispatch(&s.client, category, method, params))
+                        .await
+                } else {
+                    crate::dispatch::dispatch(&s.client, category, method, params).await
+                };
+                match res {
+                    Ok(v) => results.push(json!({ "nickname": s.nickname, "ok": true, "result": v })),
+                    Err(e) => results.push(json!({ "nickname": s.nickname, "ok": false, "error": format!("{e:#}") })),
+                }
+            }
+            Ok(json!({ "ok": true, "accounts": results }))
+        }
+        StepAction::Delay { seconds } => {
+            if !dry_run && *seconds > 0 {
+                tokio::time::sleep(Duration::from_secs((*seconds).min(MAX_DELAY_SECS))).await;
+            }
+            Ok(json!({ "delayed_seconds": seconds }))
+        }
+    }
+}
+
+/// 从单步返回 JSON 中提取：(是否有实际工作, 人类可读摘要, 错误列表)。
+fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, Vec<String>) {
+    let mut errs = Vec::new();
+    if let Some(arr) = value.get("accounts").and_then(Value::as_array) {
+        for acc in arr {
+            let nick = acc.get("nickname").and_then(Value::as_str).unwrap_or("");
+            for key in ["errors"] {
+                if let Some(es) = acc.get(key).and_then(Value::as_array) {
+                    for e in es.iter().filter_map(Value::as_str) {
+                        errs.push(format!("[{nick}] {e}"));
+                    }
+                }
+            }
+            for sub in ["farm", "ranch", "daily"] {
+                if let Some(es) = acc
+                    .get(sub)
+                    .and_then(|v| v.get("errors"))
+                    .and_then(Value::as_array)
+                {
+                    for e in es.iter().filter_map(Value::as_str) {
+                        errs.push(format!("[{nick}/{sub}] {e}"));
+                    }
+                }
+            }
+            if let Some(e) = acc.get("error").and_then(Value::as_str) {
+                errs.push(format!("[{nick}] {e}"));
+            }
+        }
+    }
+    if let Some(es) = value.get("errors").and_then(Value::as_array) {
+        for e in es.iter().filter_map(Value::as_str) {
+            errs.push(e.to_string());
+        }
+    }
+
+    let sum_u64 = |field: &str| -> u64 {
+        value
+            .get("accounts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get(field).and_then(Value::as_u64))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let sum_nested = |sub: &str, field: &str| -> u64 {
+        value
+            .get("accounts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get(sub).and_then(|s| s.get(field)).and_then(Value::as_u64))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+
+    match action {
+        StepAction::FarmMaintain { .. } => {
+            let cared = sum_nested("farm", "cared");
+            let harvested = sum_nested("farm", "harvested");
+            let planted = sum_nested("farm", "planted");
+            let did = cared + harvested + planted > 0;
+            (
+                did,
+                format!("农场维护：务农{cared}/收{harvested}/种{planted}"),
+                errs,
+            )
+        }
+        StepAction::FarmFertilize { .. } => {
+            let fert = sum_u64("fertilized");
+            let harv = sum_u64("harvested");
+            let did = fert + harv > 0;
+            (did, format!("农场施肥：施{fert}块/收{harv}块"), errs)
+        }
+        StepAction::FarmPlant { .. } => {
+            let planted = sum_u64("planted") + sum_u64("would_plant");
+            let bought = sum_u64("bought_seeds") + sum_u64("planned_buy");
+            let cost = sum_u64("cost_gold") + sum_u64("estimated_cost_gold");
+            let did = planted + bought > 0;
+            (
+                did,
+                format!("农场补种：种{planted}块/买{bought}粒(花费{cost}金币)"),
+                errs,
+            )
+        }
+        StepAction::RanchMaintain { .. } => {
+            let clean = sum_nested("ranch", "cleaned_hazards");
+            let prod = sum_nested("ranch", "triggered_produce");
+            let harv = sum_nested("ranch", "harvested_shelves")
+                + sum_nested("ranch", "harvested_animals");
+            let did = clean + prod + harv > 0;
+            (
+                did,
+                format!("牧场维护：清理{clean}/产出{prod}/收获{harv}"),
+                errs,
+            )
+        }
+        StepAction::RanchFeed { .. } => {
+            let fed = sum_u64("fed");
+            let did = fed > 0;
+            (did, format!("牧场罐头催产：{fed}只"), errs)
+        }
+        StepAction::RanchStock { .. } => {
+            let placed = sum_u64("placed_total");
+            let cost = sum_u64("cost_gold");
+            let did = placed > 0;
+            (
+                did,
+                format!("牧场补栏：放养{placed}只(花费{cost}金币)"),
+                errs,
+            )
+        }
+        StepAction::FriendBatch { mode, .. } => {
+            let target = value
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("好友");
+            if mode.eq_ignore_ascii_case("loop") {
+                let pb = value
+                    .get("total_put_bugs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let pw = value
+                    .get("total_put_weeds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let rounds = value.get("rounds").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    pb + pw > 0,
+                    format!("互刷「{target}」{rounds}轮：放虫{pb}/放草{pw}"),
+                    errs,
+                )
+            } else {
+                let b = value.get("total_bugs").and_then(Value::as_u64).unwrap_or(0);
+                let w = value
+                    .get("total_weeds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                (
+                    b + w > 0,
+                    format!("好友「{target}」{mode}：虫{b}/草{w}"),
+                    errs,
+                )
+            }
+        }
+        StepAction::FriendSteal { .. } => {
+            let target = value
+                .get("target_name")
+                .and_then(Value::as_str)
+                .unwrap_or("好友");
+            let fs = value
+                .get("total_farm_stolen")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rs = value
+                .get("total_ranch_stolen_shelves")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (
+                fs + rs > 0,
+                format!("偷「{target}」：农场{fs}块/牧场{rs}货架"),
+                errs,
+            )
+        }
+        StepAction::Delay { seconds } => (false, format!("等待 {seconds}s"), errs),
+        StepAction::RpcCall {
+            category, method, ..
+        } => (true, format!("调用 {category}.{method}"), errs),
+        StepAction::DailyClaim { .. } | StepAction::DailyRoutine { .. } => {
+            (true, format!("执行 {}", action.label()), errs)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beijing_datetime_roundtrip_and_weekday() {
+        // 2026-12-13 是周日 (weekday == 7)
+        let ts = parse_beijing_datetime("2026-12-13 23:20").unwrap();
+        let dt = beijing_datetime(ts);
+        assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.minute), (2026, 12, 13, 23, 20));
+        assert_eq!(dt.weekday, 7);
+        assert_eq!(format_beijing_full(ts), "2026-12-13 23:20:00");
+        assert!(parse_beijing_datetime("2026-02-30 10:00").is_err());
+    }
+
+    #[test]
+    fn cron_schedule_parses_and_computes_next_beijing_minute() {
+        let cron = CronSchedule::parse("*/15 8-23 * * *").unwrap();
+        // 2026-12-13 07:50 BJ -> 下一个应为 08:00 BJ
+        let t1 = parse_beijing_datetime("2026-12-13 07:50").unwrap();
+        let next1 = cron.next_after(t1).unwrap();
+        assert_eq!(format_beijing_full(next1), "2026-12-13 08:00:00");
+
+        // 2026-12-13 08:00 BJ -> 下一个应为 08:15 BJ
+        let next2 = cron.next_after(next1).unwrap();
+        assert_eq!(format_beijing_full(next2), "2026-12-13 08:15:00");
+
+        assert!(CronSchedule::parse("*/0 * * * *").is_err());
+        assert!(CronSchedule::parse("* * *").is_err());
+    }
+
+    #[test]
+    fn daily_trigger_computes_next_run_correctly() {
+        let trig = WorkflowTrigger::Daily {
+            time: "23:20".to_string(),
+            days: vec![],
+        };
+        let before = parse_beijing_datetime("2026-12-13 23:00").unwrap();
+        let next = trig.next_run_after(before, None).unwrap();
+        assert_eq!(format_beijing_full(next), "2026-12-13 23:20:00");
+
+        let after_run = trig.next_run_after(next + 5, Some(next)).unwrap();
+        assert_eq!(format_beijing_full(after_run), "2026-12-14 23:20:00");
+    }
+
+    #[test]
+    fn workflow_store_persists_validates_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = WorkflowEngine::load(dir.path()).unwrap();
+        // 首次加载应自动预置 3 条内置工作流
+        assert!(engine.get("builtin-care").is_some());
+        assert!(engine.get("builtin-daily-claim").is_some());
+        assert!(engine.get("builtin-ripen-and-restock").is_some());
+        assert!(engine.get("builtin-care").unwrap().enabled);
+        assert!(!engine.get("builtin-ripen-and-restock").unwrap().enabled);
+
+        let wf = WorkflowDef {
+            id: "nightly-pest-loop".to_string(),
+            name: "每晚放虫草互刷".to_string(),
+            description: "测试流程".to_string(),
+            builtin: false,
+            enabled: true,
+            accounts: vec![],
+            per_account: false,
+            stagger_seconds: 0,
+            trigger: WorkflowTrigger::Daily {
+                time: "23:20".to_string(),
+                days: vec![],
+            },
+            steps: vec![WorkflowStep {
+                name: Some("双号互刷示例".to_string()),
+                accounts: vec![],
+                when: Some(StepCondition {
+                    time_before: Some("23:50".to_string()),
+                    ..Default::default()
+                }),
+                action: StepAction::FriendBatch {
+                    mode: "loop".to_string(),
+                    host_gid: None,
+                    friend_name: Some("target_friend".to_string()),
+                    put_account: Some("account_a".to_string()),
+                    clean_account: Some("account_b".to_string()),
+                    max_rounds: 10,
+                    weed: true,
+                    bug: true,
+                    water: false,
+                },
+            }],
+            on_error: "continue".to_string(),
+            created_at: 0,
+            updated_at: 0,
+            last_run_at: None,
+            last_status: None,
+            last_summary: None,
+            run_count: 0,
+        };
+
+        let res = engine.upsert(wf).unwrap();
+        assert_eq!(res.get("created").and_then(Value::as_bool), Some(true));
+
+        // 重新加载验证持久化
+        let reloaded = WorkflowEngine::load(dir.path()).unwrap();
+        assert!(reloaded.get("nightly-pest-loop").is_some());
+
+        // 写两条日志：1 条 noop + 1 条 ok，验证 only_meaningful 过滤
+        reloaded
+            .append_log(&WorkflowRunLog {
+                run_id: "r1".into(),
+                workflow_id: "nightly-pest-loop".into(),
+                workflow_name: "每晚放虫草互刷".into(),
+                trigger: "scheduled".into(),
+                started_at: 100,
+                started_at_bj: format_beijing_full(100),
+                elapsed_ms: 10,
+                status: "noop".into(),
+                meaningful: false,
+                summary: "无事".into(),
+                warnings: vec![],
+                errors: vec![],
+                steps: vec![],
+            })
+            .unwrap();
+        reloaded
+            .append_log(&WorkflowRunLog {
+                run_id: "r2".into(),
+                workflow_id: "nightly-pest-loop".into(),
+                workflow_name: "每晚放虫草互刷".into(),
+                trigger: "scheduled".into(),
+                started_at: 200,
+                started_at_bj: format_beijing_full(200),
+                elapsed_ms: 50,
+                status: "ok".into(),
+                meaningful: true,
+                summary: "互刷目标农田完成".into(),
+                warnings: vec![],
+                errors: vec![],
+                steps: vec![],
+            })
+            .unwrap();
+
+        let all = reloaded
+            .query_logs(Some("nightly-pest-loop"), 10, false, false)
+            .unwrap();
+        assert_eq!(all.get("count").and_then(Value::as_u64), Some(2));
+
+        let meaningful = reloaded
+            .query_logs(Some("nightly-pest-loop"), 10, true, false)
+            .unwrap();
+        assert_eq!(meaningful.get("count").and_then(Value::as_u64), Some(1));
+
+        reloaded.delete("nightly-pest-loop").unwrap();
+        assert!(reloaded.get("nightly-pest-loop").is_none());
+    }
+}

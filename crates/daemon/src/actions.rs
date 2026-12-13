@@ -46,7 +46,7 @@ fn extract_land_mature_sec(land: &plantpb::LandInfo) -> Option<i64> {
 }
 
 /// 从一组地块中提取最早成熟时间（Unix 秒，仅限未来）。
-fn earliest_mature_sec(lands: &[plantpb::LandInfo], now: i64) -> Option<i64> {
+pub(crate) fn earliest_mature_sec(lands: &[plantpb::LandInfo], now: i64) -> Option<i64> {
     let mut earliest: Option<i64> = None;
     for land in lands {
         if !routine::is_growing(land) {
@@ -62,7 +62,7 @@ fn earliest_mature_sec(lands: &[plantpb::LandInfo], now: i64) -> Option<i64> {
 }
 
 /// 从一组牧场动物中提取最早产出/成熟时间（Unix 秒，仅限未来）。
-fn earliest_ranch_ready_sec(ranches: &[ranchpb::RanchDetail], now: i64) -> Option<i64> {
+pub(crate) fn earliest_ranch_ready_sec(ranches: &[ranchpb::RanchDetail], now: i64) -> Option<i64> {
     let mut earliest: Option<i64> = None;
     for r in ranches {
         for a in &r.animals {
@@ -152,7 +152,7 @@ fn calc_buyable_qty(need: i64, goods: &shoppb::GoodsInfo) -> i64 {
     }
 }
 
-async fn fetch_own_ranch_detail(session: &Session) -> Result<ranchpb::GetRanchDetailReply> {
+pub(crate) async fn fetch_own_ranch_detail(session: &Session) -> Result<ranchpb::GetRanchDetailReply> {
     let client = &session.client;
     match ranch::get_ranch_detail(client, client.gid(), &[]).await {
         Ok(reply) => Ok(reply),
@@ -601,6 +601,499 @@ async fn plant_account(
         "cost_gold": cost_gold,
         "planted": planted,
         "note": note,
+        "errors": errors,
+    })
+}
+
+// ==================== 2b. 智能策略补种（优先指定种子 -> 背包余种 -> 商店最高档） ====================
+
+/// 农场智能补种策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FarmPlantStrategy {
+    /// 优先种 `prefer_crops`（先用背包）-> 背包其它单格种子 -> 自动买商店已解锁最高价单格种子。
+    PreferThenHighest,
+    /// 仅消耗背包现有单格种子（优先 `prefer_crops`），不自动买。
+    BagFirst,
+    /// 直接按商店已解锁最高价单格种子补满（先耗背包该种子，不够则买）。
+    HighestUnlocked,
+}
+
+impl FarmPlantStrategy {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw
+            .map(str::trim)
+            .unwrap_or("prefer_then_highest")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "prefer_then_highest" | "smart" => Ok(Self::PreferThenHighest),
+            "bag_first" | "bag" => Ok(Self::BagFirst),
+            "highest_unlocked" | "most_expensive" | "highest" => Ok(Self::HighestUnlocked),
+            other => bail!(
+                "不支持的补种策略「{other}」，可选 prefer_then_highest / bag_first / highest_unlocked"
+            ),
+        }
+    }
+}
+
+/// 挑选商店中已解锁、单格（size==1）且未耗尽限购的最高价种子。
+pub(crate) fn pick_highest_unlocked_seed(
+    goods_list: &[shoppb::GoodsInfo],
+) -> Option<(&'static catalog::PlantEntry, &shoppb::GoodsInfo)> {
+    goods_list
+        .iter()
+        .filter(|g| g.unlocked && (g.limit_count <= 0 || g.bought_num < g.limit_count))
+        .filter_map(|g| {
+            let plant = catalog::plant_by_seed_id(g.item_id)?;
+            (plant.size == 1).then_some((plant, g))
+        })
+        .max_by(|(p1, g1), (p2, g2)| g1.price.cmp(&g2.price).then_with(|| p1.seed_id.cmp(&p2.seed_id)))
+}
+
+pub async fn run_farm_plant_smart(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    prefer_crops: &[String],
+    strategy: FarmPlantStrategy,
+    auto_buy: bool,
+    remove_dead: bool,
+    dry_run: bool,
+) -> Result<Value> {
+    let started = Instant::now();
+    let mut preferred_seeds: Vec<&'static catalog::PlantEntry> = Vec::new();
+    for q in prefer_crops {
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = catalog::resolve_plant(trimmed)?;
+        if p.size == 1 && !preferred_seeds.iter().any(|x| x.seed_id == p.seed_id) {
+            preferred_seeds.push(p);
+        }
+    }
+
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut set = JoinSet::new();
+    for (idx, session) in sessions.into_iter().enumerate() {
+        let prefs = preferred_seeds.clone();
+        set.spawn(async move {
+            let res =
+                plant_account_smart(&session, &prefs, strategy, auto_buy, remove_dead, dry_run)
+                    .await;
+            (idx, res)
+        });
+    }
+
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(item) => ordered.push(item),
+            Err(error) => warn!(target: "actions", "策略补种并发任务异常: {error}"),
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "strategy": match strategy {
+            FarmPlantStrategy::PreferThenHighest => "prefer_then_highest",
+            FarmPlantStrategy::BagFirst => "bag_first",
+            FarmPlantStrategy::HighestUnlocked => "highest_unlocked",
+        },
+        "prefer_crops": prefer_crops,
+        "count": accounts.len(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": accounts,
+    }))
+}
+
+async fn plant_account_smart(
+    session: &Session,
+    preferred: &[&'static catalog::PlantEntry],
+    strategy: FarmPlantStrategy,
+    auto_buy: bool,
+    remove_dead: bool,
+    dry_run: bool,
+) -> Value {
+    let client = &session.client;
+    let mut errors = Vec::new();
+
+    let lands_reply = match farm::all_lands(client).await {
+        Ok(r) => r,
+        Err(error) => {
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "planted": 0,
+                "errors": [format!("查询地块失败: {error:#}")],
+            });
+        }
+    };
+
+    let mut empty_ids = Vec::new();
+    let mut dead_ids = Vec::new();
+    for land in &lands_reply.lands {
+        if !land.unlocked {
+            continue;
+        }
+        if land.plant.is_none() {
+            empty_ids.push(land.id);
+        } else if routine::is_dead(land) {
+            dead_ids.push(land.id);
+        }
+    }
+
+    let mut target_ids = empty_ids.clone();
+    if remove_dead {
+        target_ids.extend_from_slice(&dead_ids);
+    }
+    if target_ids.is_empty() {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "removed_dead": 0,
+            "bought_seeds": 0,
+            "cost_gold": 0,
+            "planted": 0,
+            "note": "当前无空地或枯萎地块可种",
+            "errors": errors,
+        });
+    }
+
+    // 统计背包全部单格种子数量
+    let mut bag_seeds: HashMap<i64, i64> = HashMap::new();
+    match farm::bag(client).await {
+        Ok(bag) => {
+            if let Some(item_bag) = bag.item_bag {
+                for it in item_bag.items {
+                    if it.count > 0 {
+                        if let Some(p) = catalog::plant_by_seed_id(it.id) {
+                            if p.size == 1 {
+                                *bag_seeds.entry(it.id).or_insert(0) += it.count;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => errors.push(format!("查询背包失败: {error:#}")),
+    }
+
+    // 按策略为每块目标地块分配种子
+    let mut plan: Vec<(i64, i64)> = Vec::new(); // (land_id, seed_id)
+    let mut cursor = 0usize;
+
+    // 1) 优先消费背包中的 preferred 种子
+    if strategy != FarmPlantStrategy::HighestUnlocked {
+        for p in preferred {
+            let have = bag_seeds.get(&p.seed_id).copied().unwrap_or(0).max(0) as usize;
+            let take = have.min(target_ids.len().saturating_sub(cursor));
+            for _ in 0..take {
+                plan.push((target_ids[cursor], p.seed_id));
+                cursor += 1;
+            }
+            if take > 0 {
+                *bag_seeds.entry(p.seed_id).or_insert(0) -= take as i64;
+            }
+        }
+
+        // 2) 其次消费背包中其它单格种子（按 seed_id 降序优先较高等级）
+        if cursor < target_ids.len() {
+            let mut others: Vec<(i64, i64)> = bag_seeds
+                .iter()
+                .filter(|(_, &cnt)| cnt > 0)
+                .map(|(&id, &cnt)| (id, cnt))
+                .collect();
+            others.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (seed_id, cnt) in others {
+                let take = (cnt as usize).min(target_ids.len().saturating_sub(cursor));
+                for _ in 0..take {
+                    plan.push((target_ids[cursor], seed_id));
+                    cursor += 1;
+                }
+                if cursor >= target_ids.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3) 仍有剩余空位且允许自动购买时，从种子商店挑选已解锁最高价单格种子补齐
+    let mut bought_seeds = 0i64;
+    let mut cost_gold = 0i64;
+    let mut bought_crop_name: Option<String> = None;
+
+    let remain = target_ids.len().saturating_sub(cursor);
+    if remain > 0 && (auto_buy && strategy != FarmPlantStrategy::BagFirst) {
+        match shop::shop_info(client, 2).await {
+            Ok(info) => {
+                if let Some((best_plant, goods)) = pick_highest_unlocked_seed(&info.goods_list) {
+                    // HighestUnlocked 策略先消费背包里已有该种子
+                    if strategy == FarmPlantStrategy::HighestUnlocked {
+                        let have = bag_seeds
+                            .get(&best_plant.seed_id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(0) as usize;
+                        let take = have.min(target_ids.len().saturating_sub(cursor));
+                        for _ in 0..take {
+                            plan.push((target_ids[cursor], best_plant.seed_id));
+                            cursor += 1;
+                        }
+                    }
+                    let need_buy = target_ids.len().saturating_sub(cursor) as i64;
+                    let buy_qty = calc_buyable_qty(need_buy, goods);
+                    if buy_qty > 0 {
+                        bought_crop_name = Some(best_plant.name.clone());
+                        if dry_run {
+                            bought_seeds = buy_qty;
+                            cost_gold = buy_qty * goods.price;
+                            for _ in 0..(buy_qty as usize) {
+                                plan.push((target_ids[cursor], best_plant.seed_id));
+                                cursor += 1;
+                            }
+                        } else {
+                            match session
+                                .write_throttle
+                                .run(|| shop::buy_goods(client, goods.id, buy_qty, goods.price))
+                                .await
+                            {
+                                Ok(_) => {
+                                    bought_seeds = buy_qty;
+                                    cost_gold = buy_qty * goods.price;
+                                    for _ in 0..(buy_qty as usize) {
+                                        plan.push((target_ids[cursor], best_plant.seed_id));
+                                        cursor += 1;
+                                    }
+                                }
+                                Err(error) => errors.push(format!(
+                                    "购买「{}」种子 x{buy_qty} 失败: {error:#}",
+                                    best_plant.name
+                                )),
+                            }
+                        }
+                    }
+                } else {
+                    errors.push("种子商店未找到已解锁的可买单格种子".to_string());
+                }
+            }
+            Err(error) => errors.push(format!("查询种子商店失败: {error:#}")),
+        }
+    }
+
+    if dry_run {
+        let mut by_crop: HashMap<&'static str, usize> = HashMap::new();
+        for &(_, seed_id) in &plan {
+            let name = catalog::plant_by_seed_id(seed_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("未知作物");
+            *by_crop.entry(name).or_insert(0) += 1;
+        }
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "empty_lands": empty_ids.len(),
+            "dead_lands": dead_ids.len(),
+            "planned_buy": bought_seeds,
+            "bought_crop": bought_crop_name,
+            "estimated_cost_gold": cost_gold,
+            "would_plant": plan.len(),
+            "plan_by_crop": by_crop,
+            "errors": errors,
+        });
+    }
+
+    // 先清枯茬
+    let mut removed_dead = 0usize;
+    let mut dead_removed_ok = true;
+    if remove_dead && !dead_ids.is_empty() {
+        match session
+            .write_throttle
+            .run(|| farm::remove_plant(client, &dead_ids))
+            .await
+        {
+            Ok(_) => removed_dead = dead_ids.len(),
+            Err(error) => {
+                dead_removed_ok = false;
+                errors.push(format!("铲除枯萎残茬失败: {error:#}"));
+            }
+        }
+    }
+
+    let final_plan: Vec<(i64, i64)> = if dead_removed_ok {
+        plan
+    } else {
+        plan.into_iter()
+            .filter(|(id, _)| !dead_ids.contains(id))
+            .collect()
+    };
+
+    let mut planted = 0usize;
+    let mut by_crop: HashMap<&'static str, usize> = HashMap::new();
+    if !final_plan.is_empty() {
+        match session
+            .write_throttle
+            .run(|| farm::plant(client, &final_plan))
+            .await
+        {
+            Ok(_) => {
+                planted = final_plan.len();
+                for &(_, seed_id) in &final_plan {
+                    let name = catalog::plant_by_seed_id(seed_id)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("未知作物");
+                    *by_crop.entry(name).or_insert(0) += 1;
+                }
+            }
+            Err(error) => errors.push(format!("播种失败: {error:#}")),
+        }
+    }
+
+    json!({
+        "account_id": session.account_id,
+        "nickname": session.nickname,
+        "removed_dead": removed_dead,
+        "bought_seeds": bought_seeds,
+        "bought_crop": bought_crop_name,
+        "cost_gold": cost_gold,
+        "planted": planted,
+        "planted_by_crop": by_crop,
+        "errors": errors,
+    })
+}
+
+// ==================== 2c. 牧场罐头催产（可选催产后立即收获） ====================
+
+/// 跨账号并发用罐头加速牧场动物（`bucket_type`: `1`=高级罐头、`2`=普通罐头），
+/// 开启 `harvest_after=true` 时催产后立即触发产出并收获货架与成熟动物。
+pub async fn run_ranch_feed(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    bucket_type: i32,
+    harvest_after: bool,
+    dry_run: bool,
+) -> Result<Value> {
+    if !matches!(bucket_type, 1 | 2) {
+        bail!("无效的 bucket_type={bucket_type}（1=高级罐头，2=普通罐头）");
+    }
+    let started = Instant::now();
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut set = JoinSet::new();
+    for (idx, session) in sessions.into_iter().enumerate() {
+        set.spawn(async move {
+            let res = feed_ranch_account(&session, bucket_type, harvest_after, dry_run).await;
+            (idx, res)
+        });
+    }
+
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(item) => ordered.push(item),
+            Err(error) => warn!(target: "actions", "牧场罐头催产并发任务异常: {error}"),
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "bucket_type": bucket_type,
+        "bucket_name": if bucket_type == 1 { "高级罐头" } else { "普通罐头" },
+        "harvest_after": harvest_after,
+        "count": accounts.len(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": accounts,
+    }))
+}
+
+async fn feed_ranch_account(
+    session: &Session,
+    bucket_type: i32,
+    harvest_after: bool,
+    dry_run: bool,
+) -> Value {
+    let client = &session.client;
+    let mut errors = Vec::new();
+
+    let detail = match fetch_own_ranch_detail(session).await {
+        Ok(d) => d,
+        Err(error) => {
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "fed": 0,
+                "errors": [format!("查询牧场失败: {error:#}")],
+            });
+        }
+    };
+
+    let targets: Vec<ranchpb::AnimalRef> = detail
+        .ranches
+        .iter()
+        .flat_map(|r| {
+            r.animals
+                .iter()
+                .filter(|a| a.can_feed && !a.limited_can_used)
+                .map(move |a| ranchpb::AnimalRef {
+                    ranch_inst_id: r.ranch_inst_id,
+                    animal_inst_id: a.animal_inst_id,
+                })
+        })
+        .collect();
+
+    if targets.is_empty() {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "feedable": 0,
+            "fed": 0,
+            "note": "当前无可用罐头加速的动物",
+            "errors": errors,
+        });
+    }
+
+    if dry_run {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "feedable": targets.len(),
+            "fed": 0,
+            "errors": errors,
+        });
+    }
+
+    let mut fed = 0usize;
+    match session
+        .write_throttle
+        .run(|| ranch::feed_animal(client, targets.clone(), bucket_type))
+        .await
+    {
+        Ok(_) => fed = targets.len(),
+        Err(error) => errors.push(format!("罐头催产失败: {error:#}")),
+    }
+
+    let harvest_report = if harvest_after {
+        let opts = routine::RanchMaintainOptions {
+            clean: true,
+            produce: true,
+            harvest: true,
+            dry_run: false,
+        };
+        Some(routine::maintain_ranch(session, &opts).await)
+    } else {
+        None
+    };
+
+    json!({
+        "account_id": session.account_id,
+        "nickname": session.nickname,
+        "feedable": targets.len(),
+        "fed": fed,
+        "harvest": harvest_report,
         "errors": errors,
     })
 }

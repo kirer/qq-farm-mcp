@@ -41,7 +41,7 @@ bash scripts/check-upstream-sync.sh
 | **P1（协议定义）** | `upstream/core/src/proto/*.proto`<br>`upstream/core/src/services/ranch-codec.js` | `crates/proto/proto/*.proto`<br>`crates/proto/proto/ranchpb.proto`<br>`crates/proto/src/lib.rs` | **必须**，有新增/改动字段或 RPC 时同步 |
 | **P1（网关/推送）** | `upstream/core/src/utils/network.js` | `crates/gateway/src/lib.rs`<br>`crates/daemon/src/keepalive.rs` | **必须**，核对 URL 参数与推送解码 |
 | **P1（游戏静态字典）** | `upstream/core/src/gameConfig/{ItemInfo,EventItems,TravelItems,Plant,EventPlants,RanchManual}.json` | `crates/daemon/assets/game_catalog.json` | **按需同步**：运行 `node scripts/sync-game-catalog.mjs` 重新生成内嵌中文字典 |
-| **P2（游戏接口与日常规则）** | `upstream/core/src/services/{farm*,mall,share,friend*,ranch*,email,dog-skill-gifts,activity,task,shop,qqvip}.js` | `crates/api/src/*.rs`<br>`crates/daemon/src/{dispatch,overview,routine,actions,tasks,mcp}.rs` | **按需同步**：接口签名/错误码/限购解析/任务条件有变则同步 |
+| **P2（游戏接口与日常规则）** | `upstream/core/src/services/{farm*,mall,share,friend*,ranch*,email,dog-skill-gifts,activity,task,shop,qqvip}.js` | `crates/api/src/*.rs`<br>`crates/daemon/src/{dispatch,overview,routine,actions,workflow,mcp}.rs` | **按需同步**：接口签名/错误码/限购解析/任务条件有变则同步 |
 | **可忽略** | `upstream/web/`、`upstream/core/src/controllers/`、`evolution-*.js` | — | **无需同步** |
 
 #### 已知的 Rust 侧合理差异（同步 proto 时勿误覆盖）
@@ -53,19 +53,24 @@ bash scripts/check-upstream-sync.sh
 
 ### 第 3 步：Rust MCP 架构约束
 
-1. **高阶批处理优先（拒绝让 LLM 当 `for` 循环）**：
-   - 高频、多账号、确定性流程必须下沉到 `crates/daemon/src/{routine,actions,overview}.rs`，通过高阶 MCP 工具（`overview`、`daily_routine`、`farm_maintain`、`farm_fertilize`、`farm_plant`、`ranch_maintain`、`ranch_stock`、`daily_claim`、`friend_batch`、`friend_steal`）1 次调用完成。
+1. **统一工作流引擎优先（拒绝让 LLM 当 `for` 循环，也拒绝让 Agent 定时任务做高频轮询）**：
+   - 高频、多账号、确定性流程下沉到 `crates/daemon/src/{routine,actions,workflow,overview}.rs`，对外仅暴露精简的 **21 个 MCP 工具**（`overview` 负责只读汇总，5 个 `workflows_*` 统一承接内置巡检、自定义定时编排、即席 `steps` 执行与持久化日志，7 个 `*_call` 兜底长尾 RPC）。
+   - 首次启动自动预置 3 个通用内置工作流（`builtin-care`、`builtin-daily-claim`、`builtin-ripen-and-restock`），私人好友互刷/偷菜等个性化流程仅由用户通过 `workflows_upsert` 保存在本地 `/data/workflows.json`，绝不硬编码进代码库。
    - 底层 `*_call`（`dispatch.rs`）默认剥离 `raw_base64`，并对地块写操作、`AllLands`/`Enter`、`AllCells`、`ShopInfo` 做紧凑输出（传 `detail: true` 可取全量）。
 2. **单账号写节流 + 跨账号并发 + 断线自动重连**：
-   - 单账号持有独立 `WriteThrottle`（串行、350ms 最小间隔、瞬态限流退避重试）；多账号使用 `tokio::task::JoinSet` 并发。
+   - 单账号持有独立 `WriteThrottle`（串行、350ms 最小间隔、瞬态限流退避重试）；多账号使用 `tokio::task::JoinSet` 并发，`per_account` 工作流支持 `stagger_seconds` 账号错峰。
    - `Manager` 内置 30s 退避重连守护与按需重连（尊重手动 `disconnect`），所有工具支持传账号 ID / 昵称 / GID。
 3. **默认日常安全约定（不可擅自改回）**：
-   - **收菜与牧场收获后不主动种菜/养殖**：`TaskConfig::auto_replant` 与 `farm_maintain.replant` 默认 `false`；`ranch_maintain` 不自动放养幼崽、不自动消耗加速罐头。
+   - **收菜与牧场收获后不主动种菜/养殖**：内置 `builtin-care` 的 `farm_maintain.replant` 默认 `false`；`ranch_maintain` 不自动放养幼崽、不自动消耗加速罐头；含主动催熟与补种补栏的 `builtin-ripen-and-restock` 默认 `enabled: false`。
    - **每日任务随机好友互动仅帮忙清理**：缺「好友互动」任务时随机帮好友清虫/清草，**绝不放虫放草**，完成后必调 `Leave`。
    - **每日福利过滤**：过滤 `ad_only` / `ad_id > 0` / `share_only` / `is_owned` / 今日限购已满项；每日分享结合 `DailyTracker` 当日去重。
    - **BasicNotify 防归零**：`keepalive.rs` 仅在 `level > 0`、`gold > 0`、`exp > 0` 时更新内存快照。
 4. **工具与技能文档同步**：
    - 新增/修改 MCP 工具时同步更新 `crates/daemon/src/mcp.rs`（含单测 `tool_list_is_complete`）、`skills/qqfarm/SKILL.md` 及本机已安装副本 `~/.config/magpie/library/skills/qqfarm/SKILL.md`。
+5. **版本管理与更新日志（SemVer）**：
+   - 唯一版本号真源为根目录 `Cargo.toml` 的 `[workspace.package].version`（所有子 crate 通过 `version.workspace = true` 继承，运行时经 `/health`、`status`、`initialize` 与启动日志对外暴露）。
+   - 遵循语义化版本：`PATCH`（修复/小同步）、`MINOR`（新增向后兼容功能或重大架构迭代，0.x 阶段工具面调整亦升 MINOR）、`MAJOR`（1.0+ 破坏性变更）。
+   - 每次功能迭代或上游同步合并前，更新 `CHANGELOG.md`（先记在 `[Unreleased]`，发版时提升为 `[X.Y.Z] - YYYY-MM-DD`，同步递增 `Cargo.toml` 版本号并执行 `cargo check` 刷新 `Cargo.lock`；发版打 Tag 使用 `vX.Y.Z`）。
 
 ---
 
@@ -89,6 +94,6 @@ docker logs --tail=30 qqfarm-daemon
 
 #### 线上冒烟验证
 1. `GET http://127.0.0.1:9527/health` 返回 `{"ok":true}`。
-2. MCP `tools/list` 工具数量符合预期（当前 27 个）。
-3. `status` / `overview` 全部已保存账号恢复在线，日志显示 `v3.9.0.1796372452 / wx` 与 `ver=1.18.1.14_20261210` 且无 `KickoutNotify`。
+2. MCP `tools/list` 工具数量符合预期（当前 21 个，含 5 个统一 `workflows_*` 工作流工具）。
+3. `status` / `overview` 全部已保存账号恢复在线，内置工作流（`builtin-care`、`builtin-daily-claim`、`builtin-ripen-and-restock`）已就绪，日志显示 `v3.9.0.1796372452 / wx` 与 `ver=1.18.1.14_20261210` 且无 `KickoutNotify`。
 4. 同步完成后更新本文件顶部的 `last_synced_main`，连同 `upstream` 子模块指针一起提交。

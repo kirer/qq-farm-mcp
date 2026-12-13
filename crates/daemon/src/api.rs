@@ -15,15 +15,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::manager::Manager;
-use crate::tasks::Scheduler;
 use crate::throttle::DailyTracker;
+use crate::workflow::WorkflowEngine;
 
 /// 请求上限，防止超大 body 打爆内存。
 const MAX_BODY: usize = 1024 * 1024;
 
 pub struct ApiState {
     pub manager: Arc<Manager>,
-    pub scheduler: Arc<Scheduler>,
+    pub workflows: Arc<WorkflowEngine>,
     pub login: Arc<crate::login::LoginFlow>,
     pub daily_tracker: Arc<DailyTracker>,
     pub token: String,
@@ -57,7 +57,12 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>) -> Result<()> {
 
     // 健康检查不需要令牌
     if path == "/health" {
-        return respond(&mut stream, 200, &json!({"ok": true})).await;
+        return respond(
+            &mut stream,
+            200,
+            &json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+        )
+        .await;
     }
 
     if !authorized(&authorization, &state.token) {
@@ -115,9 +120,10 @@ pub fn status(state: &Arc<ApiState>) -> Value {
 
     json!({
         "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "online_count": sessions.len(),
         "sessions": sessions,
-        "tasks": state.scheduler.config(),
+        "workflows": state.workflows.summary_for_status(),
     })
 }
 

@@ -1,51 +1,102 @@
 ---
 name: qqfarm
-description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、播种收获、浇水和除草、买卖道具、查看好友、串门偷菜、给指定好友批量放满或清除草虫、牧场收获与清理、领取每日任务和每日福利。当用户提到 QQ农场、牧场、偷菜、种地、浇水、收菜、放草放虫、清草清虫、每日任务、每日福利、账号概述时使用。
+description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、播种收获、浇水和除草、买卖道具、查看好友、串门偷菜、给指定好友批量放满或清除草虫、牧场收获与清理、领取每日任务和每日福利、编排和管理后台动态工作流。当用户提到 QQ农场、牧场、偷菜、种地、浇水、收菜、放草放虫、清草清虫、每日任务、每日福利、账号概述、定时任务、工作流时使用。
 ---
 
 # QQ 农场与牧场 MCP
 
-通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 27 个工具：20 个管理/高阶批处理工具 + 7 个底层业务分类工具）。
+通过常驻服务 `qqfarm-daemon` 的 MCP 端点操作游戏（共 **21 个工具**：3 个观测/元信息 + 6 个账号登录管理 + 5 个统一工作流引擎 + 7 个底层业务分类）。
 
 ## 核心原则
 
-1. **高频操作一律优先用高阶批处理工具（1 次调用并发完成全部账号）**：
-   - **查概述 / 状态** → 直接调 `overview { "auto_connect": false }`（跨账号并发查询，返回 `markdown_table`）。
-   - **日常一条龙 / 处理全部账号** → 直接调 `daily_routine {}`（一次调用在 daemon 内跨账号并发 + 单账号自动节流完成全部日常，严禁用底层 `*_call` 逐账号几十轮循环！）。
-   - **只打理农场/收菜** → `farm_maintain {}`（默认 `replant: false`，收完菜不主动补种）。
-   - **一键施肥** → `farm_fertilize {}`（支持普通化肥 `1011` / 有机化肥 `1012`，默认催熟后自动顺带收菜并返回最新成熟北京时间）。
-   - **一键种菜** → `farm_plant { "crop": "红薯" }`（支持中文名或种子 ID，自动先铲除枯萎残茬、按缺口买种并种满全部空地）。
-   - **只打理牧场/收获** → `ranch_maintain {}`（清理污物、触发产出、成熟动物与货架正常收获；不主动养殖、不消耗罐头）。
-   - **牧场补栏（买幼崽+放养）** → `ranch_stock {}`（自动按窝/棚匹配空位，默认挑已解锁最贵动物，也可传 `"animal": "鹅"` 指定动物）。
-   - **只领每日任务与福利** → `daily_claim {}`（含随机找 1 位好友清虫/清草完成每日任务，绝不放虫放草；领分享、农场免费农药/化肥礼包、牧场免费罐头礼包、邮件、红包、图鉴、狗礼、月卡）。
-   - **好友巡查/偷菜与偷牧场** → `friend_steal { "friend_name": "好友昵称" }`（一次完成农场+牧场进出与偷取，返回未成熟项的预计成熟北京时间，可加 `"dry_run": true` 仅巡查）。
-   - **指定好友批量放满草和虫子 / 批量清除草和虫子 / 双号循环互刷** → `friend_batch`（支持传 `host_gid` 或 `friend_name`，留空 `account_ids` 则用全部在线账号）。
-2. **多账号底层操作必须显式传 `account_id`**：仅当高阶工具未覆盖的细分需求（如买特定道具、看门狗/升级建筑）才调用底层 `*_call`，且多账号时务必显式传 `account_id`。
-3. **自动断线重连**：daemon 内置 30 秒退避重连守护，且调用高阶工具或 `*_call` 时遇到离线账号（非手动 `disconnect`）会自动按需重连；需要批量手动上线时传 `connect { "all": true }`。
-4. **节流与离场**：daemon 已为每个账号内置写操作节流队列与限流自动重试；手工调用 `social_call(Enter)` / `EnterHomestead` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
+1. **查状态一律直接调 `overview` / `status`**：
+   - 查多账号汇总、农场收菜倒计时、牧场产出倒计时、每日任务与福利待领状态 → 直接调 `overview { "auto_connect": false }`（返回已排好版的 `markdown_table`，向用户回复时统一用表格呈现）。
+   - 查在线会话、心跳与反作弊计数、工作流摘要 → `status {}`。
+2. **高频操作 & 自动化全部统一走工作流引擎（`workflows_*`）**：
+   - **触发内置通用流程** → `workflows_run { "id": "builtin-care" }`（日常农场+牧场维护，不补种不养殖）、`workflows_run { "id": "builtin-daily-claim" }`（每日任务+随机好友清虫草+全量每日福利）、`workflows_run { "id": "builtin-ripen-and-restock" }`（临近成熟催熟抢收+策略补种+牧场罐头催产+自动补栏）。
+   - **单次口头指令（临时执行、不落盘）** → 直接调 `workflows_run { "steps": [ ... ] }` 现场即席执行任意动作或组合流程（`farm_maintain` / `farm_fertilize` / `farm_plant` / `ranch_maintain` / `ranch_feed` / `ranch_stock` / `daily_claim` / `daily_routine` / `friend_batch` / `friend_steal` / `rpc_call` / `delay`），1 次调用在 daemon 内并发完成，**严禁用底层 `*_call` 做多轮循环**！
+   - **周期/定时/条件自动化** → **严禁用 Agent 自己的定时任务做高频轮询**！与用户敲定规则后，调用 `workflows_upsert` 将流程持久化写入 `/data/workflows.json`（0 Token、脱离 Agent 独立后台运行），用 `workflows_run { "id": "...", "dry_run": true }` 试跑确认，后续用 `workflows_logs` 查阅战报与告警，随时可用 `workflows_upsert` 增量修改。
+3. **底层 `*_call` 仅用于细分/长尾操作**：如查特定活动、买特定道具、看门狗/升级建筑等；多账号时务必显式传 `account_id`（支持 ID / 昵称 / GID）。
+4. **自动断线重连与节流离场**：daemon 内置 30 秒退避重连守护、按需重连与单账号写节流；手工调用 `social_call(Enter)` / `EnterHomestead` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
 
-## 高阶一键工具速查
+## 预置内置工作流（首次启动自动写入，可随时修改或停用）
 
-| 用户意图 | 首选工具 | 常用参数示例 |
+| ID | 默认状态 | 默认触发 | 说明 |
+| --- | --- | --- | --- |
+| `builtin-care` | **开启** | 每 600 秒（账号错峰 20s） | 农场打理水/草/虫并收成熟菜（`replant: false` 不补种）+ 牧场清理/触发产出/正常收获（不放养幼崽、不耗罐头） |
+| `builtin-daily-claim` | **开启** | 每 1800 秒（账号错峰 20s） | 每日任务（缺好友互动时随机帮 1 位好友清虫/清草，**绝不放虫放草**）+ 每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡 |
+| `builtin-ripen-and-restock` | **关闭** | 每 600 秒（账号错峰 5s） | 按单号独立判断：农场临近成熟（≤25 分钟）化肥催熟抢收 → 空地/枯茬策略补种（背包余种→商店最高档单格种子） → 牧场临近产出普通罐头催产抢收 → 牧场空位补栏（已解锁最贵动物） |
+
+> 修改内置工作流只需 `workflows_upsert` 传 `id` 和要改的字段即可，例如开启防偷催熟补种：`workflows_upsert { "id": "builtin-ripen-and-restock", "enabled": true }`；或调整巡检周期：`workflows_upsert { "id": "builtin-care", "trigger": { "type": "interval", "seconds": 300 } }`。
+
+## 常见意图速查（全部经由 `overview` / `workflows_run` / `workflows_upsert`）
+
+| 用户意图 | 推荐调用 | 参数示例 |
 | --- | --- | --- |
 | 查全部账号概述 | `overview` | `{ "auto_connect": false }` |
-| 一键日常一条龙（农场+牧场+任务+福利） | `daily_routine` | `{}`（全部在线账号）；可加 `"dry_run": true` 先预览 |
-| 仅农场务农与收菜（不主动种菜） | `farm_maintain` | `{}` 或 `{ "account_ids": ["..."], "replant": false }` |
-| 农场一键施肥（可选催熟后自动收菜） | `farm_fertilize` | `{ "fertilizer": "normal" }` 或 `{ "fertilizer_id": 1012, "harvest_after": true }` |
-| 农场一键清枯茬 + 自动买种 + 种满空地 | `farm_plant` | `{ "crop": "红薯" }`（支持中文名或种子 ID；可加 `"dry_run": true` 预览花费） |
-| 仅牧场清理/触发产出/正常收获（不养殖） | `ranch_maintain` | `{}` 或 `{ "account_ids": ["..."] }` |
-| 牧场一键补栏（按窝/棚买幼崽并放满） | `ranch_stock` | `{ "strategy": "most_expensive" }` 或 `{ "animal": "鹅", "dry_run": true }` |
-| 仅领每日任务（随机好友清虫清草）与每日福利 | `daily_claim` | `{}`（覆盖分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡） |
-| 好友农场+牧场一键巡查与偷菜/偷产物 | `friend_steal` | `{ "friend_name": "1m2" }`（加 `"dry_run": true` 仅看状态与预计成熟时间） |
-| 指定好友批量**放满草和虫子** | `friend_batch` | `{ "mode": "put", "friend_name": "好友昵称" }` 或 `{ "mode": "put", "host_gid": 123456 }` |
-| 指定好友批量**清除草和虫子** | `friend_batch` | `{ "mode": "clean", "friend_name": "好友昵称" }`（可选 `"water": true`） |
-| **双号循环互刷**（A 放满 → B 清理，反复至额度耗尽） | `friend_batch` | `{ "mode": "loop", "friend_name": "TWT", "put_account": "Kirer", "clean_account": "自然而然" }`（1 次调用 3~5 秒跑完全部轮次，严禁手工循环调 `farm_call`！） |
-| 查看/修改后台自动巡检策略 | `tasks` / `tasks_update` | `{ "auto_replant": false, "auto_ranch": true, "auto_daily_benefits": true, "auto_friend_interact": true }` |
+| 立即跑一遍农场+牧场日常维护 | `workflows_run` | `{ "id": "builtin-care" }` |
+| 立即领每日任务与全部每日福利 | `workflows_run` | `{ "id": "builtin-daily-claim" }` |
+| 一键日常一条龙（农场+牧场+每日） | `workflows_run` | `{ "steps": [{ "action": "daily_routine" }] }` |
+| 一键施肥（可选催熟后自动收菜） | `workflows_run` | `{ "steps": [{ "action": "farm_fertilize", "fertilizer": "normal", "harvest_after": true }] }` |
+| 一键清枯茬 + 买种 + 种满指定作物 | `workflows_run` | `{ "steps": [{ "action": "farm_plant", "crop": "红薯" }] }`（或 `strategy: "prefer_then_highest", prefer_crops: ["红薯"]`） |
+| 牧场一键补栏（按窝/棚买幼崽放满） | `workflows_run` | `{ "steps": [{ "action": "ranch_stock", "strategy": "most_expensive" }] }`（或 `"animal": "鹅"`） |
+| 好友农场+牧场巡查与偷取 | `workflows_run` | `{ "steps": [{ "action": "friend_steal", "friend_name": "好友昵称" }] }`（加 `"dry_run": true` 仅巡查） |
+| 指定好友批量**放满草和虫子** | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "put", "friend_name": "好友昵称" }] }` |
+| 指定好友批量**清除草和虫子** | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "clean", "friend_name": "好友昵称" }] }` |
+| **双号循环互刷**（A 放满 → B 清净至额度耗尽） | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "loop", "friend_name": "目标好友", "put_account": "账号A", "clean_account": "账号B" }] }` |
+| 查看所有内置/自定义工作流 | `workflows_list` | `{}` |
+| 新建或增量修改后台工作流 | `workflows_upsert` | `{ "id": "...", "trigger": { ... }, "steps": [ ... ] }` |
+| 查看后台工作流执行战报与告警 | `workflows_logs` | `{ "only_meaningful": true, "limit": 20 }`（传 `include_steps: true` 看每步详情） |
+| 删除指定工作流 | `workflows_delete` | `{ "id": "..." }` |
 
-### 默认安全约定（已内置于高阶工具与后台定时任务）
-- **收菜与牧场收获后不主动种菜/养殖**：`replant` / `auto_replant` 默认为 `false`，牧场绝不自动放养幼崽。
+> `workflows_run` 即席执行时，顶层可传 `accounts` / `account_id`（指定目标账号，留空默认全部在线账号）、`per_account`、`stagger_seconds`、`on_error`、`dry_run`（安全预览不写入）、`save_log`（是否记入日志，默认 `false`）。
+
+## 自定义动态工作流（`workflows_upsert`，0 Token 独立执行）
+
+- **4 种北京时间触发器**：
+  - `interval`：`{ "type": "interval", "seconds": 600 }`（最小 60s）
+  - `daily`：`{ "type": "daily", "time": "23:20", "days": [1,2,3,4,5,6,7] }`（`days` 可省略）
+  - `cron`：`{ "type": "cron", "expr": "*/10 * * * *" }`（标准 5 段，周日支持 0 或 7）
+  - `once`：`{ "type": "once", "at": "2026-12-13 18:15" }`（触发一次后自动停用）
+- **12 种动作（`action`）**：
+  - `farm_maintain`、`farm_fertilize`、`farm_plant`
+  - `ranch_maintain`、`ranch_feed`（`bucket_type: 1` 高级罐头 / `2` 普通罐头）、`ranch_stock`
+  - `daily_claim`、`daily_routine`
+  - `friend_batch`（`put` / `clean` / `loop`）、`friend_steal`
+  - `rpc_call`（任意 `category` + `method` + `params`）、`delay`（`seconds: 1..300`）
+- **步骤条件守卫（`when`）**：
+  - 时间窗：`time_after` / `time_before`（`"HH:MM"` 北京时间）
+  - 农场：`farm_next_mature_secs_between: [min, max]`、`farm_mature_gte`、`farm_empty_or_dead_gte`、`farm_growing_gte`
+  - 牧场：`ranch_next_ready_secs_between: [min, max]`、`ranch_empty_slots_gte`、`ranch_harvestable_gte`
+  - 目标好友农田守卫：`target_farm_growing: { "friend": "好友昵称或GID", "min_growing": 1, "warn_if_unmet": true }`（目标农田为空时跳过并记录告警）
+
+**自定义示例：每晚定时双号虫草互刷（保存在本地 `/data/workflows.json`，不内置进源码）**
+```json
+{
+  "id": "nightly-pest-loop",
+  "name": "每晚固定双号放虫草互刷",
+  "trigger": { "type": "daily", "time": "23:20" },
+  "steps": [
+    {
+      "name": "账号A放→账号B清",
+      "when": {
+        "time_before": "23:50",
+        "target_farm_growing": { "friend": "目标好友", "min_growing": 1, "warn_if_unmet": true }
+      },
+      "action": "friend_batch",
+      "mode": "loop",
+      "friend_name": "目标好友",
+      "put_account": "账号A",
+      "clean_account": "账号B"
+    }
+  ]
+}
+```
+
+### 默认安全约定
+- **日常维护不主动种菜/养殖**：`builtin-care` 中 `replant` 为 `false`，牧场不自动放养幼崽也不消耗加速罐头。
 - **每日任务随机好友互动仅帮忙清理**：缺「在1个好友农场进行互动」时，随机挑好友帮忙除虫或除草，**绝不放虫子和草**，离场自动调用 `Leave`。
-- **不误耗罐头加速桶**：`overview` 中的 `feedable_count`（可罐头加速）是指可选的罐头加速桶（需 `FeedAnimal` 显式传 `bucket_type: 1` 高级罐头或 `2` 普通罐头），不代表动物缺草，高阶工具默认不消耗库存罐头。
+- **不误耗罐头加速桶**：`overview` 中的 `feedable_count`（可罐头加速）指可选的罐头加速桶（需显式使用 `ranch_feed` 或 `FeedAnimal` 传 `bucket_type: 1|2`），不代表动物缺草。
 
 ## 登录账号流程
 
@@ -65,30 +116,13 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
    → 必须执行 connect 才算真正上线并回写游戏 gid
 ```
 
-## 批量概述与表格展示
-
-用户询问“概述 / 汇总 / 所有账号状态”时，调用 `overview { "auto_connect": false }`（如需自动上线离线账号传 `auto_connect: true`）。
-返回结果包含：
-- `farm`：可收/生长/空地/枯萎/缺水/长草/生虫、收菜倒计时、`mature_land_ids`、`need_care_land_ids` 与 `summary_text`
-- `ranch`：棚舍数/动物数/容量/空位/可收/待产/产出中/可罐头加速/待清理脏乱/缺草停产/牧草余量、`harvestable_ranch_ids`、`dirty_ranch_ids` 与 `summary_text`
-- `daily_tasks`（农场任务）与 `ranch_tasks`（牧场任务）
-- `daily_benefits`：邮件、每日分享（已结合当日领取缓存去重）、红包、农场商城免费礼包、牧场商城免费礼包待领情况
-- `markdown_table`：已排好版的 Markdown 表格，向用户回复时**统一用表格呈现**。
-
-## 后台自动巡检（`tasks` / `tasks_update`）
-
-`qqfarm-daemon` 默认启用后台定时巡检，无需每次都靠 AI 手动触发：
-- `farm_interval_seconds`（默认 600s）：自动打理农场水草虫、自动收成熟菜（默认 `auto_replant: false` 不补种），以及当 `auto_ranch: true` 时自动牧场清理、触发产出、收获货架与成熟动物（不自动养殖）。
-- `reward_interval_seconds`（默认 1800s）：当 `auto_claim_rewards` / `auto_claim_email` / `auto_daily_benefits` / `auto_friend_interact` 开启时，自动完成随机好友清虫/清草互动、领农场与牧场任务奖励、领每日分享、农场免费农药/化肥礼包、牧场免费罐头礼包、收邮件、红包、图鉴、狗礼、月卡。
-- `stagger_seconds`（默认 20s）：后台多账号错峰间隔。
-
 ## 保活（自动，无需干预）
 
 `connect` 成功后自动启动：
 - **反作弊上报**：每 5 秒一次（`process_received_data` + `AntiData`）
 - **心跳与校时**：每 25 秒一次 `Heartbeat` + `heartbeat_tick`，每 5 分钟校准服务器时间偏移
 
-`status` 可查看运行状态与成功次数；**不要长时间 `disconnect` 后放着不管**。
+`status` 可查看在线账号、保活计数与工作流摘要；**不要长时间 `disconnect` 后放着不管**。
 
 ## 底层业务工具（仅用于细分/长尾操作）
 

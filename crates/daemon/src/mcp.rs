@@ -179,21 +179,19 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
                 "next": "调用 connect 上线（gid 会在上线后自动回写）"
             }))
         }
-        "tasks" => Ok(json!(state.scheduler.config())),
-        "tasks_update" => {
-            let config = merge_task_config(state.scheduler.config(), &args)?;
-            state.scheduler.update_config(config.clone())?;
-            Ok(json!(config))
+        "workflows_list" => Ok(state.workflows.list()),
+        "workflows_upsert" => handle_workflows_upsert(&args, state),
+        "workflows_delete" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 id"))?;
+            state.workflows.delete(id)
         }
-        "daily_routine" => handle_daily_routine(&args, state).await,
-        "farm_maintain" => handle_farm_maintain(&args, state).await,
-        "farm_fertilize" => handle_farm_fertilize(&args, state).await,
-        "farm_plant" => handle_farm_plant(&args, state).await,
-        "ranch_maintain" => handle_ranch_maintain(&args, state).await,
-        "ranch_stock" => handle_ranch_stock(&args, state).await,
-        "daily_claim" => handle_daily_claim(&args, state).await,
-        "friend_batch" => handle_friend_batch(&args, state).await,
-        "friend_steal" => handle_friend_steal(&args, state).await,
+        "workflows_run" => handle_workflows_run(&args, state).await,
+        "workflows_logs" => handle_workflows_logs(&args, state),
         "endpoints" => Ok(endpoints(args)),
         _ => {
             let Some(category) = name.strip_suffix("_call") else {
@@ -229,43 +227,17 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
     }
 }
 
-fn merge_task_config(
-    mut current: crate::tasks::TaskConfig,
-    patch: &Value,
-) -> anyhow::Result<crate::tasks::TaskConfig> {
-    let patch = patch
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("任务配置更新必须是对象"))?;
-    macro_rules! update {
-        ($field:ident, $ty:ty) => {
-            if let Some(value) = patch.get(stringify!($field)) {
-                current.$field = serde_json::from_value::<$ty>(value.clone())
-                    .map_err(|error| anyhow::anyhow!("无效字段 {}: {error}", stringify!($field)))?;
+fn parse_accounts_arg(args: &Value) -> Vec<String> {
+    for key in ["accounts", "account_ids"] {
+        if let Some(arr) = args.get(key).and_then(|v| v.as_array()) {
+            let ids: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(String::from)
+                .collect();
+            if !ids.is_empty() {
+                return ids;
             }
-        };
-    }
-    update!(enabled, bool);
-    update!(farm_interval_seconds, u64);
-    update!(reward_interval_seconds, u64);
-    update!(auto_replant, bool);
-    update!(auto_ranch, bool);
-    update!(auto_claim_rewards, bool);
-    update!(auto_claim_email, bool);
-    update!(auto_daily_benefits, bool);
-    update!(auto_friend_interact, bool);
-    update!(stagger_seconds, u64);
-    Ok(current)
-}
-
-fn parse_account_ids(args: &Value) -> Option<Vec<String>> {
-    if let Some(arr) = args.get("account_ids").and_then(|v| v.as_array()) {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(String::from)
-            .collect();
-        if !ids.is_empty() {
-            return Some(ids);
         }
     }
     if let Some(id) = args
@@ -274,246 +246,123 @@ fn parse_account_ids(args: &Value) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(vec![id.to_string()]);
+        return vec![id.to_string()];
     }
-    None
+    Vec::new()
 }
 
 fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
-async fn handle_daily_routine(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let dry_run = bool_arg(args, "dry_run", false);
-    let do_farm = bool_arg(args, "farm", true);
-    let do_ranch = bool_arg(args, "ranch", true);
-    let do_daily = bool_arg(args, "daily", true);
+fn handle_workflows_upsert(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let raw_obj = args
+        .get("workflow")
+        .filter(|v| v.is_object())
+        .unwrap_or(args);
+    let patch = raw_obj
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("workflows_upsert 参数必须是 JSON 对象"))?;
+    let id = patch
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("缺少工作流 id（仅允许字母/数字/-/_）"))?;
 
-    let options = crate::routine::RoutineOptions {
-        farm: do_farm.then(|| crate::routine::FarmMaintainOptions {
-            care: bool_arg(args, "care", true),
-            harvest: bool_arg(args, "harvest", true),
-            replant: bool_arg(args, "replant", false),
-            dry_run,
-        }),
-        ranch: do_ranch.then(|| crate::routine::RanchMaintainOptions {
-            clean: bool_arg(args, "clean", true),
-            produce: bool_arg(args, "produce", true),
-            harvest: bool_arg(args, "ranch_harvest", true),
-            dry_run,
-        }),
-        daily: do_daily.then(|| crate::routine::DailyClaimOptions {
-            tasks: bool_arg(args, "tasks", true),
-            friend_interact: bool_arg(args, "friend_interact", true),
-            share: bool_arg(args, "share", true),
-            farm_mall: bool_arg(args, "farm_mall", true),
-            ranch_mall: bool_arg(args, "ranch_mall", true),
-            email: bool_arg(args, "email", true),
-            red_packet: bool_arg(args, "red_packet", true),
-            illustrated: bool_arg(args, "illustrated", true),
-            dog_gifts: bool_arg(args, "dog_gifts", true),
-            month_card: bool_arg(args, "month_card", true),
-            dry_run,
-        }),
-        dry_run,
+    // 若已存在同 id 工作流，支持增量字段合并（例如只传 {id, enabled: false} 或 {id, trigger: {...}}）
+    let merged_val = if let Some(existing) = state.workflows.get(id) {
+        let mut base = serde_json::to_value(existing)?;
+        if let Some(base_map) = base.as_object_mut() {
+            for (k, v) in patch {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    } else {
+        Value::Object(patch.clone())
     };
 
-    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
+    let wf: crate::workflow::WorkflowDef = serde_json::from_value(merged_val)
+        .map_err(|err| anyhow::anyhow!("工作流配置格式错误: {err}"))?;
+    state.workflows.upsert(wf)
 }
 
-async fn handle_farm_maintain(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
+async fn handle_workflows_run(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let id = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_steps = args.get("steps").is_some();
     let dry_run = bool_arg(args, "dry_run", false);
-    let options = crate::routine::RoutineOptions {
-        farm: Some(crate::routine::FarmMaintainOptions {
-            care: bool_arg(args, "care", true),
-            harvest: bool_arg(args, "harvest", true),
-            replant: bool_arg(args, "replant", false),
-            dry_run,
-        }),
-        ranch: None,
-        daily: None,
-        dry_run,
-    };
-    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
-}
 
-async fn handle_ranch_maintain(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let dry_run = bool_arg(args, "dry_run", false);
-    let options = crate::routine::RoutineOptions {
-        farm: None,
-        ranch: Some(crate::routine::RanchMaintainOptions {
-            clean: bool_arg(args, "clean", true),
-            produce: bool_arg(args, "produce", true),
-            harvest: bool_arg(args, "harvest", true),
-            dry_run,
-        }),
-        daily: None,
-        dry_run,
-    };
-    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
-}
-
-async fn handle_daily_claim(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let dry_run = bool_arg(args, "dry_run", false);
-    let options = crate::routine::RoutineOptions {
-        farm: None,
-        ranch: None,
-        daily: Some(crate::routine::DailyClaimOptions {
-            tasks: bool_arg(args, "tasks", true),
-            friend_interact: bool_arg(args, "friend_interact", true),
-            share: bool_arg(args, "share", true),
-            farm_mall: bool_arg(args, "farm_mall", true),
-            ranch_mall: bool_arg(args, "ranch_mall", true),
-            email: bool_arg(args, "email", true),
-            red_packet: bool_arg(args, "red_packet", true),
-            illustrated: bool_arg(args, "illustrated", true),
-            dog_gifts: bool_arg(args, "dog_gifts", true),
-            month_card: bool_arg(args, "month_card", true),
-            dry_run,
-        }),
-        dry_run,
-    };
-    crate::routine::run_routine_all(state, account_ids.as_deref(), options).await
-}
-
-async fn handle_farm_fertilize(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let fertilizer_id = crate::actions::parse_fertilizer_id(
-        args.get("fertilizer_id").or_else(|| args.get("fertilizer")),
-    )?;
-    let harvest_after = bool_arg(args, "harvest_after", true);
-    let dry_run = bool_arg(args, "dry_run", false);
-    crate::actions::run_farm_fertilize(
-        state,
-        account_ids.as_deref(),
-        fertilizer_id,
-        harvest_after,
-        dry_run,
-    )
-    .await
-}
-
-async fn handle_farm_plant(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let crop = args
-        .get("crop")
-        .or_else(|| args.get("seed"))
-        .or_else(|| args.get("seed_id"))
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => String::new(),
-        })
-        .unwrap_or_default();
-    if crop.trim().is_empty() {
-        anyhow::bail!("缺少 crop（可传作物中文名如 '红薯'、'白萝卜' 或种子 ID 如 '20307'）");
+    if id.is_some() && has_steps {
+        anyhow::bail!("workflows_run 请只传 id（执行已有工作流）或 steps（临时即席执行），不要同时传入");
     }
-    let auto_buy = bool_arg(args, "auto_buy", true);
-    let remove_dead = bool_arg(args, "remove_dead", true);
-    let dry_run = bool_arg(args, "dry_run", false);
-    crate::actions::run_farm_plant(
-        state,
-        account_ids.as_deref(),
-        &crop,
-        auto_buy,
-        remove_dead,
-        dry_run,
-    )
-    .await
-}
 
-async fn handle_ranch_stock(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let animal = args.get("animal").map(|v| match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    });
-    let strategy =
-        crate::actions::RanchStockStrategy::parse(args.get("strategy").and_then(|v| v.as_str()))?;
-    let auto_buy = bool_arg(args, "auto_buy", true);
-    let dry_run = bool_arg(args, "dry_run", false);
-    crate::actions::run_ranch_stock(
-        state,
-        account_ids.as_deref(),
-        animal.as_deref(),
-        strategy,
-        auto_buy,
-        dry_run,
-    )
-    .await
-}
+    if let Some(id) = id {
+        let log = state
+            .workflows
+            .execute_by_id(state, id, "manual", dry_run)
+            .await?;
+        return Ok(serde_json::to_value(log)?);
+    }
 
-async fn handle_friend_steal(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let host_gid = args.get("host_gid").and_then(|v| v.as_i64());
-    let friend_name = args
-        .get("friend_name")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let farm = bool_arg(args, "farm", true);
-    let ranch = bool_arg(args, "ranch", true);
-    let dry_run = bool_arg(args, "dry_run", false);
-    crate::actions::run_friend_steal(
-        state,
-        account_ids.as_deref(),
-        host_gid,
-        friend_name.as_deref(),
-        farm,
-        ranch,
-        dry_run,
-    )
-    .await
-}
-
-async fn handle_friend_batch(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
-    let account_ids = parse_account_ids(args);
-    let mode_raw = args
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "缺少 mode（put=批量放满草和虫子，clean=批量清除草和虫子，loop=双号循环放清互刷至额度耗尽）"
+    if let Some(raw_steps) = args.get("steps") {
+        let steps: Vec<crate::workflow::WorkflowStep> = serde_json::from_value(raw_steps.clone())
+            .map_err(|err| anyhow::anyhow!("steps 格式错误: {err}"))?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let accounts = parse_accounts_arg(args);
+        let per_account = bool_arg(args, "per_account", false);
+        let stagger_seconds = args
+            .get("stagger_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let on_error = args
+            .get("on_error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("continue")
+            .to_string();
+        let save_log = bool_arg(args, "save_log", false);
+        let log = state
+            .workflows
+            .execute_adhoc(
+                state,
+                name,
+                accounts,
+                per_account,
+                stagger_seconds,
+                steps,
+                on_error,
+                dry_run,
+                save_log,
             )
-        })?;
-    let mode = crate::routine::FriendBatchMode::parse(mode_raw)?;
-    let host_gid = args.get("host_gid").and_then(|v| v.as_i64());
-    let friend_name = args
-        .get("friend_name")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let put_account = args
-        .get("put_account")
-        .or_else(|| args.get("put_account_id"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let clean_account = args
-        .get("clean_account")
-        .or_else(|| args.get("clean_account_id"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let max_rounds = args
-        .get("max_rounds")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10) as usize;
+            .await?;
+        return Ok(serde_json::to_value(log)?);
+    }
 
-    let req = crate::routine::FriendBatchRequest {
-        host_gid,
-        friend_name,
-        mode,
-        put_account,
-        clean_account,
-        max_rounds,
-        weed: bool_arg(args, "weed", true),
-        bug: bool_arg(args, "bug", true),
-        water: bool_arg(args, "water", false),
-        dry_run: bool_arg(args, "dry_run", false),
-    };
-    crate::routine::run_friend_batch(state, account_ids.as_deref(), req).await
+    anyhow::bail!("workflows_run 需要提供 id（执行已有/内置工作流）或 steps（临时即席执行一组动作步骤）")
+}
+
+fn handle_workflows_logs(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
+    let workflow_id = args
+        .get("id")
+        .or_else(|| args.get("workflow_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let only_meaningful = bool_arg(args, "only_meaningful", true);
+    let include_steps = bool_arg(args, "include_steps", false);
+    state
+        .workflows
+        .query_logs(workflow_id, limit, only_meaningful, include_steps)
 }
 
 /// 列出已保存账号。
@@ -611,7 +460,7 @@ fn tool_definitions() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "status",
-            "description": "查看农场连接状态：哪些账号在线、心跳与反作弊是否正常、定时任务配置。",
+            "description": "查看农场连接状态：哪些账号在线、心跳与反作弊是否正常、工作流引擎摘要。",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -677,179 +526,70 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "tasks",
-            "description": "查看定时任务配置（收菜周期、领奖周期、错峰间隔等）。",
+            "name": "workflows_list",
+            "description": "查看后台工作流列表（含内置通用流程 builtin-care / builtin-daily-claim / builtin-ripen-and-restock 以及用户自定义流程）：开关状态、触发规则、步骤详情、下次执行时间（北京时间）与最近执行摘要。",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "tasks_update",
-            "description": "修改定时任务配置。只传要改的字段即可。",
+            "name": "workflows_upsert",
+            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / rpc_call / delay。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "enabled": { "type": "boolean", "description": "总开关" },
-                    "farm_interval_seconds": { "type": "integer", "description": "农场与牧场巡检周期（秒）" },
-                    "reward_interval_seconds": { "type": "integer", "description": "任务与每日福利巡检周期（秒）" },
-                    "auto_replant": { "type": "boolean", "description": "收菜后是否自动补种（默认 false，不主动种菜）" },
-                    "auto_ranch": { "type": "boolean", "description": "是否自动清理/触发产出/正常收获牧场（不自动养殖）" },
-                    "auto_claim_rewards": { "type": "boolean", "description": "是否自动领农场与牧场任务奖励" },
-                    "auto_claim_email": { "type": "boolean", "description": "是否自动领邮件" },
-                    "auto_daily_benefits": { "type": "boolean", "description": "是否自动领每日分享、农场免费农药/化肥、牧场免费罐头、红包、图鉴、狗礼、月卡" },
-                    "auto_friend_interact": { "type": "boolean", "description": "每日任务缺好友互动时是否随机帮好友清虫/清草（绝不放虫放草）" },
-                    "stagger_seconds": { "type": "integer", "description": "多账号错峰间隔（秒）" }
-                }
-            }
-        }),
-        json!({
-            "name": "daily_routine",
-            "description": "【推荐首选】跨账号并发一键执行日常一条龙：农场打理与收菜（默认不补种）、牧场清理/触发产出/正常收获（不养殖、不耗罐头）、每日任务（缺好友互动时随机帮好友清虫/清草，绝不放虫放草）及每日福利（分享、农场免费农药/化肥礼包、牧场免费罐头礼包、邮件、红包、图鉴、狗礼、月卡）。一次调用即可完成全部在线账号。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID（留空则并发处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID（留空则并发处理全部在线账号）" },
-                    "dry_run": { "type": "boolean", "description": "仅预览待执行项，不发送写操作，默认 false" },
-                    "farm": { "type": "boolean", "description": "是否执行农场维护，默认 true" },
-                    "ranch": { "type": "boolean", "description": "是否执行牧场维护，默认 true" },
-                    "daily": { "type": "boolean", "description": "是否执行每日任务与福利领取，默认 true" },
-                    "replant": { "type": "boolean", "description": "收菜后是否补种，默认 false（不主动种菜）" },
-                    "friend_interact": { "type": "boolean", "description": "每日任务缺好友互动时是否随机帮好友清虫/清草，默认 true" }
-                }
-            }
-        }),
-        json!({
-            "name": "farm_maintain",
-            "description": "跨账号并发一键打理农场与自动收菜：处理旱/草/虫并收获成熟作物，默认不主动补种（replant=false）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
-                    "care": { "type": "boolean", "description": "是否浇水/除草/杀虫，默认 true" },
-                    "harvest": { "type": "boolean", "description": "是否收成熟作物，默认 true" },
-                    "replant": { "type": "boolean", "description": "是否自动补种，默认 false" },
-                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
-                }
-            }
-        }),
-        json!({
-            "name": "farm_fertilize",
-            "description": "跨账号并发一键施肥：对生长中的地块批量施普通化肥(1011)或有机化肥(1012)；若催熟了作物且 harvest_after=true（默认），立即顺带收菜并返回最新预计成熟北京时间。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
-                    "fertilizer_id": { "type": "integer", "enum": [1011, 1012], "description": "1011=普通化肥（默认），1012=有机化肥" },
-                    "fertilizer": { "type": "string", "description": "化肥别名：normal/普通 或 organic/有机（与 fertilizer_id 二选一）" },
-                    "harvest_after": { "type": "boolean", "description": "施肥后若有作物成熟是否顺带收获，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅预览目标地块不写入，默认 false" }
-                }
-            }
-        }),
-        json!({
-            "name": "farm_plant",
-            "description": "跨账号并发一键种菜：支持传中文作物名（如 '红薯'、'白萝卜'）或种子 ID，自动先铲除枯萎残茬(phase=7)、按缺口从种子商店补买种子并种满全部空地。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "crop": { "type": "string", "description": "作物中文名（如 '红薯'、'红薯种子'）或种子/果实 ID" },
-                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
-                    "auto_buy": { "type": "boolean", "description": "背包种子不足时是否自动从种子商店补买，默认 true" },
-                    "remove_dead": { "type": "boolean", "description": "播种前是否自动铲除枯萎残茬，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅预览缺口、花费与预计种植数，默认 false" }
+                    "id": { "type": "string", "description": "工作流唯一标识（字母/数字/-/_，如 'builtin-care'、'anti-steal-patrol'、'nightly-pest-loop'）" },
+                    "name": { "type": "string", "description": "工作流名称（新建必填）" },
+                    "description": { "type": "string", "description": "工作流说明（可选）" },
+                    "enabled": { "type": "boolean", "description": "是否启用，默认 true" },
+                    "accounts": { "type": "array", "items": { "type": "string" }, "description": "默认执行账号列表（支持 ID/昵称/GID，留空表示全部在线账号）" },
+                    "per_account": { "type": "boolean", "description": "true 时按账号逐一独立求值条件并执行全套 steps；默认 false" },
+                    "stagger_seconds": { "type": "integer", "description": "仅 per_account=true 时生效：多账号之间的错峰等待秒数（0~300，dry_run 时跳过）" },
+                    "trigger": { "type": "object", "description": "触发器：{type:'interval',seconds} / {type:'daily',time:'HH:MM',days?} / {type:'cron',expr} / {type:'once',at:'YYYY-MM-DD HH:MM'}" },
+                    "steps": { "type": "array", "items": { "type": "object" }, "description": "步骤数组，每步含 action 及对应参数，可选 name / accounts / when" },
+                    "on_error": { "type": "string", "enum": ["continue", "stop"], "description": "单步报错策略，默认 continue" }
                 },
-                "required": ["crop"]
+                "required": ["id"]
             }
         }),
         json!({
-            "name": "ranch_maintain",
-            "description": "跨账号并发一键打理牧场：清理污物、触发待产动物产出、正常收获货架产物与成熟动物（不主动放养新动物，不消耗加速罐头）。",
+            "name": "workflows_delete",
+            "description": "删除指定后台工作流。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
-                    "clean": { "type": "boolean", "description": "是否清理污物，默认 true" },
-                    "produce": { "type": "boolean", "description": "是否触发产出，默认 true" },
-                    "harvest": { "type": "boolean", "description": "是否正常收获货架与成熟动物，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
-                }
-            }
-        }),
-        json!({
-            "name": "ranch_stock",
-            "description": "跨账号并发一键牧场补栏：自动按窝(1)/棚(2)匹配空位，优先消耗牧场背包已有幼崽，缺口自动从动物商店(shop_id=5)按策略（默认 most_expensive=最贵已解锁动物）或指定动物购买并放满。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID/昵称（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID/昵称" },
-                    "animal": { "type": "string", "description": "可选：指定动物中文名或 ID（如 '鹅'、'奶牛'、'60003'）；留空按 strategy 自动挑选" },
-                    "strategy": { "type": "string", "enum": ["most_expensive", "cheapest"], "description": "未指定 animal 时的选品策略，默认 most_expensive（已解锁最贵）" },
-                    "auto_buy": { "type": "boolean", "description": "牧场背包幼崽不足时是否自动购买，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅预览空位、选品和预计金币花费，默认 false" }
-                }
-            }
-        }),
-        json!({
-            "name": "daily_claim",
-            "description": "跨账号并发一键完成每日任务与全量每日福利：随机帮1位好友清虫/清草（绝不放虫放草）、领农场与牧场任务及活跃宝箱、每日分享、农场商城免费农药/化肥礼包、牧场商城免费罐头礼包、邮件、红包、图鉴、狗狗礼物、月卡。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "account_id": { "type": "string", "description": "单个账号 ID（留空处理全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个账号 ID" },
-                    "tasks": { "type": "boolean", "description": "是否领取农场与牧场任务及活跃宝箱，默认 true" },
-                    "friend_interact": { "type": "boolean", "description": "缺好友互动任务时是否随机帮好友清虫/清草，默认 true" },
-                    "share": { "type": "boolean", "description": "是否完成每日分享，默认 true" },
-                    "farm_mall": { "type": "boolean", "description": "是否领农场商城免费礼包（农药/化肥），默认 true" },
-                    "ranch_mall": { "type": "boolean", "description": "是否领牧场商城免费礼包（罐头），默认 true" },
-                    "email": { "type": "boolean", "description": "是否领取邮件奖励，默认 true" },
-                    "red_packet": { "type": "boolean", "description": "是否领每日红包，默认 true" },
-                    "illustrated": { "type": "boolean", "description": "是否领图鉴奖励，默认 true" },
-                    "dog_gifts": { "type": "boolean", "description": "是否领狗狗技能礼物，默认 true" },
-                    "month_card": { "type": "boolean", "description": "是否领月卡每日奖励，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
-                }
-            }
-        }),
-        json!({
-            "name": "friend_batch",
-            "description": "指定一个好友（支持 host_gid 或 friend_name 昵称/备注，自动识别在线自有账号），支持 3 种模式：put=批量放满草和虫子；clean=批量清除草和虫子；loop=双号循环互刷（put_account 放满一轮 -> clean_account 全部清净 -> 循环直到放草放虫每日额度耗尽且终态清净）。全部在常驻服务内高速完成并自动离场。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string", "enum": ["put", "clean", "loop"], "description": "put=批量放满草和虫子；clean=批量清除草和虫子；loop=双号循环放清互刷直到放满当日额度" },
-                    "host_gid": { "type": "integer", "description": "目标好友 GID（与 friend_name 二选一）" },
-                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一，可直接传在线自有账号昵称如 'TWT'）" },
-                    "put_account": { "type": "string", "description": "仅 loop 模式必填：负责放虫放草的账号（支持账号 ID、昵称或 GID，如 'Kirer'）" },
-                    "clean_account": { "type": "string", "description": "仅 loop 模式必填：负责清理虫草的账号（支持账号 ID、昵称或 GID，如 '自然而然'）" },
-                    "max_rounds": { "type": "integer", "description": "仅 loop 模式可选：最大循环轮数（默认 10，上限 20）" },
-                    "account_id": { "type": "string", "description": "put/clean 模式：指定单个执行账号（支持 ID/昵称/GID，留空用全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "put/clean 模式：指定多个执行账号（留空用全部在线账号）" },
-                    "weed": { "type": "boolean", "description": "是否操作杂草（放草或除草），默认 true" },
-                    "bug": { "type": "boolean", "description": "是否操作害虫（放虫或杀虫），默认 true" },
-                    "water": { "type": "boolean", "description": "仅 clean/loop 模式有效：清理时是否顺带浇水，默认 false" },
-                    "dry_run": { "type": "boolean", "description": "仅预览不写入，默认 false" }
+                    "id": { "type": "string", "description": "要删除的工作流 id" }
                 },
-                "required": ["mode"]
+                "required": ["id"]
             }
         }),
         json!({
-            "name": "friend_steal",
-            "description": "一键巡查并偷取指定好友（支持 host_gid 或 friend_name）的成熟农场作物与可偷牧场货架产物，自动完成进出串门，并返回未成熟作物/牧场动物的下次预计成熟北京时间（可传 dry_run=true 仅巡查不偷）。",
+            "name": "workflows_run",
+            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "host_gid": { "type": "integer", "description": "目标好友 GID（与 friend_name 二选一）" },
-                    "friend_name": { "type": "string", "description": "目标好友昵称或备注（与 host_gid 二选一）" },
-                    "account_id": { "type": "string", "description": "指定执行账号（ID/昵称/GID，留空用全部在线账号）" },
-                    "account_ids": { "type": "array", "items": { "type": "string" }, "description": "指定多个执行账号" },
-                    "farm": { "type": "boolean", "description": "是否巡查/偷取好友农场，默认 true" },
-                    "ranch": { "type": "boolean", "description": "是否巡查/偷取好友牧场货架，默认 true" },
-                    "dry_run": { "type": "boolean", "description": "仅巡查成熟状态与预计时间，不执行偷取，默认 false" }
+                    "id": { "type": "string", "description": "已有或内置工作流 id（与 steps 二选一）" },
+                    "steps": { "type": "array", "items": { "type": "object" }, "description": "临时即席执行的步骤数组（与 id 二选一，每步含 action 与参数，可选 name / accounts / when）" },
+                    "name": { "type": "string", "description": "仅即席执行可选：本次执行标签名" },
+                    "accounts": { "type": "array", "items": { "type": "string" }, "description": "仅即席执行可选：目标账号列表（支持 ID/昵称/GID，留空表示全部在线账号）" },
+                    "account_id": { "type": "string", "description": "仅即席执行可选：单个目标账号（accounts 的简写）" },
+                    "per_account": { "type": "boolean", "description": "仅即席执行可选：是否按账号逐个独立求值条件并执行全套 steps，默认 false" },
+                    "stagger_seconds": { "type": "integer", "description": "仅即席执行且 per_account=true 可选：多账号错峰等待秒数（0~300）" },
+                    "on_error": { "type": "string", "enum": ["continue", "stop"], "description": "仅即席执行可选：报错策略，默认 continue" },
+                    "save_log": { "type": "boolean", "description": "仅即席执行可选：是否将本次结果写入 workflow_logs.jsonl，默认 false" },
+                    "dry_run": { "type": "boolean", "description": "仅预览不发送写操作，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "workflows_logs",
+            "description": "查询后台工作流执行日志与战报（持久化保存在 /data/workflow_logs.jsonl，倒序返回最新记录）。默认 only_meaningful=true 自动过滤无事发生的空巡检。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "按工作流 id 过滤（留空查全部）" },
+                    "limit": { "type": "integer", "description": "返回条数上限（默认 20，最大 200）" },
+                    "only_meaningful": { "type": "boolean", "description": "是否仅返回有实际操作/告警/错误的记录（跳过 noop 空巡检），默认 true" },
+                    "include_steps": { "type": "boolean", "description": "是否包含每步详细结果，默认 false" }
                 }
             }
         }),
@@ -918,8 +658,8 @@ mod tests {
     #[test]
     fn tool_list_is_complete() {
         let tools = tool_definitions();
-        // 20 个管理与高阶批处理工具 + 7 个底层业务分类
-        assert_eq!(tools.len(), 27, "工具数应为 27，实际 {}", tools.len());
+        // 14 个管理、概览与统一工作流工具 + 7 个底层业务分类
+        assert_eq!(tools.len(), 21, "工具数应为 21，实际 {}", tools.len());
 
         let names: Vec<&str> = tools
             .iter()
@@ -934,17 +674,11 @@ mod tests {
             "login_start",
             "login_poll",
             "login_confirm",
-            "tasks",
-            "tasks_update",
-            "daily_routine",
-            "farm_maintain",
-            "farm_fertilize",
-            "farm_plant",
-            "ranch_maintain",
-            "ranch_stock",
-            "daily_claim",
-            "friend_batch",
-            "friend_steal",
+            "workflows_list",
+            "workflows_upsert",
+            "workflows_delete",
+            "workflows_run",
+            "workflows_logs",
             "endpoints",
         ] {
             assert!(names.contains(&expected), "缺少工具 {expected}");
@@ -981,45 +715,6 @@ mod tests {
                 "{category} 的 action 数量应为 {expected}，实际 {actual}"
             );
         }
-    }
-
-    #[test]
-    fn tasks_update_merges_only_provided_fields() {
-        let current = crate::tasks::TaskConfig {
-            enabled: false,
-            farm_interval_seconds: 321,
-            reward_interval_seconds: 987,
-            auto_replant: false,
-            auto_ranch: true,
-            auto_claim_rewards: true,
-            auto_claim_email: false,
-            auto_daily_benefits: true,
-            auto_friend_interact: true,
-            stagger_seconds: 11,
-        };
-        let updated = merge_task_config(
-            current,
-            &json!({ "auto_claim_email": true, "auto_ranch": false }),
-        )
-        .unwrap();
-        assert!(!updated.enabled);
-        assert_eq!(updated.farm_interval_seconds, 321);
-        assert_eq!(updated.reward_interval_seconds, 987);
-        assert!(!updated.auto_replant);
-        assert!(!updated.auto_ranch);
-        assert!(updated.auto_claim_email);
-        assert!(updated.auto_daily_benefits);
-        assert!(updated.auto_friend_interact);
-        assert_eq!(updated.stagger_seconds, 11);
-    }
-
-    #[test]
-    fn tasks_update_rejects_wrong_field_type() {
-        let result = merge_task_config(
-            crate::tasks::TaskConfig::default(),
-            &json!({ "enabled": "yes" }),
-        );
-        assert!(result.is_err());
     }
 
     #[test]
