@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// 从上游 core/src/gameConfig/*.json 提取精简中文字典到 rust/crates/daemon/assets/game_catalog.json
-// 用法：在仓库根目录运行 `node rust/scripts/sync-game-catalog.mjs`
+// 从上游子模块 upstream/core/src/gameConfig/*.json 提取精简中文字典到 crates/daemon/assets/game_catalog.json
+// 用法：在仓库根目录运行 `node scripts/sync-game-catalog.mjs`
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '../..');
-const cfgDir = path.join(repoRoot, 'core/src/gameConfig');
-const outFile = path.join(repoRoot, 'rust/crates/daemon/assets/game_catalog.json');
+const repoRoot = path.resolve(__dirname, '..');
+const cfgDir = path.join(repoRoot, 'upstream/core/src/gameConfig');
+const outFile = path.join(repoRoot, 'crates/daemon/assets/game_catalog.json');
 
 function readJson(name) {
   const p = path.join(cfgDir, name);

@@ -1,8 +1,14 @@
 target/
 data/
+upstream/
 doc/
 skills/
 scripts/
+.git/
+.gitmodules
+.gitignore
+AGENTS.md
+README.md
 .DS_Store
 **/.DS_Store
 *.log

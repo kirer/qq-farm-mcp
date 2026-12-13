@@ -1,5 +1,6 @@
 services:
   qqfarm-daemon:
+    image: qqfarm-daemon:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -16,4 +17,5 @@ services:
       QQFARM_DATA_DIR: /data
       QQFARM_LISTEN: 0.0.0.0:9527
       QQFARM_TSDK_WASM: /app/tsdk.wasm
+      QQFARM_TSDK_WX_WASM: /app/tsdk-wx.wasm
       RUST_LOG: "info,manager=debug,keepalive=info"
