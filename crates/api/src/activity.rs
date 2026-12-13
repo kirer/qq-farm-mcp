@@ -1,4 +1,4 @@
-//! 活动接口：ActivityService / Season / SolarTerms / Share（12 个方法）
+//! 活动接口：ActivityService / Season / SolarTerms / Share（14 个方法）
 //!
 //! 关键点：奶茶、宠物日记、红薯、许愿、慕歌等十几个活动**全部走
 //! ActivityService 的 List / GetGroup / Operate 三个通用方法**，

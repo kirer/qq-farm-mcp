@@ -81,15 +81,15 @@ impl LoginFlow {
         let mut guard = self.session.lock().await;
         let session = guard
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 /login/start"))?;
+            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 login_start"))?;
         let state = session.poll().await?;
         Ok(json!({
             "state": state,
             "terminal": state.is_terminal(),
             "next": match state {
-                ScanState::Authorized => "调用 /login/confirm 换凭证",
+                ScanState::Authorized => "调用 login_confirm 换凭证",
                 ScanState::Waiting | ScanState::Scanned => "继续轮询",
-                _ => "重新调用 /login/start",
+                _ => "重新调用 login_start",
             }
         }))
     }
@@ -99,7 +99,7 @@ impl LoginFlow {
         let mut guard = self.session.lock().await;
         let session = guard
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 /login/start"))?;
+            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 login_start"))?;
         let credentials = session.confirm().await.context("换取凭证失败")?;
         // 用完清掉，避免重复 confirm
         *guard = None;

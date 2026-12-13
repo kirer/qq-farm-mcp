@@ -1,12 +1,12 @@
 //! QQ 农场 / 牧场协议层
 //!
-//! 由 `core/src/proto/*.proto` 生成的全部消息类型。模块层级严格对应 proto 的
+//! 由 `crates/proto/proto/*.proto` 生成的全部消息类型。模块层级严格对应 proto 的
 //! `package`，因为 prost 会按包深度生成 `super::super::corepb::...` 这类路径，
 //! 层级错位就会编译失败。
 //!
 //! - [`gatepb`] — 网关外壳（所有 WebSocket 帧）
 //! - [`gamepb::userpb`] / [`gamepb::plantpb`] / [`gamepb::itempb`] — 农场核心
-//! - [`gamepb::animalpb`] / [`gamepb::homesteadpb`] — 牧场与家园
+//! - [`gamepb::ranchpb`] — 牧场与家园
 //! - 其余 `gamepb::*` — 商店、活动、社交、任务等
 
 pub mod corepb {

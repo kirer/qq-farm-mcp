@@ -197,9 +197,14 @@ fn load_or_create_token(data_dir: &std::path::Path) -> Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(&path)
         .with_context(|| format!("创建控制令牌文件失败: {}", path.display()))?;
     use std::io::Write as _;

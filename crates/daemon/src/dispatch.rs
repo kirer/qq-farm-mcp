@@ -61,11 +61,17 @@ fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
         .get("items")
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow!("缺少 items 数组"))?;
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(items.len());
     for item in items {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| anyhow!("items 元素缺少合法的正整数 id"))?;
+        let count = item.get("count").and_then(|v| v.as_i64()).unwrap_or(1);
         result.push(qqfarm_proto::corepb::Item {
-            id: item.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-            count: item.get("count").and_then(|v| v.as_i64()).unwrap_or(1),
+            id,
+            count,
             ..Default::default()
         });
     }
@@ -74,19 +80,67 @@ fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
 fn base64_encode(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
-fn count_non_empty_fields(debug: &str) -> usize {
-    debug
-        .split(", ")
-        .filter(|segment| {
-            let value = segment.split(": ").nth(1).unwrap_or("");
-            !value.is_empty()
-                && value != "None"
-                && value != "[]"
-                && value != "\"\""
-                && value != "0"
-                && value != "false"
+
+fn count_non_empty_json_fields(object: &serde_json::Map<String, Value>) -> usize {
+    object
+        .values()
+        .filter(|value| match value {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => !m.is_empty(),
         })
         .count()
+}
+
+/// 还原 Rust `Debug` 格式的双引号字符串字面量（支持 `\u{...}` Unicode 转义）。
+fn unescape_rust_debug_string(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'x' => {
+                let hi = chars.next()?;
+                let lo = chars.next()?;
+                let hex_str = [hi, lo].into_iter().collect::<String>();
+                let byte = u8::from_str_radix(&hex_str, 16).ok()?;
+                out.push(byte as char);
+            }
+            'u' => {
+                if chars.next() != Some('{') {
+                    return None;
+                }
+                let mut hex = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    hex.push(c);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn split_debug_fields(value: &str) -> Vec<&str> {
@@ -132,10 +186,16 @@ fn json_value(value: &str) -> Value {
     if value == "false" {
         return Value::Bool(false);
     }
-    if value.starts_with('"') && value.ends_with('"') {
+    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+        if let Some(unescaped) = unescape_rust_debug_string(value) {
+            return Value::String(unescaped);
+        }
         return serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
     }
     if let Ok(number) = value.parse::<i64>() {
+        return json!(number);
+    }
+    if let Ok(number) = value.parse::<u64>() {
         return json!(number);
     }
     if let Ok(number) = value.parse::<f64>() {
@@ -176,7 +236,12 @@ fn debug_fields_to_json(fields: &str) -> Value {
     let mut object = serde_json::Map::new();
     for field in split_debug_fields(fields) {
         if let Some((name, value)) = field.split_once(": ") {
-            object.insert(name.to_string(), json_value(value));
+            let clean_key = if name.starts_with('"') && name.ends_with('"') && name.len() >= 2 {
+                unescape_rust_debug_string(name).unwrap_or_else(|| name.to_string())
+            } else {
+                name.to_string()
+            };
+            object.insert(clean_key, json_value(value));
         }
     }
     Value::Object(object)
@@ -195,11 +260,9 @@ fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
     message.encode(&mut bytes).context("编码响应失败")?;
     let mut value = debug_to_json(&message);
     if let Value::Object(object) = &mut value {
+        let non_empty = count_non_empty_json_fields(object);
         object.insert("ok".to_string(), Value::Bool(true));
-        object.insert(
-            "fields".to_string(),
-            json!(count_non_empty_fields(&format!("{message:?}"))),
-        );
+        object.insert("fields".to_string(), json!(non_empty));
         object.insert("bytes".to_string(), json!(bytes.len()));
         object.insert(
             "raw_base64".to_string(),
@@ -459,20 +522,42 @@ fn compact_land_payload(category: &str, action: &str, result: &mut Value) {
 }
 
 fn extract_land_mature_at(land: &Value) -> Option<i64> {
-    let last = land
+    if !land
+        .get("unlocked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let phases = land
         .get("plant")
         .and_then(|p| p.get("phases"))
-        .and_then(|ph| ph.as_array())
-        .and_then(|arr| arr.last())?;
-    let raw = last.get("begin_time").and_then(|v| v.as_i64())?;
+        .and_then(|ph| ph.as_array())?;
+    let first = phases.first()?;
+    let cur_phase = first.get("phase").and_then(|v| v.as_i64()).unwrap_or(0);
+    let cur_phase_id = first.get("phase_id").and_then(|v| v.as_i64()).unwrap_or(0);
+    // 已成熟或已枯萎的地块不再计入下一次成熟预告
+    if cur_phase == 7 || cur_phase == 6 || cur_phase == 19 || cur_phase_id == 19 {
+        return None;
+    }
+    let target = phases
+        .iter()
+        .find(|p| {
+            let ph = p.get("phase").and_then(|v| v.as_i64()).unwrap_or(0);
+            let pid = p.get("phase_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            ph == 6 || ph == 19 || pid == 19
+        })
+        .or_else(|| {
+            phases
+                .iter()
+                .rev()
+                .find(|p| p.get("phase").and_then(|v| v.as_i64()).unwrap_or(0) != 7)
+        })?;
+    let raw = target.get("begin_time").and_then(|v| v.as_i64())?;
     if raw <= 0 {
         return None;
     }
-    Some(if raw > 1_000_000_000_000 {
-        raw / 1000
-    } else {
-        raw
-    })
+    Some(crate::catalog::normalize_sec(raw))
 }
 
 struct CompactLandSummary {
@@ -578,7 +663,12 @@ async fn dispatch_inner(
 
     // 参数提取辅助
     let i64_of = |key: &str| params.get(key).and_then(|v| v.as_i64());
-    let i32_of = |key: &str| params.get(key).and_then(|v| v.as_i64()).map(|v| v as i32);
+    let i32_of = |key: &str| {
+        params
+            .get(key)
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+    };
     let str_of = |key: &str| {
         params
             .get(key)
@@ -846,32 +936,55 @@ async fn dispatch_inner(
                     task::get_email_list(client, 2),
                 );
                 let mut merged = Vec::new();
+                let mut any_ok = false;
+                let mut errs = Vec::new();
                 for (box_type, res) in [(1, box1), (2, box2)] {
-                    if let Ok(reply) = res {
-                        for email in reply.emails {
-                            let mut item = debug_to_json(&email);
-                            if let Some(map) = item.as_object_mut() {
-                                map.insert("box_type".to_string(), json!(box_type));
+                    match res {
+                        Ok(reply) => {
+                            any_ok = true;
+                            for email in reply.emails {
+                                let mut item = debug_to_json(&email);
+                                if let Some(map) = item.as_object_mut() {
+                                    map.insert("box_type".to_string(), json!(box_type));
+                                }
+                                merged.push(item);
                             }
-                            merged.push(item);
                         }
+                        Err(err) => errs.push(format!("box_type={box_type}: {err:#}")),
                     }
+                }
+                if !any_ok {
+                    anyhow::bail!("查询邮件列表失败: {}", errs.join("; "));
                 }
                 Ok(json!({
                     "ok": true,
                     "box_types": [1, 2],
                     "count": merged.len(),
                     "emails": merged,
+                    "errors": errs,
                 }))
             }
         }
-        ("task", "ClaimEmail") => json_of(
-            task::claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id")).await?,
-        ),
-        ("task", "BatchClaimEmail") => json_of(
-            task::batch_claim_email(client, i32_of("box_type").unwrap_or(0), &str_of("email_id"))
-                .await?,
-        ),
+        ("task", "ClaimEmail") => {
+            let box_type = i32_of("box_type")
+                .filter(|&b| b > 0)
+                .ok_or_else(|| anyhow!("缺少合法参数 box_type（1=系统，2=好友）"))?;
+            let email_id = str_of("email_id");
+            if email_id.trim().is_empty() {
+                anyhow::bail!("缺少参数 email_id");
+            }
+            json_of(task::claim_email(client, box_type, &email_id).await?)
+        }
+        ("task", "BatchClaimEmail") => {
+            let box_type = i32_of("box_type")
+                .filter(|&b| b > 0)
+                .ok_or_else(|| anyhow!("缺少合法参数 box_type（1=系统，2=好友）"))?;
+            let email_id = str_of("email_id");
+            if email_id.trim().is_empty() {
+                anyhow::bail!("缺少参数 email_id");
+            }
+            json_of(task::batch_claim_email(client, box_type, &email_id).await?)
+        }
         ("task", "CareerInfoGet") => json_of(task::career_info(client).await?),
 
         // ── 活动 ──
@@ -897,7 +1010,8 @@ async fn dispatch_inner(
             Ok(json!({ "raw_base64": base64_encode(&activity::solar_terms(client).await?) }))
         }
         ("activity", "ClaimSolarTerms") => {
-            let term_id = i64_of("term_id").unwrap_or(0) as u32;
+            let raw_term_id = i64_of("term_id").unwrap_or(0);
+            let term_id = u32::try_from(raw_term_id).context("term_id 超出 uint32 范围")?;
             Ok(
                 json!({ "raw_base64": base64_encode(&activity::claim_solar_terms(client, term_id).await?) }),
             )
@@ -956,7 +1070,11 @@ async fn dispatch_inner(
                         .get("animal_id")
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| anyhow!("items 缺 animal_id"))?,
-                    giant_cub_item_id: i64_of("giant_cub_item_id").unwrap_or(0),
+                    giant_cub_item_id: item
+                        .get("giant_cub_item_id")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| i64_of("giant_cub_item_id"))
+                        .unwrap_or(0),
                 });
             }
             json_of(ranch::place_animal(client, parsed).await?)
@@ -971,12 +1089,12 @@ async fn dispatch_inner(
             json_of(ranch::trigger_produce(client, host_gid, targets).await?)
         }
         ("ranch", "HarvestRanch") => {
-            let animals = if params.get("animals").is_some() {
+            let animals = if params.get("animals").is_some_and(|v| !v.is_null()) {
                 parse_animal_refs(params)?
             } else {
                 Vec::new()
             };
-            let shelves = if params.get("shelves").is_some() {
+            let shelves = if params.get("shelves").is_some_and(|v| !v.is_null()) {
                 parse_shelf_refs(params)?
             } else {
                 Vec::new()
@@ -993,7 +1111,9 @@ async fn dispatch_inner(
             )
         }
         ("ranch", "StealProduce") => {
-            let targets = if params.get("targets").is_some() || params.get("shelves").is_some() {
+            let targets = if params.get("targets").is_some_and(|v| !v.is_null())
+                || params.get("shelves").is_some_and(|v| !v.is_null())
+            {
                 parse_shelf_refs(params)?
             } else {
                 Vec::new()
@@ -1008,11 +1128,11 @@ async fn dispatch_inner(
                 .await?,
         ),
         ("ranch", "StrokeAnimal") => {
-            let target = if params.get("animal").is_some() || params.get("target").is_some() {
-                let item = params
-                    .get("animal")
-                    .or_else(|| params.get("target"))
-                    .ok_or_else(|| anyhow!("缺少 target"))?;
+            let item_opt = params
+                .get("animal")
+                .filter(|v| !v.is_null())
+                .or_else(|| params.get("target").filter(|v| !v.is_null()));
+            let target = if let Some(item) = item_opt {
                 let animal_inst_id = item
                     .get("animal_inst_id")
                     .and_then(Value::as_i64)
@@ -1193,7 +1313,7 @@ mod tests {
                     "plant": {
                         "name": "红薯",
                         "dry_num": 1,
-                        "weed_owners": [1182641717],
+                        "weed_owners": [100001],
                         "insect_owners": [],
                         "phases": [{ "phase": 2, "phase_id": 6 }]
                     }
@@ -1220,7 +1340,7 @@ mod tests {
                         "name": "红薯",
                         "dry_num": 0,
                         "weed_owners": [],
-                        "insect_owners": [1218430980],
+                        "insect_owners": [100002],
                         "stealable": false,
                         "left_fruit_num": 100,
                         "phases": [{ "phase": 2, "phase_id": 12 }, { "phase": 6, "phase_id": 19 }]
@@ -1230,7 +1350,15 @@ mod tests {
         });
         compact_land_payload("social", "Enter", &mut enter_reply);
         assert!(enter_reply["lands"][0].get("buff").is_none());
-        assert_eq!(enter_reply["lands"][0]["insect_owners"], json!([1218430980]));
+        assert_eq!(enter_reply["lands"][0]["insect_owners"], json!([100002]));
         assert_eq!(enter_reply["lands"][0]["name"], json!("红薯"));
+    }
+
+    #[test]
+    fn debug_json_handles_unicode_escapes_and_u64() {
+        let s = json_value(r#""昵称\u{200b}测试\u{fe0f}""#);
+        assert_eq!(s, Value::String("昵称\u{200b}测试\u{fe0f}".to_string()));
+        let big = json_value("18446744073709551615");
+        assert_eq!(big, json!(u64::MAX));
     }
 }

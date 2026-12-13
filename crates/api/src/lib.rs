@@ -7,13 +7,13 @@
 //! | [`farm`] | PlantService / UserService / ItemService | 25 |
 //! | [`shop`] | ShopService / MallService | 7 |
 //! | [`social`] | FriendService / VisitService / InteractService | 11 |
-//! | [`task`] | TaskService / EmailService / CareerService | 11 |
-//! | [`activity`] | ActivityService / SeasonService / SolarTerms / Share | 12 |
+//! | [`task`] | TaskService / EmailService / CareerService | 9 |
+//! | [`activity`] | ActivityService / SeasonService / SolarTerms / Share | 14 |
 //! | [`ranch`] | AnimalService / RanchService / HomesteadService | 16 |
 //! | [`misc`] | Illustrated / QQVip / Dog / Collection / Mystery / Bulletin / RedPacket | 18 |
 //!
 //! 所有方法都走同一条通道：`GameClient::call(service, method, 请求结构)`，
-//! 内部负责编码 → 加密 → 发送 → 解密 → 解码。
+//! 内部负责编码 → 加密 → 发送 → 解码。
 
 use std::sync::Arc;
 
@@ -736,7 +736,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "PlaceAnimal",
             category: "ranch",
             summary: "放置动物",
-            params: "items: [{ ranch_inst_id: int64, animal_id: int64 }], giant_cub_item_id?: int64",
+            params: "items: [{ ranch_inst_id: int64, animal_id: int64, giant_cub_item_id?: int64 }], giant_cub_item_id?: int64",
             writes: true,
         },
         Endpoint {

@@ -187,21 +187,11 @@ impl AccountStore {
         Ok(store)
     }
 
-    /// 原子写入磁盘，权限 0600。
+    /// 原子写入磁盘，权限 0600（先以 0600 创建临时文件并 sync_all，再 rename）。
     pub fn save(&self, data_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(data_dir)
-            .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
         let path = store_path(data_dir);
-        let temp = path.with_extension("json.tmp");
-
         let text = serde_json::to_string_pretty(self).context("序列化账号库失败")?;
-        std::fs::write(&temp, text)
-            .with_context(|| format!("写入临时文件失败: {}", temp.display()))?;
-        set_private_permissions(&temp)?;
-
-        // rename 在同一文件系统上是原子的
-        std::fs::rename(&temp, &path)
-            .with_context(|| format!("替换账号库失败: {}", path.display()))?;
+        write_private_atomic(&path, text.as_bytes())?;
         debug!(target: "store", "账号库已保存: {}", path.display());
         Ok(())
     }
@@ -209,6 +199,56 @@ impl AccountStore {
     /// 按 id 查找。
     pub fn find(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|account| account.id == id)
+    }
+
+    /// 按 ID / GID / 昵称（精确或唯一子串）解析已保存账号。
+    pub fn find_by_query(&self, query: &str) -> Result<&Account> {
+        let q = query.trim();
+        if q.is_empty() {
+            anyhow::bail!("账号查询参数不能为空");
+        }
+        if let Some(acc) = self.accounts.iter().find(|a| a.id == q) {
+            return Ok(acc);
+        }
+        if let Ok(gid) = q.parse::<i64>() {
+            if gid > 0 {
+                if let Some(acc) = self.accounts.iter().find(|a| a.gid == gid) {
+                    return Ok(acc);
+                }
+            }
+        }
+        let exact: Vec<&Account> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.nickname.is_empty() && a.nickname == q)
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
+        }
+        if exact.len() > 1 {
+            anyhow::bail!("存在多个同名账号「{q}」，请改用账号 ID 或 GID 指定");
+        }
+        let lower = q.to_ascii_lowercase();
+        let fuzzy: Vec<&Account> = self
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.id.to_ascii_lowercase().contains(&lower)
+                    || a.nickname.to_ascii_lowercase().contains(&lower)
+            })
+            .collect();
+        match fuzzy.len() {
+            0 => anyhow::bail!("找不到账号 {q}"),
+            1 => Ok(fuzzy[0]),
+            _ => {
+                let candidates: Vec<String> = fuzzy
+                    .iter()
+                    .take(6)
+                    .map(|a| format!("{}({})", a.nickname, a.id))
+                    .collect();
+                anyhow::bail!("匹配到多个账号「{q}」，请更精确指定：{}", candidates.join("、"));
+            }
+        }
     }
 
     /// 取第一个可用账号。
@@ -271,6 +311,41 @@ impl AccountStore {
 /// 账号库文件路径。
 pub fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join("accounts.json")
+}
+
+/// 原子写入敏感文件：Unix 下创建时直接设为 0600 并 `sync_all`，消除权限 TOCTOU 窗口。
+pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!("{e}.tmp"))
+        .unwrap_or_else(|| "tmp".to_string());
+    let temp = path.with_extension(ext);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&temp)
+        .with_context(|| format!("打开临时文件失败: {}", temp.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("写入临时文件失败: {}", temp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("刷盘临时文件失败: {}", temp.display()))?;
+    drop(file);
+    set_private_permissions(&temp)?;
+    std::fs::rename(&temp, path)
+        .with_context(|| format!("原子替换文件失败: {}", path.display()))?;
+    Ok(())
 }
 
 /// 限制为仅本人可读写。

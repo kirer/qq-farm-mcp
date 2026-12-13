@@ -172,20 +172,9 @@ pub fn beijing_date_key() -> String {
     format_date_from_unix_secs(unix_secs + 8 * 3600)
 }
 
-/// 使用 Howard Hinnant 民用历算法将 Unix 秒转换为 `YYYY-MM-DD`（零额外依赖）。
 fn format_date_from_unix_secs(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+    let (year, month, day, _, _) = crate::catalog::civil_from_shifted_secs(secs);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(test)]

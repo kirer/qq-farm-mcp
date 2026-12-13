@@ -13,7 +13,12 @@ use crate::{DeviceProfile, GameClient, UserState};
 /// 客户端 1.15 起把登录拆成 `PlayerLogin` + `PlayerSceneLogin(1)` 两段；
 /// 1.18 客户端继续发旧版 `Login` 会被网关按过期客户端踢下线（code=10）。
 fn uses_player_scene_login(client_version: &str) -> bool {
-    let mut parts = client_version.trim().split('.');
+    let base = client_version
+        .trim()
+        .split('_')
+        .next()
+        .unwrap_or_default();
+    let mut parts = base.split('.');
     let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     major > 1 || (major == 1 && minor >= 15)
@@ -89,12 +94,11 @@ pub async fn login(client: &GameClient) -> Result<UserState> {
     let state = UserState {
         gid: basic.gid,
         name: basic.name.clone(),
-        level: basic.level as i32,
+        level: i32::try_from(basic.level).unwrap_or(i32::MAX),
         gold: basic.gold,
         exp: basic.exp,
         open_id: basic.open_id.clone(),
     };
-    client.set_user(state.clone());
     if !state.open_id.is_empty() {
         let tsdk = client.tsdk();
         let mut tsdk = tsdk.lock();
@@ -123,6 +127,8 @@ pub async fn login(client: &GameClient) -> Result<UserState> {
         }
     }
 
+    // 全部阶段完成后再写入会话状态，避免中途失败留下半初始化数据。
+    client.set_user(state.clone());
     Ok(state)
 }
 

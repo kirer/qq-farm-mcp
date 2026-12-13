@@ -1,8 +1,8 @@
 //! 官方 TSDK WASM 运行时（Rust 版）
 //!
 //! 请求体在发出前必须经官方 `tsdk.wasm` 的 `encryptData` 变换，服务器才认；
-//! 响应体同理需要 `decryptData`。这个 crate 用 wasmtime 承载该 WASM，
-//! 并补齐它要求的 22 个宿主导入函数（原实现是 Node.js 侧注入的）。
+//! （服务端响应体由网关直接解码，同时保留 `decryptData` 接口供校验与测试）。
+//! 这个 crate 用 wasmtime 承载该 WASM，并补齐它要求的 22 个宿主导入函数。
 //!
 //! 关键约束：
 //!
@@ -11,9 +11,10 @@
 //!    漏掉这一步 WASM 内部字符串全是乱的。
 //! 3. 导入函数名被混淆成 `a`..`v`，语义靠原实现逐条对齐，不能臆测。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
@@ -48,7 +49,7 @@ pub const DEFAULT_GAME_ID: i32 = 3167;
 pub const DEFAULT_APP_KEY: &str = "0";
 
 /// TSDK 运行平台（QQ 与微信使用各自独立的 WASM 二进制与版本号）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsdkPlatform {
     Qq,
     Wx,
@@ -229,28 +230,58 @@ impl HostState {
         warn!(target: "tsdk", "{message}");
     }
 
-    /// 把 WASM 传入的路径限制在账号数据目录内，防止穿越。
+    /// 把 WASM 传入的路径限制在账号数据目录内，防止穿越与软链逃逸。
     fn resolve_data_path(&self, input: &str) -> Result<PathBuf> {
         let normalized = input.replace('\\', "/");
-        let relative = normalized.trim_start_matches('/');
-        let root = self
-            .data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.data_dir.clone());
-        let target = self.data_dir.join(relative);
-        // 归一化 .. 段，避免尚未创建的路径无法 canonicalize。
-        let mut clean = PathBuf::new();
-        for component in target.components() {
+        let root = &self.data_dir;
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        let root_prefix = format!("{}/", root_str.trim_end_matches('/'));
+
+        // 若 WASM 把宿主导入 `i` 返回的绝对数据目录前缀原样拼回，先剥离避免重复拼接。
+        let relative = if let Some(stripped) = normalized.strip_prefix(&root_prefix) {
+            stripped
+        } else if normalized == root_str.trim_end_matches('/') {
+            ""
+        } else {
+            normalized.trim_start_matches('/')
+        };
+
+        // 逐段归一化相对路径，禁止向上弹出 root。
+        let mut clean = root.clone();
+        let mut depth = 0usize;
+        for component in Path::new(relative).components() {
             match component {
                 std::path::Component::ParentDir => {
+                    if depth == 0 {
+                        bail!("TSDK 路径越出账号数据目录: {input}");
+                    }
                     clean.pop();
+                    depth -= 1;
                 }
-                std::path::Component::CurDir => {}
-                other => clean.push(other),
+                std::path::Component::CurDir | std::path::Component::RootDir => {}
+                std::path::Component::Prefix(_) => {
+                    bail!("TSDK 路径包含非法前缀: {input}");
+                }
+                std::path::Component::Normal(part) => {
+                    clean.push(part);
+                    depth += 1;
+                }
             }
         }
-        if !clean.starts_with(&root) && clean != root {
-            bail!("TSDK 路径越出账号数据目录: {input}");
+
+        // 校验最深已存在祖先的真实路径（解析符号链接），防止目录内软链逃逸。
+        let mut existing = clean.as_path();
+        while !existing.exists() {
+            let Some(parent) = existing.parent() else {
+                bail!("TSDK 路径越出账号数据目录: {input}");
+            };
+            existing = parent;
+        }
+        let real_existing = existing
+            .canonicalize()
+            .with_context(|| format!("解析 TSDK 路径失败: {input}"))?;
+        if !real_existing.starts_with(root) {
+            bail!("TSDK 路径通过符号链接越出账号数据目录: {input}");
         }
         Ok(clean)
     }
@@ -322,18 +353,22 @@ fn write_c_string(
     capacity: usize,
 ) -> bool {
     let bytes = value.as_bytes();
-    if bytes.len() + 1 > capacity {
+    let Some(required) = bytes.len().checked_add(1) else {
+        return false;
+    };
+    if required > capacity {
         return false;
     }
+    let Ok(len_i32) = i32::try_from(bytes.len()) else {
+        return false;
+    };
+    let Some(nul_ptr) = ptr.checked_add(len_i32) else {
+        return false;
+    };
     if !write_bytes(caller, ptr, bytes, capacity) {
         return false;
     }
-    write_bytes(
-        caller,
-        ptr + bytes.len() as i32,
-        &[0],
-        capacity - bytes.len(),
-    )
+    write_bytes(caller, nul_ptr, &[0], capacity - bytes.len())
 }
 
 /// 写入诊断调用栈：当栈文本超过容量时按 UTF-8 字符边界安全截断，返回含结尾 `0` 的字节数。
@@ -343,7 +378,7 @@ fn write_diagnostic_stack(
     ptr: i32,
     capacity: usize,
 ) -> i32 {
-    if ptr == 0 || capacity == 0 {
+    if ptr <= 0 || capacity == 0 {
         return 0;
     }
     let max_bytes = capacity - 1;
@@ -351,14 +386,58 @@ fn write_diagnostic_stack(
     while end > 0 && !stack.is_char_boundary(end) {
         end -= 1;
     }
+    let Ok(end_i32) = i32::try_from(end) else {
+        return 0;
+    };
+    let Some(nul_ptr) = ptr.checked_add(end_i32) else {
+        return 0;
+    };
     let slice = &stack.as_bytes()[..end];
     if !write_bytes(caller, ptr, slice, capacity) {
         return 0;
     }
-    if !write_bytes(caller, ptr + end as i32, &[0], capacity - end) {
+    if !write_bytes(caller, nul_ptr, &[0], capacity - end) {
         return 0;
     }
-    (end + 1) as i32
+    end_i32.saturating_add(1)
+}
+
+/// 全局已编译 WASM 模块缓存：多账号启动时复用同一 `Engine` + `Module`，避免重复 JIT 编译。
+type ModuleCache = Mutex<HashMap<(TsdkPlatform, String), (Engine, Module)>>;
+
+fn compiled_module_cache() -> &'static ModuleCache {
+    static CACHE: OnceLock<ModuleCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_or_compile_module(
+    wasm_path: &Path,
+    platform: TsdkPlatform,
+) -> Result<(Engine, Module)> {
+    let expected_sha = platform.sha256();
+    let cache_key = (platform, expected_sha.to_string());
+    if let Some(hit) = compiled_module_cache().lock().get(&cache_key).cloned() {
+        return Ok(hit);
+    }
+
+    let wasm = std::fs::read(wasm_path)
+        .with_context(|| format!("读取 TSDK WASM 失败: {}", wasm_path.display()))?;
+    let digest = hex::encode(Sha256::digest(&wasm));
+    if digest != expected_sha {
+        bail!(
+            "TSDK WASM ({}) 校验和不匹配：期望 {expected_sha}，实际 {digest}（文件 {}）",
+            platform.as_str(),
+            wasm_path.display()
+        );
+    }
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &wasm).context("编译 TSDK WASM 失败")?;
+    let mut cache = compiled_module_cache().lock();
+    let entry = cache
+        .entry(cache_key)
+        .or_insert_with(|| (engine.clone(), module.clone()));
+    Ok(entry.clone())
 }
 
 /// TSDK 运行时封装。
@@ -405,25 +484,12 @@ impl TsdkRuntime {
         app_key: &str,
     ) -> Result<Self> {
         let wasm_path = wasm_path.as_ref();
-        let wasm = std::fs::read(wasm_path)
-            .with_context(|| format!("读取 TSDK WASM 失败: {}", wasm_path.display()))?;
+        let (engine, module) = load_or_compile_module(wasm_path, platform)?;
 
-        let expected_sha = platform.sha256();
-        let digest = hex::encode(Sha256::digest(&wasm));
-        if digest != expected_sha {
-            bail!(
-                "TSDK WASM ({}) 校验和不匹配：期望 {expected_sha}，实际 {digest}（文件 {}）",
-                platform.as_str(),
-                wasm_path.display()
-            );
-        }
-
-        let data_dir = data_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&data_dir)
-            .with_context(|| format!("创建 TSDK 数据目录失败: {}", data_dir.display()))?;
-
-        let engine = Engine::default();
-        let module = Module::new(&engine, &wasm).context("编译 TSDK WASM 失败")?;
+        let raw_data_dir = data_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&raw_data_dir)
+            .with_context(|| format!("创建 TSDK 数据目录失败: {}", raw_data_dir.display()))?;
+        let data_dir = raw_data_dir.canonicalize().unwrap_or(raw_data_dir);
 
         let server_time_offset_ms = Arc::new(AtomicI64::new(0));
         let state = HostState {
@@ -540,11 +606,13 @@ impl TsdkRuntime {
     }
 
     fn create_buffer(&mut self, size: usize) -> Result<i32> {
+        let len_i32 = i32::try_from(size.max(1))
+            .map_err(|_| anyhow!("TSDK 分配大小超出 i32 范围: {size}"))?;
         let create = self
             .instance
             .get_typed_func::<i32, i32>(&mut self.store, exports::CREATE_BUFFER)
             .context("TSDK 缺少 createBuffer 导出")?;
-        let ptr = create.call(&mut self.store, size.max(1) as i32)?;
+        let ptr = create.call(&mut self.store, len_i32)?;
         if ptr == 0 {
             bail!("TSDK 分配 {size} 字节失败");
         }
@@ -565,17 +633,26 @@ impl TsdkRuntime {
 
     fn alloc_bytes(&mut self, value: &[u8]) -> Result<i32> {
         let ptr = self.create_buffer(value.len())?;
-        let memory = self
-            .instance
-            .get_memory(&mut self.store, exports::MEMORY)
-            .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
-        let start = usize::try_from(ptr)?;
-        let data = memory.data_mut(&mut self.store);
-        if start + value.len() > data.len() {
+        let write_res: Result<()> = (|| {
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, exports::MEMORY)
+                .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
+            let start = usize::try_from(ptr)?;
+            let end = start
+                .checked_add(value.len())
+                .ok_or_else(|| anyhow!("TSDK 写入偏移溢出"))?;
+            let data = memory.data_mut(&mut self.store);
+            if end > data.len() {
+                bail!("TSDK 写入越界");
+            }
+            data[start..end].copy_from_slice(value);
+            Ok(())
+        })();
+        if let Err(error) = write_res {
             self.free(ptr);
-            bail!("TSDK 写入越界");
+            return Err(error);
         }
-        data[start..start + value.len()].copy_from_slice(value);
         Ok(ptr)
     }
 
@@ -606,29 +683,31 @@ impl TsdkRuntime {
     /// 原地变换：加密或解密。WASM 直接改写传入缓冲区。
     fn transform_in_place(&mut self, value: &[u8], export_name: &str) -> Result<Vec<u8>> {
         self.assert_ready()?;
+        let len_i32 =
+            i32::try_from(value.len()).map_err(|_| anyhow!("TSDK 输入长度超出 i32 范围"))?;
         let func = self
             .instance
             .get_typed_func::<(i32, i32), ()>(&mut self.store, export_name)
             .with_context(|| format!("TSDK 缺少导出 {export_name}"))?;
 
         let ptr = self.alloc_bytes(value)?;
-        let result = func.call(&mut self.store, (ptr, value.len() as i32));
-        let output = match result {
-            Ok(()) => {
-                let memory = self
-                    .instance
-                    .get_memory(&mut self.store, exports::MEMORY)
-                    .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
-                let start = usize::try_from(ptr)?;
-                let data = memory.data(&self.store);
-                if start + value.len() > data.len() {
-                    Err(anyhow!("TSDK 变换后越界"))
-                } else {
-                    Ok(data[start..start + value.len()].to_vec())
-                }
+        let output: Result<Vec<u8>> = (|| {
+            func.call(&mut self.store, (ptr, len_i32))
+                .map_err(|error| anyhow!("TSDK {export_name} 执行失败: {error}"))?;
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, exports::MEMORY)
+                .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
+            let start = usize::try_from(ptr)?;
+            let end = start
+                .checked_add(value.len())
+                .ok_or_else(|| anyhow!("TSDK 变换后偏移溢出"))?;
+            let data = memory.data(&self.store);
+            if end > data.len() {
+                bail!("TSDK 变换后越界");
             }
-            Err(error) => Err(anyhow!("TSDK {export_name} 执行失败: {error}")),
-        };
+            Ok(data[start..end].to_vec())
+        })();
         self.free(ptr);
         output
     }
@@ -646,12 +725,14 @@ impl TsdkRuntime {
     /// 生成 ACE token。返回 (token, nonce)。
     pub fn generate_token(&mut self, value: &[u8]) -> Result<(String, String)> {
         self.assert_ready()?;
+        let len_i32 =
+            i32::try_from(value.len()).map_err(|_| anyhow!("TSDK token 输入长度超出 i32 范围"))?;
         let generate = self
             .instance
             .get_typed_func::<(i32, i32), i32>(&mut self.store, exports::GENERATE_TOKEN)
             .context("TSDK 缺少 generateToken 导出")?;
         let input = self.alloc_bytes(value)?;
-        let result = generate.call(&mut self.store, (input, value.len() as i32));
+        let result = generate.call(&mut self.store, (input, len_i32));
         let (result_ptr, output) = match result {
             Ok(0) => (0, Err(anyhow!("TSDK generateToken 返回空指针"))),
             Ok(ptr) => (ptr, self.read_c_string_export(ptr)),
@@ -690,54 +771,62 @@ impl TsdkRuntime {
             .get_typed_func::<i32, i32>(&mut self.store, exports::GET_DATA_TO_SERVER)
             .context("TSDK 缺少 getDataToServer 导出")?;
         let length_ptr = self.create_buffer(4)?;
-        let memory = self
-            .instance
-            .get_memory(&mut self.store, exports::MEMORY)
-            .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
-        let start = usize::try_from(length_ptr)?;
-        memory.data_mut(&mut self.store)[start..start + 4].copy_from_slice(&0i32.to_le_bytes());
+        let output: Result<Vec<u8>> = (|| {
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, exports::MEMORY)
+                .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
+            let start = usize::try_from(length_ptr)?;
+            let end = start
+                .checked_add(4)
+                .ok_or_else(|| anyhow!("TSDK length_ptr 偏移溢出"))?;
+            let mem = memory.data_mut(&mut self.store);
+            if end > mem.len() {
+                bail!("TSDK length_ptr 写入越界");
+            }
+            mem[start..end].copy_from_slice(&0i32.to_le_bytes());
 
-        let data_ptr = match get_data.call(&mut self.store, length_ptr) {
-            Ok(ptr) => ptr,
-            Err(error) => {
-                self.free(length_ptr);
-                bail!("TSDK getDataToServer 执行失败: {error}");
-            }
-        };
-        let memory = self
-            .instance
-            .get_memory(&mut self.store, exports::MEMORY)
-            .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
-        let length = i32::from_le_bytes(
-            memory.data(&self.store)[start..start + 4]
-                .try_into()
-                .unwrap_or([0; 4]),
-        );
-        let output = if data_ptr == 0 || length <= 0 {
-            Vec::new()
-        } else {
+            let data_ptr = get_data
+                .call(&mut self.store, length_ptr)
+                .map_err(|error| anyhow!("TSDK getDataToServer 执行失败: {error}"))?;
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, exports::MEMORY)
+                .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
             let data = memory.data(&self.store);
-            let from = usize::try_from(data_ptr)?;
-            let to = from + usize::try_from(length)?;
-            if to > data.len() {
-                Vec::new()
-            } else {
-                data[from..to].to_vec()
+            if end > data.len() {
+                bail!("TSDK length_ptr 读取越界");
             }
-        };
+            let length = i32::from_le_bytes(data[start..end].try_into().unwrap_or([0; 4]));
+            if data_ptr == 0 || length <= 0 {
+                return Ok(Vec::new());
+            }
+            let from = usize::try_from(data_ptr)?;
+            let len = usize::try_from(length)?;
+            let Some(to) = from.checked_add(len) else {
+                return Ok(Vec::new());
+            };
+            if to > data.len() {
+                Ok(Vec::new())
+            } else {
+                Ok(data[from..to].to_vec())
+            }
+        })();
         self.free(length_ptr);
-        Ok(output)
+        output
     }
 
     /// 把服务器下发的反作弊数据回灌给 WASM。
     pub fn send_data_from_server(&mut self, value: &[u8]) -> Result<()> {
         self.assert_ready()?;
+        let len_i32 =
+            i32::try_from(value.len()).map_err(|_| anyhow!("TSDK 下发数据长度超出 i32 范围"))?;
         let send = self
             .instance
             .get_typed_func::<(i32, i32), ()>(&mut self.store, exports::SEND_DATA_FROM_SERVER)
             .context("TSDK 缺少 sendDataFromServer 导出")?;
         let ptr = self.alloc_bytes(value)?;
-        let result = send.call(&mut self.store, (ptr, value.len() as i32));
+        let result = send.call(&mut self.store, (ptr, len_i32));
         self.free(ptr);
         result.context("TSDK sendDataFromServer 执行失败")?;
         Ok(())
@@ -839,29 +928,45 @@ impl TsdkRuntime {
             .get_typed_func::<(i32, i32, i32), ()>(&mut self.store, exports::CHECK_FUNC_ARRAY)
             .context("TSDK 缺少 checkFuncArray 导出")?;
 
+        let count_i32 =
+            i32::try_from(functions.len()).map_err(|_| anyhow!("TSDK 函数数组长度超出 i32"))?;
+        let table_bytes = functions
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("TSDK 函数指针表大小溢出"))?;
         let mut pointers = Vec::with_capacity(functions.len());
-        for function in functions {
-            pointers.push(self.alloc_c_string(function)?);
-        }
-        let table = self.alloc_bytes(&vec![0u8; functions.len() * 4])?;
-        let memory = self
-            .instance
-            .get_memory(&mut self.store, exports::MEMORY)
-            .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
-        let start = usize::try_from(table)?;
-        let data = memory.data_mut(&mut self.store);
-        for (index, ptr) in pointers.iter().enumerate() {
-            let offset = start + index * 4;
-            data[offset..offset + 4].copy_from_slice(&ptr.to_le_bytes());
-        }
-
-        let result = check.call(&mut self.store, (table, functions.len() as i32, kind));
+        let mut table = 0i32;
+        let result: Result<()> = (|| {
+            for function in functions {
+                pointers.push(self.alloc_c_string(function)?);
+            }
+            table = self.alloc_bytes(&vec![0u8; table_bytes])?;
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, exports::MEMORY)
+                .ok_or_else(|| anyhow!("TSDK WASM 缺少 memory 导出"))?;
+            let start = usize::try_from(table)?;
+            let end = start
+                .checked_add(table_bytes)
+                .ok_or_else(|| anyhow!("TSDK 函数指针表偏移溢出"))?;
+            let data = memory.data_mut(&mut self.store);
+            if end > data.len() {
+                bail!("TSDK 函数指针表越界");
+            }
+            for (index, ptr) in pointers.iter().enumerate() {
+                let offset = start + index * 4;
+                data[offset..offset + 4].copy_from_slice(&ptr.to_le_bytes());
+            }
+            check
+                .call(&mut self.store, (table, count_i32, kind))
+                .context("TSDK checkFuncArray 执行失败")?;
+            Ok(())
+        })();
         for ptr in pointers {
             self.free(ptr);
         }
         self.free(table);
-        result.context("TSDK checkFuncArray 执行失败")?;
-        Ok(())
+        result
     }
 
     /// 服务器时间偏移（毫秒）。
@@ -957,13 +1062,13 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
         },
     )?;
 
-    // c: 抓取调用栈。超出缓冲时按 UTF-8 字符边界安全截断，避免深层/中文目录初始化中断。
+    // c: 抓取调用栈。返回脱敏的轻量宿主栈，既避免泄露宿主机文件路径，也减少锁内回溯开销。
     linker.func_wrap(
         "a",
         "c",
         |mut caller: Caller<'_, HostState>, ptr: i32, capacity: i32| -> i32 {
-            let stack = std::backtrace::Backtrace::force_capture().to_string();
-            write_diagnostic_stack(&mut caller, &stack, ptr, capacity.max(0) as usize)
+            let stack = "Error\n    at tsdk_host (<anonymous>:1:1)";
+            write_diagnostic_stack(&mut caller, stack, ptr, capacity.max(0) as usize)
         },
     )?;
 
@@ -1058,11 +1163,14 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 Err(_) => return 28,
             };
             let data = memory.data_mut(&mut caller);
-            if start + 8 > data.len() {
+            let Some(end) = start.checked_add(8) else {
+                return 28;
+            };
+            if end > data.len() {
                 return 28;
             }
             data[start..start + 4].copy_from_slice(&(nanos as u32).to_le_bytes());
-            data[start + 4..start + 8].copy_from_slice(&((nanos >> 32) as u32).to_le_bytes());
+            data[start + 4..end].copy_from_slice(&((nanos >> 32) as u32).to_le_bytes());
             0
         },
     )?;
@@ -1223,8 +1331,10 @@ fn register_imports(linker: &mut Linker<HostState>) -> Result<()> {
                 return 1;
             };
             let data = memory.data_mut(&mut caller);
-            if start + 4 <= data.len() {
-                data[start..start + 4].copy_from_slice(&seconds.to_le_bytes());
+            if let Some(end) = start.checked_add(4) {
+                if end <= data.len() {
+                    data[start..end].copy_from_slice(&seconds.to_le_bytes());
+                }
             }
             1
         },
@@ -1326,13 +1436,18 @@ pub async fn spawn_time_sync(offset: Arc<AtomicI64>, interval: std::time::Durati
             .await
         {
             Ok(response) => {
+                let finished = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(started);
+                let midpoint = started + (finished.saturating_sub(started)) / 2;
                 if let Some(date) = response
                     .headers()
                     .get(reqwest::header::DATE)
                     .and_then(|value| value.to_str().ok())
                 {
                     if let Ok(server_time) = httpdate_to_millis(date) {
-                        let delta = server_time - started;
+                        let delta = server_time - midpoint;
                         // 超过 10 分钟视为异常，不采信。
                         if delta.abs() < 10 * 60 * 1000 {
                             offset.store(delta, Ordering::Relaxed);
@@ -1370,6 +1485,14 @@ fn httpdate_to_millis(value: &str) -> Result<i64> {
     let hour: i64 = time[0].parse().context("解析时失败")?;
     let minute: i64 = time[1].parse().context("解析分失败")?;
     let second: i64 = time[2].parse().context("解析秒失败")?;
+    if !(1970..=2100).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        bail!("HTTP Date 字段越界: {value}");
+    }
 
     // 公历转 Unix 天数（Howard Hinnant 算法）。
     let y = if month <= 2 { year - 1 } else { year };
@@ -1398,6 +1521,31 @@ mod tests {
         // 2026-12-01T09:00:00Z == 1796115600 秒
         let millis = httpdate_to_millis("Tue, 01 Dec 2026 09:00:00 GMT").unwrap();
         assert_eq!(millis, 1_796_115_600_000);
+        assert!(httpdate_to_millis("Tue, 99 Dec 2026 09:00:00 GMT").is_err());
+        assert!(httpdate_to_millis("Tue, 01 Dec 2026 25:00:00 GMT").is_err());
+    }
+
+    #[test]
+    fn resolve_data_path_handles_prefix_and_blocks_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = HostState {
+            data_dir: root.clone(),
+            platform: TsdkPlatform::Qq,
+            version: OFFICIAL_VERSION.to_string(),
+            app_id: DEFAULT_APP_ID.to_string(),
+            game_id: DEFAULT_GAME_ID,
+            app_key: DEFAULT_APP_KEY.to_string(),
+            device: DeviceInfo::default(),
+            server_time_offset_ms: Arc::new(AtomicI64::new(0)),
+            warned: Mutex::new(Vec::new()),
+            aborted: AtomicBool::new(false),
+        };
+        assert_eq!(state.resolve_data_path("a/b.txt").unwrap(), root.join("a/b.txt"));
+        let prefixed = format!("{}/sub/c.dat", root.display());
+        assert_eq!(state.resolve_data_path(&prefixed).unwrap(), root.join("sub/c.dat"));
+        assert!(state.resolve_data_path("../escape.txt").is_err());
+        assert!(state.resolve_data_path("a/../../escape.txt").is_err());
     }
 
     #[test]

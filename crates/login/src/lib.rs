@@ -13,10 +13,11 @@
 //!        → loginBuffer（进游戏网关的凭证）
 //! ```
 //!
-//! **QQ 网页扫码**
+//! **QQ 小程序扫码**
 //! ```text
-//! 1. GET  ssl.ptlogin2.qq.com/ptqrshow  → 二维码 + qrsig cookie
-//! 2. GET  ssl.ptlogin2.qq.com/ptqrlogin → 轮询扫码状态，成功后拿到跳转 URL
+//! 1. GET  q.qq.com/ide/devtoolAuth/GetLoginCode         → 获取登录码并生成二维码
+//! 2. GET  q.qq.com/ide/devtoolAuth/syncScanSateGetTicket → 轮询扫码状态并获取 ticket
+//! 3. POST q.qq.com/ide/login                            → 换取游戏短时授权 code
 //! ```
 
 pub mod mmtls;
@@ -126,7 +127,7 @@ impl QrCode {
 }
 
 /// 登录凭证。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     pub open_id: String,
     /// 进游戏网关的登录凭证。
@@ -145,6 +146,22 @@ pub struct Credentials {
     pub uin: String,
     #[serde(default)]
     pub nickname: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mask = |s: &str| if s.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("Credentials")
+            .field("open_id", &self.open_id)
+            .field("login_buffer", &mask(&self.login_buffer))
+            .field("access_token", &mask(&self.access_token))
+            .field("refresh_token", &mask(&self.refresh_token))
+            .field("login_type", &self.login_type)
+            .field("expires_at", &self.expires_at)
+            .field("uin", &self.uin)
+            .field("nickname", &self.nickname)
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -168,10 +185,25 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// 极简 Cookie 罐。微信这条链路必须保持会话 cookie 连续。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
+struct StoredCookie {
+    value: String,
+    domain: Option<String>,
+    secure: bool,
+}
+
+/// 域名感知的极简 Cookie 罐。微信/QQ 链路保持会话 cookie 连续，同时隔离不同主机并避免明文泄露 Secure cookie。
+#[derive(Default, Clone)]
 pub struct CookieJar {
-    inner: std::sync::Arc<Mutex<HashMap<String, String>>>,
+    inner: std::sync::Arc<Mutex<HashMap<String, StoredCookie>>>,
+}
+
+impl std::fmt::Debug for CookieJar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieJar")
+            .field("count", &self.inner.lock().len())
+            .finish()
+    }
 }
 
 impl CookieJar {
@@ -180,7 +212,7 @@ impl CookieJar {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        self.inner.lock().get(name).cloned()
+        self.inner.lock().get(name).map(|c| c.value.clone())
     }
 
     pub fn require(&self, name: &str) -> Result<String> {
@@ -190,44 +222,151 @@ impl CookieJar {
     }
 
     pub fn insert(&self, name: String, value: String) {
-        self.inner.lock().insert(name, value);
+        self.inner.lock().insert(
+            name,
+            StoredCookie {
+                value,
+                domain: None,
+                secure: false,
+            },
+        );
     }
 
     fn header(&self) -> Option<String> {
-        let jar = self.inner.lock();
-        if jar.is_empty() {
-            return None;
-        }
-        Some(
-            jar.iter()
-                .map(|(name, value)| format!("{name}={value}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        self.header_for_url(None)
     }
 
-    /// 从响应的 Set-Cookie 头里吸收 cookie。
+    fn header_for_url(&self, url: Option<&str>) -> Option<String> {
+        let parsed = url.and_then(|u| reqwest::Url::parse(u).ok());
+        let req_host = parsed
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .map(|h| h.to_ascii_lowercase());
+        let is_https = parsed
+            .as_ref()
+            .is_none_or(|u| u.scheme().eq_ignore_ascii_case("https"));
+
+        let jar = self.inner.lock();
+        let pairs: Vec<String> = jar
+            .iter()
+            .filter(|(_, cookie)| {
+                if cookie.secure && !is_https {
+                    return false;
+                }
+                match (&cookie.domain, &req_host) {
+                    (Some(domain), Some(host)) => {
+                        host == domain || host.ends_with(&format!(".{domain}"))
+                    }
+                    _ => true,
+                }
+            })
+            .map(|(name, cookie)| format!("{name}={}", cookie.value))
+            .collect();
+        if pairs.is_empty() {
+            None
+        } else {
+            Some(pairs.join("; "))
+        }
+    }
+
+    /// 从响应的 Set-Cookie 头里吸收 cookie（兼容无 URL 的旧调用与带来源 URL 的作用域校验）。
     fn absorb(&self, headers: &reqwest::header::HeaderMap) {
+        self.absorb_for_url(headers, None);
+    }
+
+    fn absorb_for_url(&self, headers: &reqwest::header::HeaderMap, source_url: Option<&str>) {
+        let source_host = source_url
+            .and_then(|u| reqwest::Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+
         for value in headers.get_all(reqwest::header::SET_COOKIE) {
             let Ok(text) = value.to_str() else { continue };
-            let pair = text.split(';').next().unwrap_or("").trim();
-            if let Some((name, value)) = pair.split_once('=') {
-                if !name.is_empty() {
-                    self.insert(name.to_string(), value.to_string());
+            let mut attrs = text.split(';');
+            let pair = attrs.next().unwrap_or("").trim();
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let mut domain: Option<String> = None;
+            let mut secure = false;
+            let mut expired = false;
+            for attr in attrs {
+                let attr = attr.trim();
+                if attr.eq_ignore_ascii_case("secure") {
+                    secure = true;
+                } else if let Some((k, v)) = attr.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k.eq_ignore_ascii_case("domain") {
+                        let d = v.trim_start_matches('.').to_ascii_lowercase();
+                        if !d.is_empty() {
+                            domain = Some(d);
+                        }
+                    } else if k.eq_ignore_ascii_case("max-age") && v.parse::<i64>().is_ok_and(|n| n <= 0)
+                    {
+                        expired = true;
+                    }
                 }
             }
+            if expired {
+                self.inner.lock().remove(name);
+                continue;
+            }
+            let effective_domain = domain.or_else(|| source_host.clone());
+            self.inner.lock().insert(
+                name.to_string(),
+                StoredCookie {
+                    value: val.to_string(),
+                    domain: effective_domain,
+                    secure,
+                },
+            );
         }
     }
 }
 
+fn shared_client() -> Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(CHROME_UA)
+            .timeout(Duration::from_secs(35))
+            .cookie_store(false)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+    }) {
+        Ok(c) => Ok(c.clone()),
+        Err(msg) => bail!("{msg}"),
+    }
+}
+
 fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(CHROME_UA)
-        .timeout(Duration::from_secs(35))
-        .cookie_store(false)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("创建 HTTP 客户端失败")
+    shared_client()
+}
+
+/// 剥离 URL query/fragment 用于安全错误日志，避免泄漏登录码等敏感查询参数。
+fn redact_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).to_string()
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.to_ascii_lowercase().starts_with("ual-access-")
 }
 
 /// 带 cookie 的 GET，手动跟随重定向。
@@ -239,37 +378,33 @@ async fn get_with_cookies(
     let mut current = url.to_string();
     for _ in 0..=5 {
         let mut request = client.get(&current);
-        if let Some(cookie) = jar.header() {
+        if let Some(cookie) = jar.header_for_url(Some(&current)) {
             request = request.header(reqwest::header::COOKIE, cookie);
         }
         let response = request
             .send()
             .await
-            .with_context(|| format!("GET {current} 失败"))?;
-        jar.absorb(response.headers());
+            .with_context(|| format!("GET {} 失败", redact_url(&current)))?;
+        jar.absorb_for_url(response.headers(), Some(&current));
         let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            if let Some(location) = response.headers().get(reqwest::header::LOCATION) {
-                let next = location.to_str().unwrap_or_default();
-                if next.is_empty() {
-                    let body = response.bytes().await?.to_vec();
-                    return Ok((status, body, Default::default()));
-                }
-                current = resolve_url(&current, next);
-                continue;
-            }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(next) = location.filter(|_| (300..400).contains(&status)) {
+            current = resolve_url(&current, &next)?;
+            continue;
         }
         let headers = response.headers().clone();
         let body = response.bytes().await?.to_vec();
         return Ok((status, body, headers));
     }
-    bail!("重定向次数过多: {url}")
+    bail!("重定向次数过多: {}", redact_url(url))
 }
 
-/// 带 cookie 和额外请求头的 GET，手动跟随重定向。
-///
-/// QQ 小程序接口要求 `Referer` 和 `qua`，且可能先 302 到别的域名，
-/// 用同一个 CookieJar 贯穿跳转。
+/// 带 cookie 和额外请求头的 GET，手动跟随重定向（跨源重定向自动剥离敏感头）。
 async fn get_with_headers(
     client: &reqwest::Client,
     jar: &CookieJar,
@@ -278,18 +413,22 @@ async fn get_with_headers(
 ) -> Result<(u16, Vec<u8>, reqwest::header::HeaderMap)> {
     let mut current = url.to_string();
     for _ in 0..=5 {
+        let cross_origin = !same_origin(url, &current);
         let mut request = client.get(&current);
         for (name, value) in headers {
+            if cross_origin && is_sensitive_header(name) {
+                continue;
+            }
             request = request.header(*name, value);
         }
-        if let Some(cookie) = jar.header() {
+        if let Some(cookie) = jar.header_for_url(Some(&current)) {
             request = request.header(reqwest::header::COOKIE, cookie);
         }
         let response = request
             .send()
             .await
-            .with_context(|| format!("GET {current} 失败"))?;
-        jar.absorb(response.headers());
+            .with_context(|| format!("GET {} 失败", redact_url(&current)))?;
+        jar.absorb_for_url(response.headers(), Some(&current));
         let status = response.status().as_u16();
         let location = response
             .headers()
@@ -302,16 +441,12 @@ async fn get_with_headers(
             let body = response.bytes().await?.to_vec();
             return Ok((status, body, headers));
         };
-        current = resolve_url(&current, &location);
+        current = resolve_url(&current, &location)?;
     }
-    bail!("重定向次数过多: {url}")
+    bail!("重定向次数过多: {}", redact_url(url))
 }
 
-/// 带 cookie 的 POST，手动跟随重定向。
-///
-/// 与 Node 版 `request()` 一致：303，或 301/302 且原请求是 POST 时，
-/// 后续跳转降级为 GET 且不带 body。微信/QQ 的登录接口在部分网络环境下
-/// 会先返回 302 到 CDN，不跟随就只能拿到空响应。
+/// 带 cookie 的 POST，手动跟随重定向（跨源重定向自动剥离敏感头，禁止 HTTPS→HTTP 降级）。
 async fn post_with_cookies(
     client: &reqwest::Client,
     jar: &CookieJar,
@@ -326,16 +461,20 @@ async fn post_with_cookies(
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
     for _ in 0..=5 {
+        let cross_origin = !same_origin(url, &current);
         let mut request = if method == reqwest::Method::GET {
             client.get(&current)
         } else {
             client.post(&current)
         };
         for (name, value) in headers {
+            if cross_origin && is_sensitive_header(name) {
+                continue;
+            }
             request = request.header(*name, value);
         }
-        if !explicit_cookie {
-            if let Some(cookie) = jar.header() {
+        if !explicit_cookie || cross_origin {
+            if let Some(cookie) = jar.header_for_url(Some(&current)) {
                 request = request.header(reqwest::header::COOKIE, cookie);
             }
         }
@@ -345,8 +484,8 @@ async fn post_with_cookies(
         let response = request
             .send()
             .await
-            .with_context(|| format!("{method} {current} 失败"))?;
-        jar.absorb(response.headers());
+            .with_context(|| format!("{method} {} 失败", redact_url(&current)))?;
+        jar.absorb_for_url(response.headers(), Some(&current));
         let status = response.status().as_u16();
         let location = response
             .headers()
@@ -359,31 +498,34 @@ async fn post_with_cookies(
             let body = response.bytes().await?.to_vec();
             return Ok((status, body, headers));
         };
-        current = resolve_url(&current, &location);
+        current = resolve_url(&current, &location)?;
         if status == 303 || ((status == 301 || status == 302) && method == reqwest::Method::POST) {
             method = reqwest::Method::GET;
             payload = None;
         }
     }
-    bail!("重定向次数过多: {url}")
+    bail!("重定向次数过多: {}", redact_url(url))
 }
 
-fn resolve_url(base: &str, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_string();
+fn resolve_url(base: &str, location: &str) -> Result<String> {
+    let base_url = reqwest::Url::parse(base).context("解析基础 URL 失败")?;
+    let next = base_url
+        .join(location)
+        .with_context(|| format!("解析重定向地址失败: {location}"))?;
+    if !matches!(next.scheme(), "https" | "http") {
+        bail!("拒绝重定向到非 HTTP(S) 协议: {}", next.scheme());
     }
-    if let Some(rest) = location.strip_prefix("//") {
-        return format!("https://{rest}");
+    if base_url.scheme() == "https" && next.scheme() == "http" {
+        bail!("拒绝从 HTTPS 降级重定向到 HTTP");
     }
-    // 同源相对路径
-    if let Some(scheme_end) = base.find("://") {
-        let after_scheme = &base[scheme_end + 3..];
-        if let Some(path_start) = after_scheme.find('/') {
-            let origin = &base[..scheme_end + 3 + path_start];
-            return format!("{origin}{location}");
-        }
+    Ok(next.to_string())
+}
+
+fn validate_cookie_value(label: &str, value: &str) -> Result<()> {
+    if value.contains(';') || value.chars().any(|c| c.is_control()) {
+        bail!("{label} 包含非法 Cookie 字符");
     }
-    format!("{base}/{location}")
+    Ok(())
 }
 
 // ==================== 微信扫码 ====================
@@ -436,7 +578,6 @@ async fn register_wx_qr_session() -> Result<String> {
 }
 
 /// 微信扫码会话。
-#[derive(Debug)]
 pub struct WechatLogin {
     client: reqwest::Client,
     jar: CookieJar,
@@ -446,6 +587,16 @@ pub struct WechatLogin {
     oauth_callback_done: bool,
     oauth_callback_attempted: bool,
     credentials: Option<Credentials>,
+}
+
+impl std::fmt::Debug for WechatLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WechatLogin")
+            .field("oauth_callback_done", &self.oauth_callback_done)
+            .field("oauth_callback_attempted", &self.oauth_callback_attempted)
+            .field("has_credentials", &self.credentials.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WechatLogin {
@@ -515,6 +666,9 @@ impl WechatLogin {
         if self.oauth_code.is_some() || self.oauth_callback_done {
             return Ok(ScanState::Authorized);
         }
+        if self.oauth_callback_attempted {
+            return Ok(ScanState::Expired);
+        }
         let url = format!(
             "{WX_QR_POLL_URL}?uuid={}&_={}",
             urlencoding::encode(&self.uuid),
@@ -583,7 +737,13 @@ impl WechatLogin {
             if !(200..400).contains(&status) {
                 bail!("微信授权兑换失败（HTTP {status}），请重新获取二维码并在微信内确认");
             }
-            if callback_jar.get("openid").is_none() || callback_jar.get("accesstoken").is_none() {
+            if callback_jar
+                .get("openid")
+                .is_none_or(|v| v.trim().is_empty())
+                || callback_jar
+                    .get("accesstoken")
+                    .is_none_or(|v| v.trim().is_empty())
+            {
                 bail!("微信授权兑换未返回凭据，请重新获取二维码并在微信内确认");
             }
             self.jar = callback_jar;
@@ -644,27 +804,43 @@ fn extract_qr_uuid(html: &str) -> Option<String> {
     (!uuid.is_empty()).then(|| uuid.to_string())
 }
 
-/// 抠出 `name = 123` 形式的数字。
+/// 抠出 `name = 123` 形式的数字（限定在当前语句内，避免跨行/跨分号误匹配）。
 fn extract_js_number(text: &str, name: &str) -> Option<String> {
     let index = text.find(name)?;
     let rest = &text[index + name.len()..];
-    let digits: String = rest
+    let stmt = rest.split([';', '\n', '\r']).next().unwrap_or(rest);
+    let after_eq = stmt.split_once('=').map(|(_, rhs)| rhs).unwrap_or(stmt);
+    let digits: String = after_eq
+        .trim_start()
         .chars()
-        .skip_while(|c| !c.is_ascii_digit() && *c != '-')
         .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
-    (!digits.is_empty()).then_some(digits)
+    (!digits.is_empty() && digits != "-").then_some(digits)
 }
 
-/// 抠出 `name = 'value'` 形式的字符串。
+/// 抠出 `name = 'value'` 形式的字符串（限定在当前语句内，支持基础反斜杠转义）。
 fn extract_js_string(text: &str, name: &str) -> Option<String> {
     let index = text.find(name)?;
     let rest = &text[index + name.len()..];
-    let quote_index = rest.find(['\'', '"'])?;
-    let quote = rest.as_bytes()[quote_index] as char;
-    let after = &rest[quote_index + 1..];
-    let end = after.find(quote)?;
-    Some(after[..end].to_string())
+    let stmt = rest.split([';', '\n', '\r']).next().unwrap_or(rest);
+    let after_eq = stmt.split_once('=').map(|(_, rhs)| rhs).unwrap_or(stmt);
+    let trimmed = after_eq.trim_start();
+    let quote = trimmed.chars().next().filter(|&c| c == '\'' || c == '"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in trimmed[quote.len_utf8()..].chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 // ==================== QQ 网页扫码 ====================
@@ -769,7 +945,6 @@ async fn exchange_login_buffer(
 }
 
 /// QQ 网页扫码会话。
-#[derive(Debug)]
 pub struct QqLogin {
     client: reqwest::Client,
     jar: CookieJar,
@@ -778,6 +953,16 @@ pub struct QqLogin {
     uin: String,
     nickname: String,
     credentials: Option<Credentials>,
+}
+
+impl std::fmt::Debug for QqLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QqLogin")
+            .field("uin", &self.uin)
+            .field("has_ticket", &self.ticket.is_some())
+            .field("has_credentials", &self.credentials.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl QqLogin {
@@ -1011,6 +1196,9 @@ pub async fn refresh_access_credentials(current: &Credentials) -> Result<Credent
     if current.refresh_token.is_empty() || current.open_id.is_empty() {
         bail!("缺少微信续期凭证，需要重新扫码");
     }
+    validate_cookie_value("open_id", &current.open_id)?;
+    validate_cookie_value("access_token", &current.access_token)?;
+    validate_cookie_value("refresh_token", &current.refresh_token)?;
     let client = client()?;
     let payload = serde_json::json!({
         "userInfo": {
@@ -1083,6 +1271,9 @@ pub async fn refresh_login_buffer(current: &Credentials) -> Result<String> {
     if current.open_id.is_empty() || current.access_token.is_empty() {
         bail!("缺少微信 openid 或 access token");
     }
+    validate_cookie_value("open_id", &current.open_id)?;
+    validate_cookie_value("access_token", &current.access_token)?;
+    validate_cookie_value("refresh_token", &current.refresh_token)?;
     let client = client()?;
     let cookie = format!(
         "openid={}; accesstoken={}; refreshtoken={}",

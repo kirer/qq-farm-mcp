@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"
@@ -36,9 +36,7 @@ hex = "0.4"
 urlencoding = "2"
 qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
-bytes = "1"
 parking_lot = "0.12"
-dashmap = "6"
 
 [profile.release]
 opt-level = 3

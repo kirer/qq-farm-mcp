@@ -1,23 +1,36 @@
 # QQ 农场常驻服务
 #
 # 多阶段构建：先在 Rust 镜像里编译，再把二进制拷进精简运行镜像。
+# 默认参数适配国内镜像源；海外构建可通过 --build-arg 覆盖为官方源，例如：
+#   docker build --build-arg RUST_IMAGE=rust:1-slim --build-arg DEBIAN_IMAGE=debian:bookworm-slim \
+#                --build-arg APT_MIRROR="" --build-arg CARGO_MIRROR="" -t qqfarm-daemon .
 
-FROM docker.m.daocloud.io/library/rust:1-slim AS builder
+ARG RUST_IMAGE=docker.m.daocloud.io/library/rust:1-slim
+ARG DEBIAN_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG CARGO_MIRROR=sparse+https://rsproxy.cn/index/
+ARG CARGO_PROFILE=deploy
 
 WORKDIR /build
 
 # protoc 用于编译 .proto
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
-    sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler \
         pkg-config \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /usr/local/cargo && printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > /usr/local/cargo/config.toml
-
-ARG CARGO_PROFILE=deploy
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+        mkdir -p /usr/local/cargo && \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" > /usr/local/cargo/config.toml; \
+    fi
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -29,11 +42,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp "/build/target/${CARGO_PROFILE}/qqfarm-daemon" /usr/local/bin/qqfarm-daemon
 
 # ---- 运行镜像 ----
-FROM docker.m.daocloud.io/library/debian:bookworm-slim
+FROM ${DEBIAN_IMAGE}
 
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
-    sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null || true
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG APT_MIRROR=mirrors.aliyun.com
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

@@ -104,7 +104,10 @@ fn pbf(data: &[u8]) -> Result<std::collections::HashMap<u64, Field>> {
             2 => {
                 let (len, next) = rvi(data, offset)?;
                 offset = next;
-                let end = offset + len as usize;
+                let len_usize = usize::try_from(len).map_err(|_| anyhow!("protobuf 长度溢出"))?;
+                let end = offset
+                    .checked_add(len_usize)
+                    .ok_or_else(|| anyhow!("protobuf 偏移溢出"))?;
                 if end > data.len() {
                     bail!("protobuf 截断");
                 }
@@ -184,157 +187,79 @@ fn nonce_of(iv: &[u8], seq: u64) -> Vec<u8> {
     out
 }
 
-/// 通用 AES-GCM，支持 128/192/256 位密钥。
-///
-/// `aes-gcm` crate 只支持 128/256，而微信协议用的是 **192 位**密钥，
-/// 所以这里用 `aes` + `ctr` + `ghash` 手工组装。
+/// 常量时间字节切片比较（用于校验 MAC / Finished）。
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// 通用 AES-GCM，支持 128/192/256 位密钥（底层直接使用标准 `aes-gcm` crate）。
 mod gcm_any {
-    use aes::cipher::{BlockEncrypt, KeyInit};
     use aes::{Aes128, Aes192, Aes256};
+    use aes_gcm::aead::consts::U12;
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{AesGcm, Nonce};
+    use anyhow::{anyhow, bail, Result};
 
-    /// 对单个块做 AES 加密。
-    fn encrypt_block(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
-        let mut out = aes::Block::from(*block);
-        match key.len() {
-            16 => Aes128::new_from_slice(key).unwrap().encrypt_block(&mut out),
-            24 => Aes192::new_from_slice(key).unwrap().encrypt_block(&mut out),
-            32 => Aes256::new_from_slice(key).unwrap().encrypt_block(&mut out),
-            _ => panic!("不支持的密钥长度"),
-        }
-        out.into()
-    }
-
-    fn ghash_mul(x: &mut [u8; 16], h: &[u8; 16]) {
-        // GF(2^128) 乘法，位串按 GCM 约定（大端、最高位在前）
-        let mut z = [0u8; 16];
-        let mut v = *h;
-        for i in 0..128 {
-            let bit = (x[i / 8] >> (7 - (i % 8))) & 1;
-            if bit == 1 {
-                for j in 0..16 {
-                    z[j] ^= v[j];
-                }
-            }
-            let lsb = v[15] & 1;
-            // v >>= 1
-            let mut carry = 0u8;
-            for byte in v.iter_mut() {
-                let next = *byte & 1;
-                *byte = (*byte >> 1) | (carry << 7);
-                carry = next;
-            }
-            if lsb == 1 {
-                v[0] ^= 0xe1;
-            }
-        }
-        *x = z;
-    }
-
-    fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-        let mut y = [0u8; 16];
-        let mut feed = |data: &[u8]| {
-            let mut offset = 0;
-            while offset < data.len() {
-                let end = (offset + 16).min(data.len());
-                let mut block = [0u8; 16];
-                block[..end - offset].copy_from_slice(&data[offset..end]);
-                for j in 0..16 {
-                    y[j] ^= block[j];
-                }
-                ghash_mul(&mut y, h);
-                offset = end;
-            }
-        };
-        feed(aad);
-        feed(ciphertext);
-        // 长度块：aad 位长 || 密文位长
-        let mut lengths = [0u8; 16];
-        lengths[0..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-        lengths[8..16].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
-        for j in 0..16 {
-            y[j] ^= lengths[j];
-        }
-        ghash_mul(&mut y, h);
-        y
-    }
-
-    fn ctr_xor(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
-        // J0 = IV || 0^31 || 1（12 字节 IV 的标准情形）
-        let mut counter = [0u8; 16];
-        counter[..12].copy_from_slice(&iv[..12]);
-        counter[15] = 1;
-        // GCM 的 CTR 从 inc32(J0) 开始，J0 本身只用于派生 tag 掩码。
-        for j in (12..16).rev() {
-            counter[j] = counter[j].wrapping_add(1);
-            if counter[j] != 0 {
-                break;
-            }
-        }
-        let mut out = Vec::with_capacity(data.len());
-        let mut offset = 0;
-        while offset < data.len() {
-            let keystream = encrypt_block(key, &counter);
-            let end = (offset + 16).min(data.len());
-            for i in offset..end {
-                out.push(data[i] ^ keystream[i - offset]);
-            }
-            // counter++
-            for j in (12..16).rev() {
-                counter[j] = counter[j].wrapping_add(1);
-                if counter[j] != 0 {
-                    break;
-                }
-            }
-            offset = end;
-        }
-        out
-    }
+    type Aes128Gcm12 = AesGcm<Aes128, U12>;
+    type Aes192Gcm12 = AesGcm<Aes192, U12>;
+    type Aes256Gcm12 = AesGcm<Aes256, U12>;
 
     /// 加密，返回 `密文 || 标签`。
-    pub fn seal(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Vec<u8> {
-        let h = encrypt_block(key, &[0u8; 16]);
-        let ciphertext = ctr_xor(key, iv, plain);
-        let tag_full = ghash(&h, aad, &ciphertext);
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(&iv[..12]);
-        j0[15] = 1;
-        let mask = encrypt_block(key, &j0);
-        let mut tag = [0u8; 16];
-        for i in 0..16 {
-            tag[i] = tag_full[i] ^ mask[i];
+    pub fn seal(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        if iv.len() < 12 {
+            bail!("AES-GCM nonce 长度不足");
         }
-        let mut out = ciphertext;
-        out.extend_from_slice(&tag);
-        out
+        let nonce = Nonce::from_slice(&iv[..12]);
+        let payload = Payload { msg: plain, aad };
+        match key.len() {
+            16 => Aes128Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-128 密钥非法"))?
+                .encrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-128-GCM 加密失败")),
+            24 => Aes192Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-192 密钥非法"))?
+                .encrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-192-GCM 加密失败")),
+            32 => Aes256Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-256 密钥非法"))?
+                .encrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-256-GCM 加密失败")),
+            other => bail!("不支持的 AES-GCM 密钥长度: {other}"),
+        }
     }
 
     /// 解密，输入 `密文 || 标签`。
-    pub fn open(key: &[u8], iv: &[u8], aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+    pub fn open(key: &[u8], iv: &[u8], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
+        if iv.len() < 12 {
+            bail!("AES-GCM nonce 长度不足");
+        }
         if blob.len() < 16 {
-            return None;
+            bail!("AES-GCM 密文过短");
         }
-        let split = blob.len() - 16;
-        let ciphertext = &blob[..split];
-        let tag = &blob[split..];
-        let h = encrypt_block(key, &[0u8; 16]);
-        let tag_full = ghash(&h, aad, ciphertext);
-        let mut j0 = [0u8; 16];
-        j0[..12].copy_from_slice(&iv[..12]);
-        j0[15] = 1;
-        let mask = encrypt_block(key, &j0);
-        let mut expected = [0u8; 16];
-        for i in 0..16 {
-            expected[i] = tag_full[i] ^ mask[i];
+        let nonce = Nonce::from_slice(&iv[..12]);
+        let payload = Payload { msg: blob, aad };
+        match key.len() {
+            16 => Aes128Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-128 密钥非法"))?
+                .decrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-128-GCM 解密失败")),
+            24 => Aes192Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-192 密钥非法"))?
+                .decrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-192-GCM 解密失败")),
+            32 => Aes256Gcm12::new_from_slice(key)
+                .map_err(|_| anyhow!("AES-256 密钥非法"))?
+                .decrypt(nonce, payload)
+                .map_err(|_| anyhow!("AES-256-GCM 解密失败")),
+            other => bail!("不支持的 AES-GCM 密钥长度: {other}"),
         }
-        // 常量时间比较
-        let mut diff = 0u8;
-        for i in 0..16 {
-            diff |= expected[i] ^ tag[i];
-        }
-        if diff != 0 {
-            return None;
-        }
-        Some(ctr_xor(key, iv, ciphertext))
     }
 }
 
@@ -351,11 +276,15 @@ fn gcm(
     aad[0..8].copy_from_slice(&seq.to_be_bytes());
     aad[8] = record_type;
     aad[9..11].copy_from_slice(&REC.to_be_bytes());
-    let length = if decrypt {
-        data.len() as u16
+    let length_usize = if decrypt {
+        data.len()
     } else {
-        (data.len() + 16) as u16
+        data.len()
+            .checked_add(16)
+            .ok_or_else(|| anyhow!("MMTLS 记录长度溢出"))?
     };
+    let length = u16::try_from(length_usize)
+        .map_err(|_| anyhow!("MMTLS 记录长度超过 u16 上限: {length_usize}"))?;
     aad[11..13].copy_from_slice(&length.to_be_bytes());
 
     let nonce = nonce_of(iv, seq);
@@ -363,9 +292,9 @@ fn gcm(
         bail!("nonce 过短");
     }
     if decrypt {
-        gcm_any::open(key, &nonce, &aad, data).ok_or_else(|| anyhow!("AES-GCM 解密失败"))
+        gcm_any::open(key, &nonce, &aad, data)
     } else {
-        Ok(gcm_any::seal(key, &nonce, &aad, data))
+        gcm_any::seal(key, &nonce, &aad, data)
     }
 }
 
@@ -374,7 +303,7 @@ fn layout(key: &[u8], plain: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     use rand::RngCore;
     let mut iv = vec![0u8; 12];
     rand::thread_rng().fill_bytes(&mut iv);
-    let sealed = gcm_any::seal(key, &iv, aad, plain); // 密文 || 标签
+    let sealed = gcm_any::seal(key, &iv, aad, plain)?; // 密文 || 标签
     let split = sealed.len() - 16;
     let (ciphertext, tag) = sealed.split_at(split);
     let mut out = Vec::with_capacity(sealed.len() + 12);
@@ -394,16 +323,18 @@ fn unlayout(key: &[u8], blob: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let tag = &blob[blob.len() - 16..];
     let mut sealed = ciphertext.to_vec();
     sealed.extend_from_slice(tag);
-    gcm_any::open(key, iv, aad, &sealed).ok_or_else(|| anyhow!("AES-GCM 解密失败"))
+    gcm_any::open(key, iv, aad, &sealed)
 }
 
 // ==================== 记录层 / 握手层 ====================
 
 fn record(record_type: u8, body: &[u8]) -> Vec<u8> {
+    debug_assert!(body.len() <= u16::MAX as usize);
+    let len = u16::try_from(body.len()).unwrap_or(u16::MAX);
     let mut out = vec![record_type, 0, 0, 0, 0];
     out[1..3].copy_from_slice(&REC.to_be_bytes());
-    out[3..5].copy_from_slice(&(body.len() as u16).to_be_bytes());
-    out.extend_from_slice(body);
+    out[3..5].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body[..len as usize]);
     out
 }
 
@@ -436,10 +367,13 @@ fn split_handshake(data: &[u8]) -> Result<(u8, Vec<u8>)> {
         bail!("握手包过短");
     }
     let declared = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if declared + 4 > data.len() {
+    let total = 4usize
+        .checked_add(declared)
+        .ok_or_else(|| anyhow!("握手包长度溢出"))?;
+    if declared < 1 || total > data.len() {
         bail!("握手包长度非法");
     }
-    Ok((data[4], data[5..].to_vec()))
+    Ok((data[4], data[5..total].to_vec()))
 }
 
 // ==================== LZ4 ====================
@@ -463,6 +397,9 @@ fn lz4_literal(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// LZ4 解压最大输出字节数上限（防止恶意构造解压炸弹导致 OOM）。
+const MAX_LZ4_OUTPUT: usize = 8 * 1024 * 1024;
+
 /// LZ4 解压。
 fn lz4(data: &[u8]) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
@@ -478,15 +415,22 @@ fn lz4(data: &[u8]) -> Result<Vec<u8>> {
                 }
                 let extra = data[index];
                 index += 1;
-                literals += extra as usize;
+                literals = literals
+                    .checked_add(extra as usize)
+                    .ok_or_else(|| anyhow!("LZ4 字面量长度溢出"))?;
                 if extra != 255 {
                     break;
                 }
             }
         }
-        let end = index + literals;
+        let end = index
+            .checked_add(literals)
+            .ok_or_else(|| anyhow!("LZ4 字面量偏移溢出"))?;
         if end > data.len() {
             bail!("LZ4 字面量越界");
+        }
+        if out.len().saturating_add(literals) > MAX_LZ4_OUTPUT {
+            bail!("LZ4 解压结果超过安全上限");
         }
         out.extend_from_slice(&data[index..end]);
         index = end;
@@ -506,7 +450,9 @@ fn lz4(data: &[u8]) -> Result<Vec<u8>> {
                 }
                 let extra = data[index];
                 index += 1;
-                length += extra as usize;
+                length = length
+                    .checked_add(extra as usize)
+                    .ok_or_else(|| anyhow!("LZ4 匹配长度溢出"))?;
                 if extra != 255 {
                     break;
                 }
@@ -514,6 +460,9 @@ fn lz4(data: &[u8]) -> Result<Vec<u8>> {
         }
         if offset == 0 || offset > out.len() {
             bail!("LZ4 偏移非法");
+        }
+        if out.len().saturating_add(length) > MAX_LZ4_OUTPUT {
+            bail!("LZ4 解压结果超过安全上限");
         }
         for _ in 0..length {
             let value = out[out.len() - offset];
@@ -569,7 +518,13 @@ fn read_wpkg(data: &[u8]) -> Result<usize> {
             break;
         }
         let (len, next) = rvi(data, offset)?;
-        offset = next + len as usize;
+        let len_usize = usize::try_from(len).map_err(|_| anyhow!("wpkg 长度溢出"))?;
+        offset = next
+            .checked_add(len_usize)
+            .ok_or_else(|| anyhow!("wpkg 偏移溢出"))?;
+        if offset > data.len() {
+            bail!("wpkg 截断");
+        }
     }
     let (_, next) = rvi(data, offset)?;
     Ok(next)
@@ -592,7 +547,7 @@ fn parse_short_link(data: &[u8]) -> Result<(u32, Vec<u8>)> {
         bail!("shortlink 过短");
     }
     let declared = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if declared > data.len() {
+    if !(16..=data.len()).contains(&declared) {
         bail!("shortlink 长度非法");
     }
     let cmd = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
@@ -1026,27 +981,35 @@ pub struct Target {
 
 /// 查 HTTPDNS 拿可用目标。失败时回退到内置地址。
 pub async fn targets(kind: &str) -> Vec<Target> {
+    use std::net::{IpAddr, Ipv4Addr};
     let fallback = if kind == "long" {
         vec![Target {
-            ip: "180.153.202.85".parse().unwrap(),
+            ip: IpAddr::V4(Ipv4Addr::new(180, 153, 202, 85)),
             port: 8080,
         }]
     } else {
         vec![Target {
-            ip: "120.241.131.173".parse().unwrap(),
+            ip: IpAddr::V4(Ipv4Addr::new(120, 241, 131, 173)),
             port: 80,
         }]
     };
 
-    let url = "http://aedns.weixin.qq.com/cgi-bin/default/getdns?clientversion=0&devicetype=Windows&uin=0&format=json";
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .user_agent("MicroMessenger Client")
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return fallback,
+    static HTTPDNS_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> =
+        std::sync::OnceLock::new();
+    let Some(client) = HTTPDNS_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(6))
+                .user_agent("MicroMessenger Client")
+                .build()
+                .ok()
+        })
+        .as_ref()
+    else {
+        return fallback;
     };
+
+    let url = "http://aedns.weixin.qq.com/cgi-bin/default/getdns?clientversion=0&devicetype=Windows&uin=0&format=json";
 
     let Ok(response) = client.get(url).send().await else {
         return fallback;
@@ -1152,9 +1115,13 @@ impl Conn {
     }
 
     async fn send(&mut self, data: &[u8]) -> Result<()> {
-        self.stream.write_all(data).await.context("写入失败")?;
-        self.stream.flush().await.context("刷新失败")?;
-        Ok(())
+        let timeout = std::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            self.stream.write_all(data).await.context("写入失败")?;
+            self.stream.flush().await.context("刷新失败")
+        })
+        .await
+        .map_err(|_| anyhow!("写入超时"))?
     }
 
     /// 读一条记录（5 字节头 + body）。
@@ -1195,10 +1162,14 @@ impl Conn {
         }
     }
 
-    /// 读原始字节直到超时或连接结束。
+    /// 读原始字节直到超时、上限或连接结束。
     async fn read_until_idle(&mut self, timeout: std::time::Duration) -> Vec<u8> {
+        const MAX_IDLE_BYTES: usize = 2 * 1024 * 1024;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            if self.buffer.len() >= MAX_IDLE_BYTES {
+                break;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
@@ -1206,7 +1177,10 @@ impl Conn {
             let mut chunk = [0u8; 8192];
             match tokio::time::timeout(remaining, self.stream.read(&mut chunk)).await {
                 Ok(Ok(0)) => break,
-                Ok(Ok(n)) => self.buffer.extend_from_slice(&chunk[..n]),
+                Ok(Ok(n)) => {
+                    let take = n.min(MAX_IDLE_BYTES - self.buffer.len());
+                    self.buffer.extend_from_slice(&chunk[..take]);
+                }
                 _ => break,
             }
         }
@@ -1265,8 +1239,11 @@ pub async fn issue_farm_code(login_buffer: &str, app_id: &str) -> Result<FarmCod
     let ticket = ticket.ok_or_else(|| anyhow!("未取得 PSK ticket"))?;
     let psk = psk.ok_or_else(|| anyhow!("未派生 PSK"))?;
 
-    if session.send_key.is_empty() || session.recv_key.is_empty() || session.uin == 0 {
-        bail!("ManualAuth 未返回可用会话");
+    if !matches!(session.send_key.len(), 16 | 24 | 32)
+        || !matches!(session.recv_key.len(), 16 | 24 | 32)
+        || session.uin == 0
+    {
+        bail!("ManualAuth 未返回合法会话密钥或 uin");
     }
 
     tracing::info!(target: "mmtls", "MMTLS 长连接认证成功 (uin={})，开始短连接换码", session.uin);
@@ -1332,14 +1309,10 @@ async fn handshake_long(
         bail!("ServerHello 的 key-share 扩展非法");
     }
 
+    let chosen_id = u32::from_be_bytes([ext[7], ext[8], ext[9], ext[10]]);
+    let chosen_pair = if chosen_id == 2 { b } else { a };
     let peer_public = &ext[13..78];
-    let shared = ecdh_shared(
-        EcdhPair {
-            secret: a.secret,
-            public: a.public.clone(),
-        },
-        peer_public,
-    )?;
+    let shared = ecdh_shared(chosen_pair, peer_public)?;
     let secret = sha256(&shared);
 
     let mut transcript: Vec<u8> = Vec::new();
@@ -1351,17 +1324,18 @@ async fn handshake_long(
     let mut cert_hash: Option<Vec<u8>> = None;
     let mut ticket_entries: Vec<Vec<u8>> = Vec::new();
     let mut rx_seq: u64 = 1;
+    let hs_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    const MAX_HANDSHAKE_RECORDS: usize = 32;
 
-    loop {
-        let (record_type, body) = conn.take(timeout).await?;
+    for _ in 0..MAX_HANDSHAKE_RECORDS {
+        let remaining = hs_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("MMTLS 握手总超时");
+        }
+        let (record_type, body) = conn.take(remaining.min(timeout)).await?;
         let plain = gcm(&hs_keys.sk, &hs_keys.si, rx_seq, record_type, &body, true)?;
         rx_seq += 1;
-        let (handshake_type, handshake_body) = match split_handshake(&plain) {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(error);
-            }
-        };
+        let (handshake_type, handshake_body) = split_handshake(&plain)?;
 
         if handshake_type != 20 {
             transcript.extend_from_slice(&plain);
@@ -1371,8 +1345,10 @@ async fn handshake_long(
         }
         if handshake_type == 4 {
             // NewSessionTicket
-            let mut offset = 1;
-            let count = handshake_body[0];
+            let Some(&count) = handshake_body.first() else {
+                bail!("NewSessionTicket 为空");
+            };
+            let mut offset = 1usize;
             for _ in 0..count {
                 if offset + 4 > handshake_body.len() {
                     break;
@@ -1384,11 +1360,14 @@ async fn handshake_long(
                     handshake_body[offset + 3],
                 ]) as usize;
                 offset += 4;
-                if offset + length > handshake_body.len() {
+                let Some(end) = offset.checked_add(length) else {
+                    break;
+                };
+                if end > handshake_body.len() {
                     break;
                 }
-                ticket_entries.push(handshake_body[offset..offset + length].to_vec());
-                offset += length;
+                ticket_entries.push(handshake_body[offset..end].to_vec());
+                offset = end;
             }
         }
 
@@ -1397,7 +1376,7 @@ async fn handshake_long(
             let hash = sha256(&transcript);
             let verify = hmac(&expand(&secret, "server finished", &[], 32), &hash);
             let received = handshake_body.get(2..).unwrap_or(&[]);
-            if received != verify.as_slice() {
+            if !ct_eq(received, verify.as_slice()) {
                 bail!("MMTLS 服务端校验失败");
             }
 
@@ -1501,6 +1480,7 @@ async fn handshake_long(
             return Ok((manual, first_ticket, psk));
         }
     }
+    bail!("MMTLS 握手记录数超限（未收到 Finished）")
 }
 
 /// 短连接 early data 取码。
@@ -1701,11 +1681,39 @@ mod tests {
 
     #[test]
     fn layout_roundtrip() {
-        let key = vec![7u8; 32];
-        let plain = b"confidential";
-        let blob = layout(&key, plain, b"aad").unwrap();
-        let restored = unlayout(&key, &blob, b"aad").unwrap();
-        assert_eq!(restored, plain);
+        for key_len in [16usize, 24, 32] {
+            let key = vec![7u8; key_len];
+            let plain = b"confidential";
+            let blob = layout(&key, plain, b"aad").unwrap();
+            let restored = unlayout(&key, &blob, b"aad").unwrap();
+            assert_eq!(restored, plain, "key_len={key_len}");
+        }
+        assert!(layout(&[1u8; 10], b"x", b"").is_err());
+    }
+
+    #[test]
+    fn parse_short_link_rejects_declared_under_header() {
+        let mut bad = vec![0u8; 20];
+        bad[0..4].copy_from_slice(&8u32.to_be_bytes());
+        assert!(parse_short_link(&bad).is_err());
+    }
+
+    #[test]
+    fn split_handshake_slices_exact_declared_length() {
+        let mut packet = handshake(4, b"abc");
+        packet.extend_from_slice(b"trailing");
+        let (htype, body) = split_handshake(&packet).unwrap();
+        assert_eq!(htype, 4);
+        assert_eq!(body, b"abc");
+    }
+
+    #[test]
+    fn lz4_rejects_decompression_bomb() {
+        // 1 字面量 + 超大回溯重复
+        let mut bomb = vec![0x1f, b'A', 1, 0];
+        bomb.extend(std::iter::repeat_n(255u8, 40_000));
+        bomb.push(0);
+        assert!(lz4(&bomb).is_err());
     }
 
     #[test]

@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### 修复
+- **工作流调度引擎**：修复 `Interval` 首次永不自动触发、`Daily`/`Cron` 首次漏触发与 `Once` 手动运行/改期失效问题；修复 `running` 锁泄漏、`on_error: "stop"` 不中断、多账号 `when` 守卫误作用于未命中账号与 `only_meaningful` 过滤失效问题；补齐触发器/Cron/时间边界校验。
+- **网关与连接稳定性**：为 `Gateway` 实现 `Drop` 防止旧连接与 Pong 任务泄漏；修复并发请求 `client_seq` 乱序与 `next_auth_token` 竞态；补充连接超时、有界发送队列与取消清理；`Manager::connect` 增加单账号并发连接锁防止顶号与 `refresh_token` 轮换竞态；修复 `keepalive` 推送通道 `Lagged` 导致 `notify_loop` 退出的问题。
+- **TSDK 与登录安全**：修复 `TsdkRuntime::resolve_data_path` 在相对路径或符号链接前缀下误拒问题，缓存已编译 WASM `Module`，补齐 WASM 内存边界检查与错误路径堆释放；修复 `mmtls` 多处网络包越界/密钥长度 panic 与 LZ4 解压炸弹风险，改用标准 `aes-gcm`（含 AES-192）；加固登录 `CookieJar` 域名作用域与重定向防降级。
+- **农牧业务与接口**：修复背包中已锁定（`is_locked=true`）或已过期的种子/动物幼崽被自动消耗导致 `PlantService.Plant` 报 `code=1003005 格子已锁定` 的问题，并在策略补种中按品种分批下发以隔离单品种异常；修复 2×2 合并作物从属地块（`master_land_id`/`slave_land_ids`）被误判为空地的问题；修复背包 RPC 失败仍自动购买导致多花金币、`HighestUnlocked + auto_buy:false` 不种背包余种、多牧场补栏未扣减限购、`maintain_farm(replant)` 补种缺陷、`claim_daily` 邮件循环与 `dry_run` 误标状态、`friend_batch(loop)` 最终复检漏报；统一 `overview`/`connect`/`disconnect` 支持昵称与 GID；优化 `api.rs` HTTP 超时/chunked/MCP 202 响应与凭据文件 `0600` 原子创建。
+- **文档与仓库同步**：同步 GitHub 仓库简介为 21 个工具，重写过时的 `crates/daemon/README.md` 与 `skills/qqfarm/README.md`，脱敏源码/单测中的私人标识，清理冗余依赖与重复代码。
+
 ## [0.2.0] - 2026-12-13
 
 ### 新增
@@ -23,7 +32,7 @@
 - **版本信息暴露**：启动日志、`GET /health` 与 `status` 返回当前服务版本号，并建立本 `CHANGELOG.md`。
 
 ### 变更
-- **MCP 工具面精简（32 → 21，含破坏性变更）**：
+- **MCP 工具面精简（27 → 21，含破坏性变更）**：
   - 移除旧固定定时调度器（`tasks` / `tasks_update`），全面由动态工作流引擎接管；`status` 原 `tasks` 字段替换为 `workflows` 运行摘要。
   - 移除 9 个独立批处理工具（`daily_routine`、`farm_maintain`、`farm_fertilize`、`farm_plant`、`ranch_maintain`、`ranch_stock`、`daily_claim`、`friend_batch`、`friend_steal`），统一收口至 `workflows_run`（触发内置/自定义流程或即席 `steps`）与 `workflows_upsert`。
 - **文档与技能同步**：更新 `skills/qqfarm/SKILL.md`、`README.md` 与 `AGENTS.md`，移除文档示例中的私人账号与好友标识。
@@ -40,6 +49,7 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kirer/qq-farm-mcp/releases/tag/v0.1.0

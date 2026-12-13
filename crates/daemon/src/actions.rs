@@ -415,12 +415,15 @@ async fn plant_account(
 
     let mut empty_ids = Vec::new();
     let mut dead_ids = Vec::new();
+    let occupied_slaves = routine::occupied_slave_land_ids(&lands_reply.lands);
     for land in &lands_reply.lands {
         if !land.unlocked {
             continue;
         }
         if land.plant.is_none() {
-            empty_ids.push(land.id);
+            if !occupied_slaves.contains(&land.id) {
+                empty_ids.push(land.id);
+            }
         } else if routine::is_dead(land) {
             dead_ids.push(land.id);
         }
@@ -450,21 +453,27 @@ async fn plant_account(
         });
     }
 
-    // 查背包已有种子数量
-    let have_seeds = match farm::bag(client).await {
-        Ok(bag) => bag
-            .item_bag
-            .map(|b| {
-                b.items
-                    .iter()
-                    .filter(|it| it.id == plant.seed_id)
-                    .map(|it| it.count.max(0))
-                    .sum::<i64>()
-            })
-            .unwrap_or(0),
+    // 查背包已有未锁定且未过期的种子数量；背包查询失败时中止自动购买，避免在未知库存下多花金币
+    let now = now_secs();
+    let (have_seeds, bag_ok) = match farm::bag(client).await {
+        Ok(bag) => (
+            bag.item_bag
+                .map(|b| {
+                    b.items
+                        .iter()
+                        .filter(|it| {
+                            it.id == plant.seed_id
+                                && is_bag_item_usable(it.count, it.is_locked, it.expire_time, now)
+                        })
+                        .map(|it| it.count.max(0))
+                        .sum::<i64>()
+                })
+                .unwrap_or(0),
+            true,
+        ),
         Err(error) => {
-            errors.push(format!("查询背包失败: {error:#}"));
-            0
+            errors.push(format!("查询背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            (0, false)
         }
     };
 
@@ -474,7 +483,7 @@ async fn plant_account(
     let mut cost_gold = 0i64;
     let mut unit_price: Option<i64> = None;
 
-    if need_buy > 0 && auto_buy {
+    if need_buy > 0 && auto_buy && bag_ok {
         match shop::shop_info(client, 2).await {
             Ok(info) => {
                 if let Some(goods) = info.goods_list.iter().find(|g| g.item_id == plant.seed_id) {
@@ -490,7 +499,7 @@ async fn plant_account(
                         if buy_qty == 0 {
                             errors.push(format!("「{}」种子今日限购已用尽", plant.name));
                         } else if dry_run {
-                            cost_gold = buy_qty * goods.price;
+                            cost_gold = buy_qty.saturating_mul(goods.price);
                         } else {
                             match session
                                 .write_throttle
@@ -499,7 +508,7 @@ async fn plant_account(
                             {
                                 Ok(_) => {
                                     bought_seeds = buy_qty;
-                                    cost_gold = buy_qty * goods.price;
+                                    cost_gold = buy_qty.saturating_mul(goods.price);
                                 }
                                 Err(error) => {
                                     errors.push(format!(
@@ -636,6 +645,31 @@ impl FarmPlantStrategy {
     }
 }
 
+/// 判断背包条目（农场种子或牧场幼崽）是否可被自动消耗：
+/// - 数量大于 0；
+/// - 未被玩家锁定（`is_locked == false`，否则服务端报 `code=1003005 格子已锁定`）；
+/// - 未过期（`expire_time <= 0` 表示永不过期，含 Go 零值 `-62135596800`；正时间戳需晚于 `now`）。
+pub(crate) fn is_bag_item_usable(count: i64, is_locked: bool, expire_time: i64, now: i64) -> bool {
+    if count <= 0 || is_locked {
+        return false;
+    }
+    let exp = catalog::normalize_sec(expire_time);
+    exp <= 0 || exp > now
+}
+
+/// 按 `seed_id` 分组播种计划（保留首次出现顺序），使多品种混合补种时单品种失败不连坐其余品种。
+fn group_plantings_by_seed(plan: &[(i64, i64)]) -> Vec<(i64, Vec<(i64, i64)>)> {
+    let mut groups: Vec<(i64, Vec<(i64, i64)>)> = Vec::new();
+    for &(land_id, seed_id) in plan {
+        if let Some((_, items)) = groups.iter_mut().find(|(sid, _)| *sid == seed_id) {
+            items.push((land_id, seed_id));
+        } else {
+            groups.push((seed_id, vec![(land_id, seed_id)]));
+        }
+    }
+    groups
+}
+
 /// 挑选商店中已解锁、单格（size==1）且未耗尽限购的最高价种子。
 pub(crate) fn pick_highest_unlocked_seed(
     goods_list: &[shoppb::GoodsInfo],
@@ -709,7 +743,7 @@ pub async fn run_farm_plant_smart(
     }))
 }
 
-async fn plant_account_smart(
+pub(crate) async fn plant_account_smart(
     session: &Session,
     preferred: &[&'static catalog::PlantEntry],
     strategy: FarmPlantStrategy,
@@ -734,12 +768,15 @@ async fn plant_account_smart(
 
     let mut empty_ids = Vec::new();
     let mut dead_ids = Vec::new();
+    let occupied_slaves = routine::occupied_slave_land_ids(&lands_reply.lands);
     for land in &lands_reply.lands {
         if !land.unlocked {
             continue;
         }
         if land.plant.is_none() {
-            empty_ids.push(land.id);
+            if !occupied_slaves.contains(&land.id) {
+                empty_ids.push(land.id);
+            }
         } else if routine::is_dead(land) {
             dead_ids.push(land.id);
         }
@@ -762,13 +799,14 @@ async fn plant_account_smart(
         });
     }
 
-    // 统计背包全部单格种子数量
+    // 统计背包全部未锁定且未过期的单格种子数量；查询失败时中止自动购买防多花金币
+    let now = now_secs();
     let mut bag_seeds: HashMap<i64, i64> = HashMap::new();
-    match farm::bag(client).await {
+    let bag_ok = match farm::bag(client).await {
         Ok(bag) => {
             if let Some(item_bag) = bag.item_bag {
                 for it in item_bag.items {
-                    if it.count > 0 {
+                    if is_bag_item_usable(it.count, it.is_locked, it.expire_time, now) {
                         if let Some(p) = catalog::plant_by_seed_id(it.id) {
                             if p.size == 1 {
                                 *bag_seeds.entry(it.id).or_insert(0) += it.count;
@@ -777,9 +815,13 @@ async fn plant_account_smart(
                     }
                 }
             }
+            true
         }
-        Err(error) => errors.push(format!("查询背包失败: {error:#}")),
-    }
+        Err(error) => {
+            errors.push(format!("查询背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            false
+        }
+    };
 
     // 按策略为每块目标地块分配种子
     let mut plan: Vec<(i64, i64)> = Vec::new(); // (land_id, seed_id)
@@ -820,17 +862,21 @@ async fn plant_account_smart(
         }
     }
 
-    // 3) 仍有剩余空位且允许自动购买时，从种子商店挑选已解锁最高价单格种子补齐
+    // 3) 仍有剩余空位：HighestUnlocked 需先查商店定位目标种子再消费背包（即便 auto_buy=false）；
+    //    其余非 BagFirst 策略在 auto_buy=true 且背包查询成功时自动补买。
     let mut bought_seeds = 0i64;
     let mut cost_gold = 0i64;
     let mut bought_crop_name: Option<String> = None;
 
     let remain = target_ids.len().saturating_sub(cursor);
-    if remain > 0 && (auto_buy && strategy != FarmPlantStrategy::BagFirst) {
+    let need_shop = remain > 0
+        && (strategy == FarmPlantStrategy::HighestUnlocked
+            || (auto_buy && bag_ok && strategy != FarmPlantStrategy::BagFirst));
+    if need_shop {
         match shop::shop_info(client, 2).await {
             Ok(info) => {
                 if let Some((best_plant, goods)) = pick_highest_unlocked_seed(&info.goods_list) {
-                    // HighestUnlocked 策略先消费背包里已有该种子
+                    // HighestUnlocked 策略先消费背包里已有该种子（即使 auto_buy=false 也会种）
                     if strategy == FarmPlantStrategy::HighestUnlocked {
                         let have = bag_seeds
                             .get(&best_plant.seed_id)
@@ -844,34 +890,36 @@ async fn plant_account_smart(
                         }
                     }
                     let need_buy = target_ids.len().saturating_sub(cursor) as i64;
-                    let buy_qty = calc_buyable_qty(need_buy, goods);
-                    if buy_qty > 0 {
-                        bought_crop_name = Some(best_plant.name.clone());
-                        if dry_run {
-                            bought_seeds = buy_qty;
-                            cost_gold = buy_qty * goods.price;
-                            for _ in 0..(buy_qty as usize) {
-                                plan.push((target_ids[cursor], best_plant.seed_id));
-                                cursor += 1;
-                            }
-                        } else {
-                            match session
-                                .write_throttle
-                                .run(|| shop::buy_goods(client, goods.id, buy_qty, goods.price))
-                                .await
-                            {
-                                Ok(_) => {
-                                    bought_seeds = buy_qty;
-                                    cost_gold = buy_qty * goods.price;
-                                    for _ in 0..(buy_qty as usize) {
-                                        plan.push((target_ids[cursor], best_plant.seed_id));
-                                        cursor += 1;
-                                    }
+                    if need_buy > 0 && auto_buy && bag_ok {
+                        let buy_qty = calc_buyable_qty(need_buy, goods);
+                        if buy_qty > 0 {
+                            bought_crop_name = Some(best_plant.name.clone());
+                            if dry_run {
+                                bought_seeds = buy_qty;
+                                cost_gold = buy_qty.saturating_mul(goods.price);
+                                for _ in 0..(buy_qty as usize) {
+                                    plan.push((target_ids[cursor], best_plant.seed_id));
+                                    cursor += 1;
                                 }
-                                Err(error) => errors.push(format!(
-                                    "购买「{}」种子 x{buy_qty} 失败: {error:#}",
-                                    best_plant.name
-                                )),
+                            } else {
+                                match session
+                                    .write_throttle
+                                    .run(|| shop::buy_goods(client, goods.id, buy_qty, goods.price))
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        bought_seeds = buy_qty;
+                                        cost_gold = buy_qty.saturating_mul(goods.price);
+                                        for _ in 0..(buy_qty as usize) {
+                                            plan.push((target_ids[cursor], best_plant.seed_id));
+                                            cursor += 1;
+                                        }
+                                    }
+                                    Err(error) => errors.push(format!(
+                                        "购买「{}」种子 x{buy_qty} 失败: {error:#}",
+                                        best_plant.name
+                                    )),
+                                }
                             }
                         }
                     }
@@ -932,22 +980,22 @@ async fn plant_account_smart(
 
     let mut planted = 0usize;
     let mut by_crop: HashMap<&'static str, usize> = HashMap::new();
-    if !final_plan.is_empty() {
+    for (seed_id, batch) in group_plantings_by_seed(&final_plan) {
+        let crop_name = catalog::plant_by_seed_id(seed_id)
+            .map(|p| p.name.as_str())
+            .unwrap_or("未知作物");
         match session
             .write_throttle
-            .run(|| farm::plant(client, &final_plan))
+            .run(|| farm::plant(client, &batch))
             .await
         {
             Ok(_) => {
-                planted = final_plan.len();
-                for &(_, seed_id) in &final_plan {
-                    let name = catalog::plant_by_seed_id(seed_id)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("未知作物");
-                    *by_crop.entry(name).or_insert(0) += 1;
-                }
+                planted += batch.len();
+                *by_crop.entry(crop_name).or_insert(0) += batch.len();
             }
-            Err(error) => errors.push(format!("播种失败: {error:#}")),
+            Err(error) => errors.push(format!(
+                "播种「{crop_name}」(seed_id={seed_id}) 失败: {error:#}"
+            )),
         }
     }
 
@@ -1204,7 +1252,7 @@ async fn stock_ranch_account(
     }
 
     // 查牧场动物商店(shop_id=5)与牧场背包(global_scene_id=2)
-    let shop_goods = match shop::shop_info(client, 5).await {
+    let mut shop_goods = match shop::shop_info(client, 5).await {
         Ok(info) => info.goods_list,
         Err(error) => {
             errors.push(format!("查询牧场动物商店(shop_id=5)失败: {error:#}"));
@@ -1212,17 +1260,22 @@ async fn stock_ranch_account(
         }
     };
 
+    let now = now_secs();
     let mut bag_counts: HashMap<i64, i64> = HashMap::new();
-    match farm::get_ranch_bag(client).await {
+    let bag_ok = match farm::get_ranch_bag(client).await {
         Ok(bag) => {
             for item in bag.physical_items {
-                if item.count > 0 {
+                if is_bag_item_usable(item.count, item.is_locked, item.expire_time, now) {
                     *bag_counts.entry(item.id).or_insert(0) += item.count;
                 }
             }
+            true
         }
-        Err(error) => errors.push(format!("查询牧场背包失败: {error:#}")),
-    }
+        Err(error) => {
+            errors.push(format!("查询牧场背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            false
+        }
+    };
 
     let mut ranch_reports = Vec::new();
     let mut bought_total = 0i64;
@@ -1231,7 +1284,7 @@ async fn stock_ranch_account(
 
     for (r, empty) in empty_ranches {
         let label = catalog::husbandry_label(r.husbandry_type);
-        let chosen: Option<(&'static AnimalEntry, Option<&shoppb::GoodsInfo>)> = match target_animal
+        let chosen: Option<(&'static AnimalEntry, Option<shoppb::GoodsInfo>)> = match target_animal
         {
             Some(a) => {
                 if a.husbandry_type != r.husbandry_type {
@@ -1251,11 +1304,12 @@ async fn stock_ranch_account(
                 }
                 let goods = shop_goods
                     .iter()
-                    .find(|g| g.item_id == a.cub_item_id || g.item_id == a.id);
+                    .find(|g| g.item_id == a.cub_item_id || g.item_id == a.id)
+                    .cloned();
                 Some((a, goods))
             }
             None => pick_ranch_shop_animal(&shop_goods, r.husbandry_type, strategy)
-                .map(|(a, g)| (a, Some(g))),
+                .map(|(a, g)| (a, Some(g.clone()))),
         };
 
         let Some((animal, maybe_goods)) = chosen else {
@@ -1281,17 +1335,20 @@ async fn stock_ranch_account(
         let need_buy = (empty as i64 - use_from_bag).max(0);
         let mut bought = 0i64;
         let mut ranch_cost = 0i64;
-        let unit_price = maybe_goods.map(|g| g.price);
+        let unit_price = maybe_goods.as_ref().map(|g| g.price);
 
-        if need_buy > 0 && auto_buy {
-            match maybe_goods {
+        if need_buy > 0 && auto_buy && bag_ok {
+            match &maybe_goods {
                 Some(goods) if goods.unlocked => {
                     let buy_qty = calc_buyable_qty(need_buy, goods);
                     if buy_qty == 0 {
                         errors.push(format!("「{}」幼崽限购已满", animal.name));
                     } else if dry_run {
                         bought = buy_qty;
-                        ranch_cost = buy_qty * goods.price;
+                        ranch_cost = buy_qty.saturating_mul(goods.price);
+                        if let Some(g) = shop_goods.iter_mut().find(|g| g.id == goods.id) {
+                            g.bought_num = g.bought_num.saturating_add(buy_qty);
+                        }
                     } else {
                         match session
                             .write_throttle
@@ -1300,7 +1357,10 @@ async fn stock_ranch_account(
                         {
                             Ok(_) => {
                                 bought = buy_qty;
-                                ranch_cost = buy_qty * goods.price;
+                                ranch_cost = buy_qty.saturating_mul(goods.price);
+                                if let Some(g) = shop_goods.iter_mut().find(|g| g.id == goods.id) {
+                                    g.bought_num = g.bought_num.saturating_add(buy_qty);
+                                }
                             }
                             Err(error) => errors.push(format!(
                                 "购买「{}」幼崽 x{buy_qty} 失败: {error:#}",
@@ -1412,6 +1472,12 @@ pub async fn run_friend_steal(
 
     for session in &sessions {
         if session.gid == target_gid {
+            per_account.push(json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "skipped": true,
+                "reason": "目标好友与当前账号相同，已跳过",
+            }));
             continue;
         }
         let my_gid = session.gid;
@@ -1717,5 +1783,92 @@ mod tests {
         let decoded = plantpb::FertilizeReply::decode(wire)
             .expect("FertilizeReply 应支持 LengthDelimited field 3");
         assert_eq!(decoded.fertilizer, vec![0x08, 0x01, 0x10, 0x02]);
+    }
+
+    #[test]
+    fn bag_item_usable_skips_locked_and_expired_items() {
+        let now = 1_797_148_200;
+        // 正常未锁定、永不过期（0 或 Go 零值 -62135596800）
+        assert!(is_bag_item_usable(10, false, 0, now));
+        assert!(is_bag_item_usable(34, false, -62135596800, now));
+        // 已锁定条目必须跳过（防 code=1003005 格子已锁定）
+        assert!(!is_bag_item_usable(34, true, -62135596800, now));
+        assert!(!is_bag_item_usable(5, true, 0, now));
+        // 数量 <= 0 跳过
+        assert!(!is_bag_item_usable(0, false, 0, now));
+        assert!(!is_bag_item_usable(-1, false, 0, now));
+        // 已过期（秒/毫秒）跳过，未过期允许
+        assert!(!is_bag_item_usable(2, false, now - 1, now));
+        assert!(!is_bag_item_usable(2, false, now, now));
+        assert!(!is_bag_item_usable(2, false, (now - 5) * 1000, now));
+        assert!(is_bag_item_usable(2, false, now + 60, now));
+        assert!(is_bag_item_usable(2, false, (now + 60) * 1000, now));
+    }
+
+    #[test]
+    fn group_plantings_by_seed_preserves_order() {
+        let plan = vec![(1, 20001), (2, 20002), (3, 20001), (4, 20003), (5, 20002)];
+        let grouped = group_plantings_by_seed(&plan);
+        assert_eq!(
+            grouped,
+            vec![
+                (20001, vec![(1, 20001), (3, 20001)]),
+                (20002, vec![(2, 20002), (5, 20002)]),
+                (20003, vec![(4, 20003)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn occupied_slave_lands_are_excluded_when_master_has_plant() {
+        let growing_plant = plantpb::PlantInfo {
+            id: 1020001,
+            phases: vec![plantpb::PlantPhaseInfo {
+                phase: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let lands = vec![
+            plantpb::LandInfo {
+                id: 5,
+                unlocked: true,
+                plant: Some(growing_plant),
+                slave_land_ids: vec![1, 2, 6],
+                ..Default::default()
+            },
+            plantpb::LandInfo {
+                id: 1,
+                unlocked: true,
+                master_land_id: 5,
+                ..Default::default()
+            },
+            plantpb::LandInfo {
+                id: 2,
+                unlocked: true,
+                ..Default::default()
+            },
+            // 主地块已空，其残余 master_land_id 不应把地块 9 视为占用
+            plantpb::LandInfo {
+                id: 8,
+                unlocked: true,
+                plant: None,
+                ..Default::default()
+            },
+            plantpb::LandInfo {
+                id: 9,
+                unlocked: true,
+                master_land_id: 8,
+                ..Default::default()
+            },
+        ];
+
+        let occupied = routine::occupied_slave_land_ids(&lands);
+        assert!(occupied.contains(&1));
+        assert!(occupied.contains(&2));
+        assert!(occupied.contains(&6));
+        assert!(!occupied.contains(&5));
+        assert!(!occupied.contains(&8));
+        assert!(!occupied.contains(&9));
     }
 }

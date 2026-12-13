@@ -6,9 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-qqfarm-proto = { path = "../proto" }
 anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
@@ -27,8 +25,6 @@ urlencoding.workspace = true
 md-5 = "0.10"
 aes-gcm = "0.10"
 aes = "0.8"
-ctr = "0.9"
-ghash = "0.5"
 hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdh"] }
 

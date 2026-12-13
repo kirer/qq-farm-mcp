@@ -1,4 +1,4 @@
-//! 任务 / 邮件 / 生涯接口（11 个方法）
+//! 任务 / 邮件 / 生涯接口（9 个方法）
 
 use anyhow::Result;
 
@@ -69,7 +69,7 @@ pub async fn claim_daily_reward(
 pub async fn report_task_progress(
     client: &GameClient,
     request: qqfarm_proto::gamepb::ranchpb::RanchClientReportProgressRequest,
-) -> Result<taskpb::TaskInfoReply> {
+) -> Result<taskpb::ClientReportProgressReply> {
     client
         .call(service::TASK, "ClientReportProgress", &request)
         .await
@@ -77,7 +77,7 @@ pub async fn report_task_progress(
 
 // ==================== 邮件 ====================
 
-/// 查邮件列表。`box_type` 通常为 0（收件箱）。
+/// 查邮件列表。`box_type`: `1` = 系统邮箱，`2` = 好友邮箱。
 pub async fn get_email_list(
     client: &GameClient,
     box_type: i32,

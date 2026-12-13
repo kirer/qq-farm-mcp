@@ -31,11 +31,8 @@ pub async fn collect_overview(
     }
 
     let store = AccountStore::load(state.manager.data_dir())?;
-    let mut targets: Vec<Account> = if let Some(id) = account_id {
-        let Some(account) = store.find(id) else {
-            anyhow::bail!("找不到账号 {id}");
-        };
-        vec![account.clone()]
+    let mut targets: Vec<Account> = if let Some(query) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        vec![store.find_by_query(query)?.clone()]
     } else {
         store.accounts.clone()
     };
@@ -138,13 +135,7 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
     })
 }
 
-fn normalize_sec(raw: i64) -> i64 {
-    if raw > 1_000_000_000_000 {
-        raw / 1000
-    } else {
-        raw
-    }
-}
+use crate::catalog::normalize_sec;
 
 async fn summarize_farm(client: &GameClient) -> Value {
     let Ok(reply) = farm::all_lands(client).await else {
@@ -161,16 +152,21 @@ async fn summarize_farm(client: &GameClient) -> Value {
     let mut need_bug = 0usize;
     let mut next_mature_sec: Option<i64> = None;
 
+    let occupied_slaves = crate::routine::occupied_slave_land_ids(&reply.lands);
     for land in &reply.lands {
         if !land.unlocked {
             continue;
         }
         let Some(plant) = &land.plant else {
-            empty_count += 1;
+            if !occupied_slaves.contains(&land.id) {
+                empty_count += 1;
+            }
             continue;
         };
         let Some(current) = plant.phases.first() else {
-            empty_count += 1;
+            if !occupied_slaves.contains(&land.id) {
+                empty_count += 1;
+            }
             continue;
         };
         if current.phase == 7 {
@@ -203,8 +199,14 @@ async fn summarize_farm(client: &GameClient) -> Value {
             need_care_land_ids.push(land.id);
         }
 
-        if let Some(last) = plant.phases.last() {
-            let mature_at = normalize_sec(last.begin_time);
+        // 优先找成熟阶段（phase=6 或 phase=19/phase_id=19），避免末尾是 phase=7（枯萎）时误报枯萎时间。
+        let mature_phase = plant
+            .phases
+            .iter()
+            .find(|p| p.phase == 6 || p.phase == 19 || p.phase_id == 19)
+            .or_else(|| plant.phases.iter().rev().find(|p| p.phase != 7));
+        if let Some(target_phase) = mature_phase {
+            let mature_at = normalize_sec(target_phase.begin_time);
             if mature_at > now {
                 let remain = mature_at - now;
                 next_mature_sec = Some(next_mature_sec.map_or(remain, |prev| prev.min(remain)));
@@ -409,51 +411,98 @@ async fn summarize_ranch(client: &GameClient) -> Value {
     })
 }
 
-async fn summarize_tasks(client: &GameClient) -> Value {
-    let Ok(reply) = task::task_info(client).await else {
-        return json!({ "error": "查询失败" });
-    };
-    let Some(info) = reply.task_info else {
-        return json!({ "done": false, "completed": 0, "total": 0, "daily_claimable": 0, "all_claimable": 0, "active_claimable": 0 });
-    };
+trait TaskLike {
+    fn task_type(&self) -> i32;
+    fn is_unlocked(&self) -> bool;
+    fn is_claimed(&self) -> bool;
+    fn progress(&self) -> i64;
+    fn total_progress(&self) -> i64;
+}
 
-    let daily: Vec<_> = if !info.daily_tasks.is_empty() {
-        info.daily_tasks.iter().collect()
+trait ActiveLike {
+    fn claimable_rewards(&self) -> usize;
+}
+
+macro_rules! impl_task_views {
+    ($task:ty, $active:ty) => {
+        impl TaskLike for $task {
+            fn task_type(&self) -> i32 {
+                self.task_type
+            }
+            fn is_unlocked(&self) -> bool {
+                self.is_unlocked
+            }
+            fn is_claimed(&self) -> bool {
+                self.is_claimed
+            }
+            fn progress(&self) -> i64 {
+                self.progress
+            }
+            fn total_progress(&self) -> i64 {
+                self.total_progress
+            }
+        }
+        impl ActiveLike for $active {
+            fn claimable_rewards(&self) -> usize {
+                self.rewards.iter().filter(|r| r.status == 2).count()
+            }
+        }
+    };
+}
+
+impl_task_views!(
+    qqfarm_proto::gamepb::taskpb::Task,
+    qqfarm_proto::gamepb::taskpb::Active
+);
+impl_task_views!(
+    qqfarm_proto::gamepb::ranchpb::Task,
+    qqfarm_proto::gamepb::ranchpb::Active
+);
+
+fn summarize_task_slices<T: TaskLike, A: ActiveLike>(
+    daily_tasks: &[T],
+    growth_tasks: &[T],
+    tasks: &[T],
+    actives: &[A],
+) -> Value {
+    let daily: Vec<&T> = if !daily_tasks.is_empty() {
+        daily_tasks.iter().collect()
     } else {
-        info.tasks
+        tasks
             .iter()
-            .chain(info.growth_tasks.iter())
-            .filter(|t| t.task_type == 2)
+            .chain(growth_tasks.iter())
+            .filter(|t| t.task_type() == 2)
             .collect()
     };
 
     let total = daily.len();
     let completed = daily
         .iter()
-        .filter(|t| t.is_claimed || (t.total_progress > 0 && t.progress >= t.total_progress))
+        .filter(|t| t.is_claimed() || (t.total_progress() > 0 && t.progress() >= t.total_progress()))
         .count();
     let daily_claimable = daily
         .iter()
         .filter(|t| {
-            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
+            t.is_unlocked()
+                && !t.is_claimed()
+                && t.total_progress() > 0
+                && t.progress() >= t.total_progress()
         })
         .count();
 
-    let all_claimable = info
-        .daily_tasks
+    let all_claimable = daily_tasks
         .iter()
-        .chain(info.growth_tasks.iter())
-        .chain(info.tasks.iter())
+        .chain(growth_tasks.iter())
+        .chain(tasks.iter())
         .filter(|t| {
-            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
+            t.is_unlocked()
+                && !t.is_claimed()
+                && t.total_progress() > 0
+                && t.progress() >= t.total_progress()
         })
         .count();
 
-    let active_claimable: usize = info
-        .actives
-        .iter()
-        .map(|active| active.rewards.iter().filter(|r| r.status == 2).count())
-        .sum();
+    let active_claimable: usize = actives.iter().map(ActiveLike::claimable_rewards).sum();
 
     let done = total > 0 && completed >= total && daily_claimable == 0 && active_claimable == 0;
     json!({
@@ -464,6 +513,20 @@ async fn summarize_tasks(client: &GameClient) -> Value {
         "all_claimable": all_claimable,
         "active_claimable": active_claimable,
     })
+}
+
+fn empty_task_summary() -> Value {
+    json!({ "done": false, "completed": 0, "total": 0, "daily_claimable": 0, "all_claimable": 0, "active_claimable": 0 })
+}
+
+async fn summarize_tasks(client: &GameClient) -> Value {
+    let Ok(reply) = task::task_info(client).await else {
+        return json!({ "error": "查询失败" });
+    };
+    let Some(info) = reply.task_info.as_ref() else {
+        return empty_task_summary();
+    };
+    summarize_task_slices(&info.daily_tasks, &info.growth_tasks, &info.tasks, &info.actives)
 }
 
 async fn summarize_ranch_tasks(client: &GameClient) -> Value {
@@ -477,57 +540,10 @@ async fn summarize_ranch_tasks(client: &GameClient) -> Value {
             }
         }
     };
-    let Some(info) = reply.task_info else {
-        return json!({ "done": false, "completed": 0, "total": 0, "daily_claimable": 0, "all_claimable": 0, "active_claimable": 0 });
+    let Some(info) = reply.task_info.as_ref() else {
+        return empty_task_summary();
     };
-
-    let daily: Vec<_> = if !info.daily_tasks.is_empty() {
-        info.daily_tasks.iter().collect()
-    } else {
-        info.tasks
-            .iter()
-            .chain(info.growth_tasks.iter())
-            .filter(|t| t.task_type == 2)
-            .collect()
-    };
-
-    let total = daily.len();
-    let completed = daily
-        .iter()
-        .filter(|t| t.is_claimed || (t.total_progress > 0 && t.progress >= t.total_progress))
-        .count();
-    let daily_claimable = daily
-        .iter()
-        .filter(|t| {
-            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
-        })
-        .count();
-
-    let all_claimable = info
-        .daily_tasks
-        .iter()
-        .chain(info.growth_tasks.iter())
-        .chain(info.tasks.iter())
-        .filter(|t| {
-            t.is_unlocked && !t.is_claimed && t.total_progress > 0 && t.progress >= t.total_progress
-        })
-        .count();
-
-    let active_claimable: usize = info
-        .actives
-        .iter()
-        .map(|active| active.rewards.iter().filter(|r| r.status == 2).count())
-        .sum();
-
-    let done = total > 0 && completed >= total && daily_claimable == 0 && active_claimable == 0;
-    json!({
-        "done": done,
-        "completed": completed,
-        "total": total,
-        "daily_claimable": daily_claimable,
-        "all_claimable": all_claimable,
-        "active_claimable": active_claimable,
-    })
+    summarize_task_slices(&info.daily_tasks, &info.growth_tasks, &info.tasks, &info.actives)
 }
 
 async fn summarize_benefits(
@@ -689,6 +705,12 @@ fn format_task_segment(label: &str, node: Option<&Value>) -> Option<String> {
     }
 }
 
+fn escape_md_cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+}
+
 fn build_markdown_table(rows: &[Value]) -> String {
     let mut lines = vec![
         "| 账号 | 状态 | 等级/金币 | 农场 | 牧场 | 每日任务 | 每日福利 |".to_string(),
@@ -696,12 +718,13 @@ fn build_markdown_table(rows: &[Value]) -> String {
     ];
 
     for row in rows {
-        let name = row
-            .get("nickname")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| row.get("account_id").and_then(|v| v.as_str()))
-            .unwrap_or("-");
+        let name = escape_md_cell(
+            row.get("nickname")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| row.get("account_id").and_then(|v| v.as_str()))
+                .unwrap_or("-"),
+        );
         let online = row.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
         if !online {
             let status_text = row

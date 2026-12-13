@@ -267,6 +267,40 @@ pub fn is_growing(land: &plantpb::LandInfo) -> bool {
     land.unlocked && land.plant.is_some() && !is_mature(land) && !is_dead(land)
 }
 
+/// 收集被 2×2 等合并作物主地块占用的从属地块 ID 集合。
+///
+/// 规则对齐上游 `farm-land-analyzer.js`：
+/// 1. 主地块存在植物数据且在 `slave_land_ids` 中声明了该从属地块；
+/// 2. 地块带有 `master_land_id > 0 && master_land_id != id`，且对应主地块存在植物数据（或主地块不在列表中时保守视为占用）。
+pub fn occupied_slave_land_ids(lands: &[plantpb::LandInfo]) -> std::collections::HashSet<i64> {
+    let mut occupied = std::collections::HashSet::new();
+    let mut has_plant_map: std::collections::HashMap<i64, bool> =
+        std::collections::HashMap::with_capacity(lands.len());
+    for land in lands {
+        let has_plant = land.plant.as_ref().is_some_and(|p| !p.phases.is_empty());
+        has_plant_map.insert(land.id, has_plant);
+        if has_plant {
+            for &sid in &land.slave_land_ids {
+                if sid > 0 && sid != land.id {
+                    occupied.insert(sid);
+                }
+            }
+        }
+    }
+    for land in lands {
+        if land.master_land_id > 0 && land.master_land_id != land.id {
+            let master_occupied = has_plant_map
+                .get(&land.master_land_id)
+                .copied()
+                .unwrap_or(true);
+            if master_occupied {
+                occupied.insert(land.id);
+            }
+        }
+    }
+    occupied
+}
+
 /// 地块是否需要浇水/除草/杀虫。
 pub fn land_needs_care(land: &plantpb::LandInfo, now: i64) -> bool {
     if !is_growing(land) {
@@ -426,9 +460,10 @@ fn is_daily_limit_error(error: &anyhow::Error) -> bool {
     text.contains("1001045")
         || text.contains("次数不足")
         || text.contains("次数已用完")
-        || text.contains("每日")
-        || text.contains("今日")
-        || text.contains("上限")
+        || text.contains("每日上限")
+        || text.contains("今日上限")
+        || text.contains("今日次数")
+        || text.contains("操作次数已达上限")
 }
 
 /// 从 `operation_limits` 提取放草/放虫共享每日剩余额度（`id == 10003`）。
@@ -469,12 +504,6 @@ pub async fn maintain_farm(
         .filter(|land| land.unlocked && is_mature(land))
         .map(|land| land.id)
         .collect();
-    let dead_ids: Vec<i64> = lands
-        .lands
-        .iter()
-        .filter(|land| land.unlocked && is_dead(land))
-        .map(|land| land.id)
-        .collect();
 
     if options.dry_run {
         if options.care {
@@ -510,51 +539,28 @@ pub async fn maintain_farm(
         }
     }
 
-    // 仅在显式开启 replant 时才清理枯死作物并补种（默认 false）
+    // 仅在显式开启 replant 时才清理枯死作物（含刚收完留下的枯茬）并按背包单格余种补种（默认 false）
     if options.replant {
-        if !dead_ids.is_empty() {
-            let ids = dead_ids.clone();
-            if let Err(error) = session
-                .write_throttle
-                .run(|| farm::remove_plant(client, &ids))
-                .await
-            {
-                report.errors.push(format!("铲除枯死作物失败: {error:#}"));
-            }
+        let plant_res = crate::actions::plant_account_smart(
+            session,
+            &[],
+            crate::actions::FarmPlantStrategy::BagFirst,
+            false,
+            true,
+            false,
+        )
+        .await;
+        if let Some(n) = plant_res.get("planted").and_then(Value::as_u64) {
+            report.planted = n as usize;
         }
-        let mut replant_targets = mature_ids;
-        replant_targets.extend(dead_ids);
-        if !replant_targets.is_empty() {
-            if let Ok(bag) = farm::bag(client).await {
-                if let Some(seed_id) = pick_seed(&bag) {
-                    let plantings: Vec<(i64, i64)> = replant_targets
-                        .iter()
-                        .map(|land_id| (*land_id, seed_id))
-                        .collect();
-                    match session
-                        .write_throttle
-                        .run(|| farm::plant(client, &plantings))
-                        .await
-                    {
-                        Ok(_) => report.planted = replant_targets.len(),
-                        Err(error) => report.errors.push(format!("补种失败: {error:#}")),
-                    }
-                }
+        if let Some(errs) = plant_res.get("errors").and_then(Value::as_array) {
+            for e in errs.iter().filter_map(Value::as_str) {
+                report.errors.push(e.to_string());
             }
         }
     }
 
     report
-}
-
-fn pick_seed(bag: &qqfarm_proto::gamepb::itempb::BagReply) -> Option<i64> {
-    let item_bag = bag.item_bag.as_ref()?;
-    item_bag
-        .items
-        .iter()
-        .filter(|item| item.count > 0)
-        .find(|item| (20_000..30_000).contains(&item.id))
-        .map(|item| item.id)
 }
 
 // ==================== 2. 牧场清理、触发产出与正常收获 ====================
@@ -720,15 +726,16 @@ pub async fn claim_daily(
                 }
 
                 let claimable_ids = collect_claimable_farm_tasks(&info);
-                let claimable_actives = collect_claimable_farm_actives(&info);
 
                 if options.dry_run {
+                    let claimable_actives = collect_claimable_farm_actives(&info);
                     report.farm_tasks_claimed = claimable_ids.len();
                     report.farm_actives_claimed = claimable_actives
                         .iter()
                         .map(|(_, pts)| pts.len())
                         .sum();
                 } else {
+                    let mut claimed_tasks = false;
                     if !claimable_ids.is_empty() {
                         let ids = claimable_ids.clone();
                         match session
@@ -736,10 +743,20 @@ pub async fn claim_daily(
                             .run(|| task::batch_claim_task_reward(client, &ids, false))
                             .await
                         {
-                            Ok(_) => report.farm_tasks_claimed = claimable_ids.len(),
+                            Ok(_) => {
+                                report.farm_tasks_claimed = claimable_ids.len();
+                                claimed_tasks = true;
+                            }
                             Err(error) => report.errors.push(format!("领农场任务奖励失败: {error:#}")),
                         }
                     }
+                    // 领完任务后再刷新一次，确保刚达标的活跃度宝箱也能在本轮一并领完
+                    let latest_info = if claimed_tasks {
+                        task::task_info(client).await.ok().unwrap_or(info)
+                    } else {
+                        info
+                    };
+                    let claimable_actives = collect_claimable_farm_actives(&latest_info);
                     for (active_type, point_ids) in claimable_actives {
                         let pts = point_ids.clone();
                         match session
@@ -766,40 +783,56 @@ pub async fn claim_daily(
                 task::task_info_for_scene(client, 2).await
             }
         };
-        if let Ok(ranch_info) = ranch_task_res {
-            let claimable_ids = collect_claimable_ranch_tasks(&ranch_info);
-            let claimable_actives = collect_claimable_ranch_actives(&ranch_info);
+        match ranch_task_res {
+            Ok(ranch_info) => {
+                let claimable_ids = collect_claimable_ranch_tasks(&ranch_info);
 
-            if options.dry_run {
-                report.ranch_tasks_claimed = claimable_ids.len();
-                report.ranch_actives_claimed = claimable_actives
-                    .iter()
-                    .map(|(_, pts)| pts.len())
-                    .sum();
-            } else {
-                if !claimable_ids.is_empty() {
-                    let ids = claimable_ids.clone();
-                    match session
-                        .write_throttle
-                        .run(|| task::batch_claim_task_reward(client, &ids, false))
-                        .await
-                    {
-                        Ok(_) => report.ranch_tasks_claimed = claimable_ids.len(),
-                        Err(error) => report.errors.push(format!("领牧场任务奖励失败: {error:#}")),
+                if options.dry_run {
+                    let claimable_actives = collect_claimable_ranch_actives(&ranch_info);
+                    report.ranch_tasks_claimed = claimable_ids.len();
+                    report.ranch_actives_claimed = claimable_actives
+                        .iter()
+                        .map(|(_, pts)| pts.len())
+                        .sum();
+                } else {
+                    let mut claimed_tasks = false;
+                    if !claimable_ids.is_empty() {
+                        let ids = claimable_ids.clone();
+                        match session
+                            .write_throttle
+                            .run(|| task::batch_claim_task_reward(client, &ids, false))
+                            .await
+                        {
+                            Ok(_) => {
+                                report.ranch_tasks_claimed = claimable_ids.len();
+                                claimed_tasks = true;
+                            }
+                            Err(error) => report.errors.push(format!("领牧场任务奖励失败: {error:#}")),
+                        }
                     }
-                }
-                for (active_type, point_ids) in claimable_actives {
-                    let pts = point_ids.clone();
-                    match session
-                        .write_throttle
-                        .run(|| task::claim_daily_reward(client, active_type, &pts))
-                        .await
-                    {
-                        Ok(_) => report.ranch_actives_claimed += point_ids.len(),
-                        Err(error) => report.errors.push(format!("领牧场活跃宝箱失败: {error:#}")),
+                    let latest_ranch = if claimed_tasks {
+                        task::task_info_for_scene(client, 2)
+                            .await
+                            .ok()
+                            .unwrap_or(ranch_info)
+                    } else {
+                        ranch_info
+                    };
+                    let claimable_actives = collect_claimable_ranch_actives(&latest_ranch);
+                    for (active_type, point_ids) in claimable_actives {
+                        let pts = point_ids.clone();
+                        match session
+                            .write_throttle
+                            .run(|| task::claim_daily_reward(client, active_type, &pts))
+                            .await
+                        {
+                            Ok(_) => report.ranch_actives_claimed += point_ids.len(),
+                            Err(error) => report.errors.push(format!("领牧场活跃宝箱失败: {error:#}")),
+                        }
                     }
                 }
             }
+            Err(error) => report.errors.push(format!("查牧场任务失败: {error:#}")),
         }
     }
 
@@ -807,141 +840,163 @@ pub async fn claim_daily(
     if options.share {
         if daily_tracker.is_share_claimed(&session.account_id) {
             report.share_already_done = true;
-        } else if let Ok(check) = activity::check_can_share(client).await {
-            if !check.can_share {
-                daily_tracker.mark_share_claimed(&session.account_id);
-                report.share_already_done = true;
-            } else if options.dry_run {
-                report.share_claimed = true;
-            } else {
-                let report_res = session
-                    .write_throttle
-                    .run(|| activity::report_share(client))
-                    .await;
-                if let Err(error) = report_res {
-                    report.errors.push(format!("分享上报失败: {error:#}"));
-                } else {
-                    match session
-                        .write_throttle
-                        .run(|| activity::claim_share_reward(client))
-                        .await
-                    {
-                        Ok(_) => {
+        } else {
+            match activity::check_can_share(client).await {
+                Ok(check) => {
+                    if !check.can_share {
+                        if !options.dry_run {
                             daily_tracker.mark_share_claimed(&session.account_id);
-                            report.share_claimed = true;
                         }
-                        Err(error) if is_already_claimed_error(&error) => {
-                            daily_tracker.mark_share_claimed(&session.account_id);
-                            report.share_already_done = true;
+                        report.share_already_done = true;
+                    } else if options.dry_run {
+                        report.share_claimed = true;
+                    } else {
+                        let report_res = session
+                            .write_throttle
+                            .run(|| activity::report_share(client))
+                            .await;
+                        if let Err(error) = report_res {
+                            report.errors.push(format!("分享上报失败: {error:#}"));
+                        } else {
+                            match session
+                                .write_throttle
+                                .run(|| activity::claim_share_reward(client))
+                                .await
+                            {
+                                Ok(_) => {
+                                    daily_tracker.mark_share_claimed(&session.account_id);
+                                    report.share_claimed = true;
+                                }
+                                Err(error) if is_already_claimed_error(&error) => {
+                                    daily_tracker.mark_share_claimed(&session.account_id);
+                                    report.share_already_done = true;
+                                }
+                                Err(error) => report.errors.push(format!("领分享奖励失败: {error:#}")),
+                            }
                         }
-                        Err(error) => report.errors.push(format!("领分享奖励失败: {error:#}")),
                     }
                 }
+                Err(error) => report.errors.push(format!("查每日分享状态失败: {error:#}")),
             }
         }
     }
 
     // ── C. 农场商城免费礼包（免费农药/化肥，slot_type = 1）──
     if options.farm_mall && !daily_tracker.is_farm_mall_claimed(&session.account_id) {
-        if let Ok(reply) = shop::mall_list(client, 1).await {
-            let free_goods = decode_free_farm_mall_goods(&reply);
-            if free_goods.is_empty() {
-                daily_tracker.mark_farm_mall_claimed(&session.account_id);
-            } else if options.dry_run {
-                report.farm_mall_claimed = free_goods.len();
-            } else {
-                let mut all_handled = true;
-                for goods in &free_goods {
-                    let Ok(goods_id) = i32::try_from(goods.goods_id) else {
-                        continue;
-                    };
-                    let req = mallpb::PurchaseRequest { goods_id, count: 1 };
-                    match session
-                        .write_throttle
-                        .run(|| shop::mall_purchase(client, req))
-                        .await
-                    {
-                        Ok(_) => report.farm_mall_claimed += 1,
-                        Err(error) if is_already_claimed_error(&error) => {}
-                        Err(error) => {
-                            all_handled = false;
-                            report
-                                .errors
-                                .push(format!("领农场免费礼包(goods_id={goods_id})失败: {error:#}"));
+        match shop::mall_list(client, 1).await {
+            Ok(reply) => {
+                let free_goods = decode_free_farm_mall_goods(&reply);
+                if free_goods.is_empty() {
+                    if !options.dry_run {
+                        daily_tracker.mark_farm_mall_claimed(&session.account_id);
+                    }
+                } else if options.dry_run {
+                    report.farm_mall_claimed = free_goods.len();
+                } else {
+                    let mut all_handled = true;
+                    for goods in &free_goods {
+                        let Ok(goods_id) = i32::try_from(goods.goods_id) else {
+                            continue;
+                        };
+                        let req = mallpb::PurchaseRequest { goods_id, count: 1 };
+                        match session
+                            .write_throttle
+                            .run(|| shop::mall_purchase(client, req))
+                            .await
+                        {
+                            Ok(_) => report.farm_mall_claimed += 1,
+                            Err(error) if is_already_claimed_error(&error) => {}
+                            Err(error) => {
+                                all_handled = false;
+                                report
+                                    .errors
+                                    .push(format!("领农场免费礼包(goods_id={goods_id})失败: {error:#}"));
+                            }
                         }
                     }
-                }
-                if all_handled {
-                    daily_tracker.mark_farm_mall_claimed(&session.account_id);
+                    if all_handled {
+                        daily_tracker.mark_farm_mall_claimed(&session.account_id);
+                    }
                 }
             }
+            Err(error) => report.errors.push(format!("查农场商城礼包失败: {error:#}")),
         }
     }
 
     // ── D. 牧场商城免费礼包（免费罐头等，slot_type = 6, global_scene_id = 2）──
     if options.ranch_mall && !daily_tracker.is_ranch_mall_claimed(&session.account_id) {
-        if let Ok(reply) = shop::ranch_mall_list(client, 6, true, 2).await {
-            let free_goods = filter_free_ranch_mall_goods(&reply);
-            if free_goods.is_empty() {
-                daily_tracker.mark_ranch_mall_claimed(&session.account_id);
-            } else if options.dry_run {
-                report.ranch_mall_claimed = free_goods.len();
-            } else {
-                let mut all_handled = true;
-                for goods in &free_goods {
-                    let goods_id = goods.goods_id;
-                    match session
-                        .write_throttle
-                        .run(|| shop::ranch_mall_purchase(client, goods_id, 1))
-                        .await
-                    {
-                        Ok(_) => report.ranch_mall_claimed += 1,
-                        Err(error) if is_already_claimed_error(&error) => {}
-                        Err(error) => {
-                            all_handled = false;
-                            report
-                                .errors
-                                .push(format!("领牧场免费礼包(goods_id={goods_id})失败: {error:#}"));
+        match shop::ranch_mall_list(client, 6, true, 2).await {
+            Ok(reply) => {
+                let free_goods = filter_free_ranch_mall_goods(&reply);
+                if free_goods.is_empty() {
+                    if !options.dry_run {
+                        daily_tracker.mark_ranch_mall_claimed(&session.account_id);
+                    }
+                } else if options.dry_run {
+                    report.ranch_mall_claimed = free_goods.len();
+                } else {
+                    let mut all_handled = true;
+                    for goods in &free_goods {
+                        let goods_id = goods.goods_id;
+                        match session
+                            .write_throttle
+                            .run(|| shop::ranch_mall_purchase(client, goods_id, 1))
+                            .await
+                        {
+                            Ok(_) => report.ranch_mall_claimed += 1,
+                            Err(error) if is_already_claimed_error(&error) => {}
+                            Err(error) => {
+                                all_handled = false;
+                                report
+                                    .errors
+                                    .push(format!("领牧场免费礼包(goods_id={goods_id})失败: {error:#}"));
+                            }
                         }
                     }
-                }
-                if all_handled {
-                    daily_tracker.mark_ranch_mall_claimed(&session.account_id);
+                    if all_handled {
+                        daily_tracker.mark_ranch_mall_claimed(&session.account_id);
+                    }
                 }
             }
+            Err(error) => report.errors.push(format!("查牧场商城礼包失败: {error:#}")),
         }
     }
 
-    // ── E. 邮件（box_type = 1, 2）──
+    // ── E. 邮件（box_type = 1, 2）：按上游协议，单次 BatchClaimEmail(box_type, first_id) 即领完整个邮箱 ──
     if options.email {
         for box_type in [1, 2] {
-            if let Ok(list) = task::get_email_list(client, box_type).await {
-                let claimable: Vec<String> = list
-                    .emails
-                    .iter()
-                    .filter(|e| !e.claimed && e.has_reward)
-                    .map(|e| e.id.clone())
-                    .collect();
-                if options.dry_run {
-                    report.emails_claimed += claimable.len();
-                } else {
-                    for email_id in claimable {
-                        let id_ref = email_id.clone();
+            match task::get_email_list(client, box_type).await {
+                Ok(list) => {
+                    let claimable: Vec<String> = list
+                        .emails
+                        .iter()
+                        .filter(|e| !e.claimed && e.has_reward)
+                        .map(|e| e.id.clone())
+                        .collect();
+                    if claimable.is_empty() {
+                        continue;
+                    }
+                    if options.dry_run {
+                        report.emails_claimed += claimable.len();
+                    } else {
+                        let first_id = claimable[0].clone();
                         match session
                             .write_throttle
-                            .run(|| task::batch_claim_email(client, box_type, &id_ref))
+                            .run(|| task::batch_claim_email(client, box_type, &first_id))
                             .await
                         {
-                            Ok(_) => report.emails_claimed += 1,
+                            Ok(_) => report.emails_claimed += claimable.len(),
                             Err(error) => {
                                 report
                                     .errors
                                     .push(format!("领邮件(box={box_type})失败: {error:#}"));
-                                break;
                             }
                         }
                     }
                 }
+                Err(error) => report
+                    .errors
+                    .push(format!("查邮件列表(box={box_type})失败: {error:#}")),
             }
         }
     }
@@ -1303,16 +1358,20 @@ pub fn resolve_session_by_query(state: &Arc<ApiState>, query: &str) -> Result<Ar
     }
 }
 
-/// 解析目标在线会话列表：未传 `account_ids` 则选取全部在线账号（支持传 ID、昵称或 GID）。
+/// 解析目标在线会话列表：未传 `account_ids` 则选取全部在线账号（支持传 ID、昵称或 GID，并按 account_id 去重）。
 pub fn resolve_target_sessions(
     state: &Arc<ApiState>,
     account_ids: Option<&[String]>,
 ) -> Result<Vec<Arc<Session>>> {
     let sessions: Vec<Arc<Session>> = match account_ids {
         Some(ids) if !ids.is_empty() => {
+            let mut seen = HashSet::new();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(resolve_session_by_query(state, id)?);
+                let s = resolve_session_by_query(state, id)?;
+                if seen.insert(s.account_id.clone()) {
+                    out.push(s);
+                }
             }
             out
         }
@@ -1334,37 +1393,30 @@ pub async fn ensure_session_by_query(state: &Arc<ApiState>, query: &str) -> Resu
     if let Ok(session) = resolve_session_by_query(state, query) {
         return Ok(session);
     }
-    // 尝试从账号库按 ID / 昵称 / GID 定位离线账号并按需重连
+    // 尝试从账号库按 ID / 昵称 / GID 唯一定位离线账号并按需重连（透传真实失败原因）
     let trimmed = query.trim();
     if let Ok(store) = crate::store::AccountStore::load(state.manager.data_dir()) {
-        let lower = trimmed.to_ascii_lowercase();
-        let found = store.accounts.iter().find(|a| {
-            a.id == trimmed
-                || a.nickname == trimmed
-                || (!a.nickname.is_empty() && a.nickname.to_ascii_lowercase() == lower)
-                || (a.gid > 0 && a.gid.to_string() == trimmed)
-        });
-        if let Some(acc) = found {
+        if let Ok(acc) = store.find_by_query(trimmed) {
             return state.manager.ensure_session(Some(&acc.id)).await;
         }
     }
-    // 若直接传了 account_id，再走一次 ensure_session 兜底
-    if state.manager.ensure_session(Some(trimmed)).await.is_ok() {
-        return resolve_session_by_query(state, trimmed);
-    }
-    resolve_session_by_query(state, trimmed)
+    state.manager.ensure_session(Some(trimmed)).await
 }
 
-/// 解析目标会话列表；若目标账号离线且未手动断开则自动重连。
+/// 解析目标会话列表（按 account_id 去重）；若目标账号离线且未手动断开则自动重连。
 pub async fn ensure_target_sessions(
     state: &Arc<ApiState>,
     account_ids: Option<&[String]>,
 ) -> Result<Vec<Arc<Session>>> {
     match account_ids {
         Some(ids) if !ids.is_empty() => {
+            let mut seen = HashSet::new();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(ensure_session_by_query(state, id).await?);
+                let s = ensure_session_by_query(state, id).await?;
+                if seen.insert(s.account_id.clone()) {
+                    out.push(s);
+                }
             }
             Ok(out)
         }
@@ -1480,7 +1532,7 @@ pub async fn resolve_friend_target(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("请提供 host_gid 或 friend_name 指定目标好友"))?;
 
-    // 若目标正好是当前在线的自有账号之一（如 "TWT"），直接拿到 GID
+    // 若目标正好是当前在线的自有账号之一（如 "账号A"），直接拿到 GID
     if let Ok(own) = resolve_session_by_query(state, query) {
         if own.gid > 0 {
             let label = if !own.nickname.is_empty() {
@@ -1588,18 +1640,18 @@ async fn put_pests_fast(
             .write_throttle
             .run(|| farm::put_insects(client, target_gid, capped))
             .await
-            .map(|r| (r.land.len().max(capped.len()), r.operation_limits))
+            .map(|r| (capped.len(), r.operation_limits))
     } else {
         session
             .write_throttle
             .run(|| farm::put_weeds(client, target_gid, capped))
             .await
-            .map(|r| (r.land.len().max(capped.len()), r.operation_limits))
+            .map(|r| (capped.len(), r.operation_limits))
     };
 
     match batch_res {
         Ok((count, limits)) => {
-            out.placed = count.min(capped.len());
+            out.placed = count;
             if let Some(rem) = extract_remaining_put_quota(&limits) {
                 out.remaining_quota = Some(rem);
                 if rem == 0 {
@@ -1608,9 +1660,14 @@ async fn put_pests_fast(
             }
             return out;
         }
-        Err(error) if is_daily_limit_error(&error) && capped.len() == 1 => {
-            out.limit_reached = true;
-            out.remaining_quota = Some(0);
+        Err(error) if capped.len() == 1 => {
+            if is_daily_limit_error(&error) {
+                out.limit_reached = true;
+                out.remaining_quota = Some(0);
+            } else if !is_put_already_full_error(&error) {
+                out.errors
+                    .push(format!("{label}(地块{})失败: {error:#}", capped[0]));
+            }
             return out;
         }
         Err(error) => {
@@ -1771,6 +1828,12 @@ async fn run_friend_pest_loop(state: &Arc<ApiState>, req: FriendBatchRequest) ->
     )
     .await?;
 
+    if put_session.gid == clean_session.gid {
+        bail!(
+            "put_account 与 clean_account 不能为同一账号（{}）",
+            put_session.nickname
+        );
+    }
     if put_session.gid == target_gid {
         bail!("put_account（{}）不能与目标好友相同", put_session.nickname);
     }
@@ -1961,6 +2024,11 @@ async fn run_friend_pest_loop(state: &Arc<ApiState>, req: FriendBatchRequest) ->
     let mut final_remaining_bugs = 0usize;
     let mut final_remaining_weeds = 0usize;
     if let Ok(check) = farm::all_lands_for(&clean_session.client, target_gid).await {
+        let had_pests = check.lands.iter().any(|l| {
+            l.plant
+                .as_ref()
+                .is_some_and(|p| !p.insect_owners.is_empty() || !p.weed_owners.is_empty())
+        });
         let (fb, fw, _, f_errs) = clean_friend_pests_once(
             &clean_session,
             target_gid,
@@ -1972,17 +2040,20 @@ async fn run_friend_pest_loop(state: &Arc<ApiState>, req: FriendBatchRequest) ->
         .await;
         total_cleaned_bugs += fb;
         total_cleaned_weeds += fw;
+        let clean_failed = !f_errs.is_empty();
         errors.extend(f_errs);
-        if fb > 0 || fw > 0 {
-            if let Ok(recheck) = farm::all_lands_for(&clean_session.client, target_gid).await {
-                for land in &recheck.lands {
-                    if let Some(p) = &land.plant {
-                        if !p.insect_owners.is_empty() {
-                            final_remaining_bugs += 1;
-                        }
-                        if !p.weed_owners.is_empty() {
-                            final_remaining_weeds += 1;
-                        }
+        if had_pests || fb > 0 || fw > 0 || clean_failed {
+            let final_lands = match farm::all_lands_for(&clean_session.client, target_gid).await {
+                Ok(recheck) => recheck.lands,
+                Err(_) => check.lands,
+            };
+            for land in &final_lands {
+                if let Some(p) = &land.plant {
+                    if !p.insect_owners.is_empty() {
+                        final_remaining_bugs += 1;
+                    }
+                    if !p.weed_owners.is_empty() {
+                        final_remaining_weeds += 1;
                     }
                 }
             }
@@ -2096,12 +2167,15 @@ pub async fn run_friend_batch(
         let mut mature_lands = 0usize;
         let mut dead_lands = 0usize;
         let mut empty_lands = 0usize;
+        let occupied_slaves = occupied_slave_land_ids(&enter_reply.lands);
         for land in &enter_reply.lands {
             if !land.unlocked {
                 continue;
             }
             if land.plant.is_none() {
-                empty_lands += 1;
+                if !occupied_slaves.contains(&land.id) {
+                    empty_lands += 1;
+                }
             } else if is_dead(land) {
                 dead_lands += 1;
             } else if is_mature(land) {

@@ -115,7 +115,15 @@ async fn notify_loop(client: GameClient) {
     use qqfarm_proto::Message as _;
 
     let mut rx = client.gateway().subscribe();
-    while let Ok(event) = rx.recv().await {
+    loop {
+        let event = match rx.recv().await {
+            Ok(event) => event,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                debug!(target: "keepalive", "推送通知通道滞后，跳过 {skipped} 条旧事件");
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        };
         if event.message_type.contains("BasicNotify") {
             if let Ok(notify) = userpb::BasicNotify::decode(&event.body[..]) {
                 if let Some(basic) = notify.basic {
