@@ -72,3 +72,44 @@ message BuyGoodsReply {
 message GoodsUnlockNotify {
     repeated GoodsInfo goods_list = 1;
 }
+
+// ============ 轮换商店（7=仓鼠驿站 / 8=稀有种子商店） ============
+message RefreshShopInfoRequest {
+    int64 shop_id = 1;
+}
+
+message RefreshShopSlot {
+    int64 slot = 1;
+    int64 item_id = 2;
+    int64 remaining = 3;
+    int64 currency_id = 4;
+    int64 price = 5;
+    int64 item_count = 6;
+    int64 limit_count = 7;
+    string discount = 8;
+}
+
+message RefreshShopRotation {
+    int64 starts = 3;
+    int64 ends = 4;
+}
+
+message RefreshShopInfoReply {
+    int64 status = 1;
+    repeated RefreshShopSlot slots = 2;
+    RefreshShopRotation rotation = 4;
+}
+
+message RefreshShopBuyRequest {
+    int64 shop_id = 1;
+    int64 source = 2;
+    optional int64 slot = 3;
+    int64 quantity = 4;
+}
+
+message RefreshShopBuyReply {
+    RefreshShopSlot slot = 1;
+    corepb.Item received = 2;
+    corepb.Item paid = 3;
+    RefreshShopRotation rotation = 4;
+}

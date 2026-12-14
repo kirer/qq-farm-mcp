@@ -2,7 +2,7 @@
 //!
 //! 与 [`crate::routine`] 协同工作，全部复用账号按需自动重连、单账号写节流和跨账号并发。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use tokio::task::JoinSet;
 use tracing::warn;
 
-use qqfarm_api::{farm, ranch, shop, social};
-use qqfarm_proto::gamepb::{plantpb, ranchpb, shoppb};
+use qqfarm_api::{farm, misc, ranch, shop, social};
+use qqfarm_proto::corepb;
+use qqfarm_proto::gamepb::{mysteryshoppb, plantpb, ranchpb, shoppb};
 
 use crate::api::ApiState;
 use crate::catalog::{self, AnimalEntry};
@@ -1688,6 +1689,588 @@ pub async fn run_friend_steal(
     }))
 }
 
+// ==================== 5. 农场神秘商人自动检查与购买 ====================
+
+/// 神秘商人允许使用的货币策略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MysteryCurrencyPolicy {
+    All,
+    Allowed(BTreeSet<i32>),
+}
+
+impl MysteryCurrencyPolicy {
+    pub fn parse(raw: &[String]) -> Result<Self> {
+        if raw.is_empty() {
+            let mut set = BTreeSet::new();
+            set.insert(1001);
+            return Ok(Self::Allowed(set));
+        }
+        let mut allowed = BTreeSet::new();
+        for token in raw {
+            let norm = token.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            match norm.as_str() {
+                "all" | "*" | "any" | "全部" => return Ok(Self::All),
+                "gold" | "金币" | "1001" => {
+                    allowed.insert(1001);
+                }
+                "coupon" | "点券" | "1002" => {
+                    allowed.insert(1002);
+                }
+                "diamond" | "钻石" | "1004" => {
+                    allowed.insert(1004);
+                }
+                "gold_bean" | "goldbean" | "bean" | "金豆豆" | "1005" => {
+                    allowed.insert(1005);
+                }
+                other => {
+                    let parsed = other.parse::<i32>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "未知神秘商人货币「{token}」，可选 all/gold/coupon/gold_bean/diamond 或数字 ID"
+                        )
+                    })?;
+                    if parsed <= 0 {
+                        bail!("无效货币 ID：{parsed}");
+                    }
+                    allowed.insert(parsed);
+                }
+            }
+        }
+        if allowed.is_empty() {
+            allowed.insert(1001);
+        }
+        Ok(Self::Allowed(allowed))
+    }
+
+    pub fn allows(&self, currency_id: i32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Allowed(set) => set.contains(&currency_id),
+        }
+    }
+}
+
+fn currency_display_name(currency_id: i64) -> String {
+    match currency_id {
+        1001 => "金币".to_string(),
+        1002 => "点券".to_string(),
+        1004 => "钻石".to_string(),
+        1005 => "金豆豆".to_string(),
+        1007 => "金券".to_string(),
+        1008 => "松果".to_string(),
+        other => catalog::item_name(other)
+            .map(String::from)
+            .unwrap_or_else(|| format!("货币{other}")),
+    }
+}
+
+/// 检查农场神秘商人并在符合货币/价格策略时自动购买。
+pub async fn run_mystery_shop_buy(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    allow_currencies: &[String],
+    max_price: i64,
+    dry_run: bool,
+) -> Result<Value> {
+    let started = Instant::now();
+    let policy = MysteryCurrencyPolicy::parse(allow_currencies)?;
+    if max_price < 0 {
+        bail!("max_price 不能为负数");
+    }
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+
+    let mut set = JoinSet::new();
+    for (idx, session) in sessions.into_iter().enumerate() {
+        let policy = policy.clone();
+        set.spawn(async move {
+            (
+                idx,
+                mystery_shop_buy_one(&session, &policy, max_price, dry_run).await,
+            )
+        });
+    }
+
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(pair) => indexed.push(pair),
+            Err(err) => warn!(target: "actions", "mystery_shop_buy 任务异常: {err}"),
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let results: Vec<Value> = indexed.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": results,
+    }))
+}
+
+async fn mystery_shop_buy_one(
+    session: &Session,
+    policy: &MysteryCurrencyPolicy,
+    max_price: i64,
+    dry_run: bool,
+) -> Value {
+    let client = &session.client;
+    let now = now_secs();
+    let reply = match misc::mystery_shop_npc(client).await {
+        Ok(r) => r,
+        Err(err) => {
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "active": false,
+                "bought": 0,
+                "errors": [format!("查询神秘商人失败: {err:#}")],
+            });
+        }
+    };
+
+    let end_time = if reply.end_time > 0 {
+        normalize_sec(reply.end_time)
+    } else {
+        0
+    };
+    let Some(npc) = reply.npc.as_ref() else {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": false,
+            "bought": 0,
+            "errors": [],
+        });
+    };
+
+    let active = reply.active
+        && !npc.purchased
+        && npc.npc_id > 0
+        && (end_time == 0 || end_time > now);
+    if !active {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": false,
+            "purchased": npc.purchased,
+            "bought": 0,
+            "errors": [],
+        });
+    }
+
+    let item_id = i64::from(npc.item_id);
+    let item_name = catalog::item_name(item_id)
+        .map(String::from)
+        .unwrap_or_else(|| format!("物品{item_id}"));
+    let currency_name = currency_display_name(i64::from(npc.currency_id));
+    let offer = json!({
+        "npc_id": npc.npc_id,
+        "item_id": npc.item_id,
+        "item_name": item_name,
+        "item_count": npc.item_count,
+        "currency_id": npc.currency_id,
+        "currency_name": currency_name,
+        "price": npc.price,
+        "original_price": npc.original_price,
+        "discount": npc.discount,
+        "end_time": end_time,
+    });
+
+    if !policy.allows(npc.currency_id) {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": true,
+            "bought": 0,
+            "skipped_reason": format!("未允许使用{currency_name}(id={})", npc.currency_id),
+            "offer": offer,
+            "errors": [],
+        });
+    }
+    if max_price > 0 && npc.price > max_price {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": true,
+            "bought": 0,
+            "skipped_reason": format!("价格 {} 超过上限 {max_price}", npc.price),
+            "offer": offer,
+            "errors": [],
+        });
+    }
+
+    if dry_run {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": true,
+            "bought": 0,
+            "would_buy": 1,
+            "offer": offer,
+            "errors": [],
+        });
+    }
+
+    let req = mysteryshoppb::BuyRequest { npc_id: npc.npc_id };
+    match session
+        .write_throttle
+        .run(|| misc::mystery_shop_buy(client, req))
+        .await
+    {
+        Ok(buy_reply) => {
+            let reward = buy_reply.reward.map(|r| {
+                let rid = i64::from(r.item_id);
+                json!({
+                    "item_id": r.item_id,
+                    "item_name": catalog::item_name(rid).unwrap_or("未知物品"),
+                    "count": r.count,
+                })
+            });
+            json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "active": true,
+                "bought": 1,
+                "offer": offer,
+                "reward": reward,
+                "errors": [],
+            })
+        }
+        Err(err) => json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "active": true,
+            "bought": 0,
+            "offer": offer,
+            "errors": [format!("购买神秘商人「{item_name}」失败: {err:#}")],
+        }),
+    }
+}
+
+// ==================== 6. 出售背包农牧收获 ====================
+
+const SELL_BATCH_SIZE: usize = 15;
+
+/// 出售背包农牧收获的参数配置。
+///
+/// 默认严格仅出售「农场普通作物果实」与「牧场普通产物」，
+/// 排除锁定物品、黄金果实、巨大化牧场产物、便便与动物幼崽。
+#[derive(Debug, Clone, Copy)]
+pub struct SellHarvestOptions {
+    pub farm: bool,
+    pub ranch: bool,
+    pub include_golden_fruits: bool,
+    pub include_giant_ranch: bool,
+    pub include_poop: bool,
+    pub dry_run: bool,
+}
+
+/// 从农场背包筛选符合策略的可售果实（跳过锁定、过期与非目标物品）。
+fn select_farm_sell_items(
+    bag_items: &[corepb::Item],
+    include_golden_fruits: bool,
+    now: i64,
+) -> Vec<corepb::Item> {
+    bag_items
+        .iter()
+        .filter(|it| {
+            if !is_bag_item_usable(it.count, it.is_locked, it.expire_time, now) {
+                return false;
+            }
+            catalog::is_ordinary_fruit(it.id)
+                || (include_golden_fruits && catalog::is_golden_fruit(it.id))
+        })
+        .map(|it| corepb::Item {
+            id: it.id,
+            count: it.count,
+            uid: it.uid,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// 从牧场实体背包筛选符合策略的可售产物（双重校验：字典归类 + 服务端无条件可售）。
+fn select_ranch_sell_items(
+    physical_items: &[ranchpb::Item],
+    include_giant_ranch: bool,
+    include_poop: bool,
+    now: i64,
+) -> Vec<corepb::Item> {
+    physical_items
+        .iter()
+        .filter(|it| {
+            if it.is_locked || it.count <= 0 || it.uid <= 0 {
+                return false;
+            }
+            if it.expire_time > 0 && normalize_sec(it.expire_time) <= now {
+                return false;
+            }
+            let Some(show) = it.show.as_ref() else {
+                return false;
+            };
+            if !show.sell_cond.is_empty() || !show.cond_sells.is_empty() || show.sells.is_empty() {
+                return false;
+            }
+            if !show.sells.iter().all(|s| s.id > 0 && s.count > 0) {
+                return false;
+            }
+            catalog::is_ordinary_ranch_product(it.id)
+                || (include_giant_ranch && catalog::is_giant_ranch_product(it.id))
+                || (include_poop && it.id == 7002)
+        })
+        .map(|it| corepb::Item {
+            id: it.id,
+            count: it.count,
+            uid: it.uid,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// 将待售物品拆分批次：每批不超过 `max_batch`，且同批不出现重复 `item.id`（避免服务端回执省略 uid 时歧义）。
+fn split_sell_batches(items: &[corepb::Item], max_batch: usize) -> Vec<Vec<corepb::Item>> {
+    let limit = max_batch.max(1);
+    let mut batches = Vec::new();
+    let mut cur = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for it in items {
+        if (cur.len() >= limit || seen_ids.contains(&it.id)) && !cur.is_empty() {
+            batches.push(cur);
+            cur = Vec::new();
+            seen_ids.clear();
+        }
+        seen_ids.insert(it.id);
+        cur.push(it.clone());
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
+}
+
+fn summarize_sell_items(items: &[corepb::Item]) -> Vec<Value> {
+    let mut by_id: HashMap<i64, i64> = HashMap::new();
+    for it in items {
+        *by_id.entry(it.id).or_default() += it.count;
+    }
+    let mut pairs: Vec<(i64, i64)> = by_id.into_iter().collect();
+    pairs.sort_by_key(|(id, _)| *id);
+    pairs
+        .into_iter()
+        .map(|(id, count)| {
+            json!({
+                "id": id,
+                "name": catalog::item_name(id).unwrap_or("未知物品"),
+                "count": count,
+            })
+        })
+        .collect()
+}
+
+fn format_gains(gains: &HashMap<i64, i64>) -> Vec<Value> {
+    let mut pairs: Vec<(i64, i64)> = gains.iter().map(|(&k, &v)| (k, v)).collect();
+    pairs.sort_by_key(|(id, _)| *id);
+    pairs
+        .into_iter()
+        .map(|(id, count)| {
+            json!({
+                "currency_id": id,
+                "currency_name": currency_display_name(id),
+                "count": count,
+            })
+        })
+        .collect()
+}
+
+/// 批量出售背包中的农场果实和/或牧场产物。
+pub async fn run_sell_harvest(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    opts: SellHarvestOptions,
+) -> Result<Value> {
+    let started = Instant::now();
+    if !opts.farm && !opts.ranch {
+        bail!("sell_harvest 的 farm 和 ranch 不能同时为 false");
+    }
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+
+    let mut set = JoinSet::new();
+    for (idx, session) in sessions.into_iter().enumerate() {
+        set.spawn(async move { (idx, sell_harvest_one(&session, opts).await) });
+    }
+
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(pair) => indexed.push(pair),
+            Err(err) => warn!(target: "actions", "sell_harvest 任务异常: {err}"),
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let results: Vec<Value> = indexed.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": opts.dry_run,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": results,
+    }))
+}
+
+async fn execute_sell_batches(
+    session: &Session,
+    scene_label: &str,
+    items: &[corepb::Item],
+    dry_run: bool,
+    gains: &mut HashMap<i64, i64>,
+    errors: &mut Vec<String>,
+) -> (usize, i64) {
+    if items.is_empty() {
+        return (0, 0);
+    }
+    let total_count: i64 = items.iter().map(|it| it.count).sum();
+    if dry_run {
+        let kinds = items.iter().map(|it| it.id).collect::<HashSet<_>>().len();
+        return (kinds, total_count);
+    }
+
+    let client = &session.client;
+    let batches = split_sell_batches(items, SELL_BATCH_SIZE);
+    let mut sold_ids = HashSet::new();
+    let mut sold_count = 0i64;
+    for batch in batches {
+        match session
+            .write_throttle
+            .run(|| farm::sell(client, batch.clone()))
+            .await
+        {
+            Ok(reply) => {
+                for it in &batch {
+                    sold_ids.insert(it.id);
+                    sold_count += it.count;
+                }
+                for g in reply.get_items {
+                    if g.id > 0 && g.count > 0 {
+                        *gains.entry(g.id).or_default() += g.count;
+                    }
+                }
+            }
+            Err(err) => {
+                let sample: Vec<String> = batch
+                    .iter()
+                    .take(4)
+                    .map(|it| {
+                        format!(
+                            "{}x{}",
+                            catalog::item_name(it.id).unwrap_or("物品"),
+                            it.count
+                        )
+                    })
+                    .collect();
+                errors.push(format!(
+                    "出售{scene_label}收获失败({}): {err:#}",
+                    sample.join("、")
+                ));
+            }
+        }
+    }
+    (sold_ids.len(), sold_count)
+}
+
+async fn sell_harvest_one(session: &Session, opts: SellHarvestOptions) -> Value {
+    let client = &session.client;
+    let now = now_secs();
+    let mut errors = Vec::new();
+    let mut gains: HashMap<i64, i64> = HashMap::new();
+
+    let mut farm_items = Vec::new();
+    let mut farm_sold_kinds = 0usize;
+    let mut farm_sold_count = 0i64;
+    if opts.farm {
+        match farm::bag(client).await {
+            Ok(bag) => {
+                let raw = bag.item_bag.map(|b| b.items).unwrap_or_default();
+                farm_items = select_farm_sell_items(&raw, opts.include_golden_fruits, now);
+                let (k, c) = execute_sell_batches(
+                    session,
+                    "农场",
+                    &farm_items,
+                    opts.dry_run,
+                    &mut gains,
+                    &mut errors,
+                )
+                .await;
+                farm_sold_kinds = k;
+                farm_sold_count = c;
+            }
+            Err(err) => errors.push(format!("查询农场背包失败: {err:#}")),
+        }
+    }
+
+    let mut ranch_items = Vec::new();
+    let mut ranch_sold_kinds = 0usize;
+    let mut ranch_sold_count = 0i64;
+    if opts.ranch {
+        match farm::get_ranch_bag(client).await {
+            Ok(bag) => {
+                ranch_items = select_ranch_sell_items(
+                    &bag.physical_items,
+                    opts.include_giant_ranch,
+                    opts.include_poop,
+                    now,
+                );
+                let (k, c) = execute_sell_batches(
+                    session,
+                    "牧场",
+                    &ranch_items,
+                    opts.dry_run,
+                    &mut gains,
+                    &mut errors,
+                )
+                .await;
+                ranch_sold_kinds = k;
+                ranch_sold_count = c;
+            }
+            Err(err) => errors.push(format!("查询牧场背包失败: {err:#}")),
+        }
+    }
+
+    let total_kinds = farm_sold_kinds + ranch_sold_kinds;
+    let total_count = farm_sold_count + ranch_sold_count;
+    let gold_gain = gains.get(&1001).copied().unwrap_or(0);
+    let ticket_gain = gains.get(&1007).copied().unwrap_or(0);
+    let bean_gain = gains.get(&1005).copied().unwrap_or(0);
+    let pinecone_gain = gains.get(&1008).copied().unwrap_or(0);
+
+    let (sold_kinds_key, sold_count_key) = if opts.dry_run {
+        ("would_sell_kinds", "would_sell_count")
+    } else {
+        ("sold_kinds", "sold_count")
+    };
+
+    json!({
+        "account_id": session.account_id,
+        "nickname": session.nickname,
+        sold_kinds_key: total_kinds,
+        sold_count_key: total_count,
+        "farm_kinds": farm_sold_kinds,
+        "farm_count": farm_sold_count,
+        "farm_items": summarize_sell_items(&farm_items),
+        "ranch_kinds": ranch_sold_kinds,
+        "ranch_count": ranch_sold_count,
+        "ranch_items": summarize_sell_items(&ranch_items),
+        "gold_gain": gold_gain,
+        "ticket_gain": ticket_gain,
+        "bean_gain": bean_gain,
+        "pinecone_gain": pinecone_gain,
+        "gains": format_gains(&gains),
+        "errors": errors,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1870,5 +2453,103 @@ mod tests {
         assert!(!occupied.contains(&5));
         assert!(!occupied.contains(&8));
         assert!(!occupied.contains(&9));
+    }
+
+    #[test]
+    fn parses_mystery_currency_policy_variants() {
+        let default_p = MysteryCurrencyPolicy::parse(&[]).unwrap();
+        assert!(default_p.allows(1001));
+        assert!(!default_p.allows(1002));
+
+        let all_p = MysteryCurrencyPolicy::parse(&["all".to_string()]).unwrap();
+        assert!(all_p.allows(1001));
+        assert!(all_p.allows(1002));
+        assert!(all_p.allows(1005));
+
+        let custom_p =
+            MysteryCurrencyPolicy::parse(&["gold".to_string(), "点券".to_string(), "1005".to_string()])
+                .unwrap();
+        assert!(custom_p.allows(1001));
+        assert!(custom_p.allows(1002));
+        assert!(custom_p.allows(1005));
+        assert!(!custom_p.allows(1004));
+
+        assert!(MysteryCurrencyPolicy::parse(&["unknown_coin".to_string()]).is_err());
+    }
+
+    #[test]
+    fn splits_sell_batches_respecting_limit_and_unique_ids() {
+        let items = vec![
+            corepb::Item { id: 40001, count: 10, uid: 1, ..Default::default() },
+            corepb::Item { id: 40001, count: 5, uid: 2, ..Default::default() },
+            corepb::Item { id: 40307, count: 20, uid: 3, ..Default::default() },
+            corepb::Item { id: 40002, count: 8, uid: 4, ..Default::default() },
+        ];
+        let batches = split_sell_batches(&items, 2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].uid, 1);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[1][0].uid, 2);
+        assert_eq!(batches[1][1].uid, 3);
+        assert_eq!(batches[2].len(), 1);
+        assert_eq!(batches[2][0].uid, 4);
+    }
+
+    #[test]
+    fn filters_sellable_farm_and_ranch_items_safely() {
+        let now = 1_800_000_000;
+        let farm_bag = vec![
+            // 普通草莓果实 -> 应选
+            corepb::Item { id: 40001, count: 12, uid: 101, ..Default::default() },
+            // 已锁定的普通红薯果实 -> 排除
+            corepb::Item { id: 40307, count: 8, uid: 102, is_locked: true, ..Default::default() },
+            // 黄金果实 -> 默认排除，开启 include_golden_fruits 后才选
+            corepb::Item { id: 1046024, count: 3, uid: 103, ..Default::default() },
+            // 种子 -> 排除
+            corepb::Item { id: 20001, count: 50, uid: 104, ..Default::default() },
+            // 牧草 -> 排除
+            corepb::Item { id: 7001, count: 100, uid: 105, ..Default::default() },
+        ];
+        let ordinary_farm = select_farm_sell_items(&farm_bag, false, now);
+        assert_eq!(ordinary_farm.len(), 1);
+        assert_eq!(ordinary_farm[0].id, 40001);
+        assert_eq!(ordinary_farm[0].uid, 101);
+
+        let with_golden = select_farm_sell_items(&farm_bag, true, now);
+        assert_eq!(with_golden.len(), 2);
+
+        let sellable_show = |cid: i64, cnt: i64| {
+            Some(ranchpb::ItemShow {
+                sell_cond: vec![],
+                sells: vec![ranchpb::ItemEntry { id: cid, count: cnt }],
+                cond_sells: vec![],
+            })
+        };
+        let ranch_bag = vec![
+            // 普通鸡蛋 -> 应选
+            ranchpb::Item { id: 1060001, count: 20, uid: 201, show: sellable_show(1007, 1), ..Default::default() },
+            // 普通成熟鸡 -> 应选
+            ranchpb::Item { id: 2060001, count: 2, uid: 202, show: sellable_show(1007, 3), ..Default::default() },
+            // 已锁定普通鸭蛋 -> 排除
+            ranchpb::Item { id: 1060002, count: 5, uid: 203, is_locked: true, show: sellable_show(1007, 54), ..Default::default() },
+            // 动物幼崽（豪猪，也有 sells） -> 严格排除
+            ranchpb::Item { id: 60013, count: 1, uid: 204, show: sellable_show(1007, 7608), ..Default::default() },
+            // 巨大化动物幼崽 -> 严格排除
+            ranchpb::Item { id: 65009, count: 1, uid: 205, show: sellable_show(1007, 5280), ..Default::default() },
+            // 巨大鸡蛋（换松果） -> 默认排除
+            ranchpb::Item { id: 1065001, count: 4, uid: 206, show: sellable_show(1008, 3), ..Default::default() },
+            // 便便（留给仓鼠驿站） -> 默认排除
+            ranchpb::Item { id: 7002, count: 676, uid: 207, show: sellable_show(1007, 100), ..Default::default() },
+        ];
+        let ordinary_ranch = select_ranch_sell_items(&ranch_bag, false, false, now);
+        assert_eq!(ordinary_ranch.len(), 2);
+        assert_eq!(ordinary_ranch[0].id, 1060001);
+        assert_eq!(ordinary_ranch[1].id, 2060001);
+
+        let with_giant = select_ranch_sell_items(&ranch_bag, true, false, now);
+        assert_eq!(with_giant.len(), 3);
+        let with_poop = select_ranch_sell_items(&ranch_bag, false, true, now);
+        assert_eq!(with_poop.len(), 3);
     }
 }

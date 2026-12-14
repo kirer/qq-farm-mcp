@@ -532,7 +532,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_upsert",
-            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / rpc_call / delay。",
+            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600,jitter_seconds?:120}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / mystery_shop_buy / sell_harvest / rpc_call / delay。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -543,7 +543,7 @@ fn tool_definitions() -> Vec<Value> {
                     "accounts": { "type": "array", "items": { "type": "string" }, "description": "默认执行账号列表（支持 ID/昵称/GID，留空表示全部在线账号）" },
                     "per_account": { "type": "boolean", "description": "true 时按账号逐一独立求值条件并执行全套 steps；默认 false" },
                     "stagger_seconds": { "type": "integer", "description": "仅 per_account=true 时生效：多账号之间的错峰等待秒数（0~300，dry_run 时跳过）" },
-                    "trigger": { "type": "object", "description": "触发器：{type:'interval',seconds} / {type:'daily',time:'HH:MM',days?} / {type:'cron',expr} / {type:'once',at:'YYYY-MM-DD HH:MM'}" },
+                    "trigger": { "type": "object", "description": "触发器：{type:'interval',seconds,jitter_seconds?} / {type:'daily',time:'HH:MM',days?} / {type:'cron',expr} / {type:'once',at:'YYYY-MM-DD HH:MM'}" },
                     "steps": { "type": "array", "items": { "type": "object" }, "description": "步骤数组，每步含 action 及对应参数，可选 name / accounts / when" },
                     "on_error": { "type": "string", "enum": ["continue", "stop"], "description": "单步报错策略，默认 continue" }
                 },
@@ -563,7 +563,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_run",
-            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。",
+            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / mystery_shop_buy / sell_harvest / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -19,7 +19,9 @@ use tracing::{info, warn};
 
 use qqfarm_api::{farm, social};
 
-use crate::actions::{self, FarmPlantStrategy, RanchStockStrategy};
+use crate::actions::{
+    self, FarmPlantStrategy, MysteryCurrencyPolicy, RanchStockStrategy, SellHarvestOptions,
+};
 use crate::api::ApiState;
 use crate::catalog;
 use crate::routine::{
@@ -36,6 +38,7 @@ const MAX_WORKFLOWS: usize = 64;
 const MAX_STEPS_PER_WORKFLOW: usize = 32;
 const MIN_INTERVAL_SECS: u64 = 60;
 const MAX_INTERVAL_SECS: u64 = 365 * 86_400;
+const MAX_JITTER_SECS: u64 = 600;
 const MAX_DELAY_SECS: u64 = 300;
 const MAX_STAGGER_SECS: u64 = 300;
 const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
@@ -324,12 +327,30 @@ fn parse_cron_field(field: &str, min: usize, max: usize, is_dow: bool) -> Result
 
 // ==================== 工作流数据结构 ====================
 
+/// 基于基准时间戳生成 `[-jitter, +jitter]` 范围内的确定性伪随机偏移（秒）。
+/// 保证同一周期内 `next_run_after` 幂等稳定，同时每轮完成后自动切换新偏移以避免固定周期指纹。
+fn deterministic_jitter_offset(seed: i64, jitter_seconds: u64) -> i64 {
+    if jitter_seconds == 0 {
+        return 0;
+    }
+    let mut z = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let span = jitter_seconds.saturating_mul(2).saturating_add(1);
+    (z % span) as i64 - jitter_seconds as i64
+}
+
 /// 触发器定义（所有时间均为北京时间 `Asia/Shanghai`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowTrigger {
-    /// 固定间隔（秒，最小 60，最大 365 天）。
-    Interval { seconds: u64 },
+    /// 固定间隔（秒，最小 60，最大 365 天；可选 `jitter_seconds` 在 ±N 秒内随机打散）。
+    Interval {
+        seconds: u64,
+        #[serde(default)]
+        jitter_seconds: u64,
+    },
     /// 每日定点（北京时间 `HH:MM`；可选 `days` 限定星期 1=周一..7=周日，留空为每天）。
     Daily {
         time: String,
@@ -345,10 +366,19 @@ pub enum WorkflowTrigger {
 impl WorkflowTrigger {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Interval { seconds } => {
+            Self::Interval {
+                seconds,
+                jitter_seconds,
+            } => {
                 if *seconds < MIN_INTERVAL_SECS || *seconds > MAX_INTERVAL_SECS {
                     bail!(
                         "interval.seconds 需在 {MIN_INTERVAL_SECS}~{MAX_INTERVAL_SECS} 秒之间（当前 {seconds}）"
+                    );
+                }
+                let max_allowed_jitter = (*seconds / 2).min(MAX_JITTER_SECS);
+                if *jitter_seconds > max_allowed_jitter {
+                    bail!(
+                        "interval.jitter_seconds 不能超过 {max_allowed_jitter} 秒（需 ≤ min(seconds/2, {MAX_JITTER_SECS})，当前 {jitter_seconds}）"
                     );
                 }
                 Ok(())
@@ -385,10 +415,15 @@ impl WorkflowTrigger {
         schedule_anchor: Option<i64>,
     ) -> Option<i64> {
         match self {
-            Self::Interval { seconds } => {
+            Self::Interval {
+                seconds,
+                jitter_seconds,
+            } => {
                 let sec = (*seconds).clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS) as i64;
+                let jitter = (*jitter_seconds).min((*seconds / 2).min(MAX_JITTER_SECS));
                 let base = last_run_at.or(schedule_anchor).unwrap_or(now);
-                Some(base.saturating_add(sec))
+                let delta = sec.saturating_add(deterministic_jitter_offset(base, jitter));
+                Some(base.saturating_add(delta.max(MIN_INTERVAL_SECS as i64 / 2)))
             }
             Self::Daily { time, days } => {
                 let (h, m) = parse_hhmm(time).ok()?;
@@ -532,6 +567,9 @@ fn default_fertilizer() -> String {
 fn default_bucket_type() -> i32 {
     2
 }
+fn default_mystery_currencies() -> Vec<String> {
+    vec!["gold".to_string()]
+}
 fn default_stock_strategy() -> String {
     "most_expensive".to_string()
 }
@@ -656,7 +694,29 @@ pub enum StepAction {
         #[serde(default = "default_true")]
         ranch: bool,
     },
-    /// 万能底层接口逃生舱：可调用任意已注册的 100 个游戏 RPC。
+    /// 检查农场神秘商人并在营业且符合货币策略时自动购买。
+    MysteryShopBuy {
+        /// 允许使用的货币：默认 `["gold"]`，支持 `"all"` / `"gold"` / `"coupon"` / `"gold_bean"` / `"diamond"` 或数字 ID。
+        #[serde(default = "default_mystery_currencies")]
+        allow_currencies: Vec<String>,
+        /// 单次最高价格上限（0 表示不限）。
+        #[serde(default)]
+        max_price: i64,
+    },
+    /// 批量出售背包中的普通农场果实与普通牧场产物（默认不卖黄金果实、巨大化产物、便便与幼崽）。
+    SellHarvest {
+        #[serde(default = "default_true")]
+        farm: bool,
+        #[serde(default = "default_true")]
+        ranch: bool,
+        #[serde(default)]
+        include_golden_fruits: bool,
+        #[serde(default)]
+        include_giant_ranch: bool,
+        #[serde(default)]
+        include_poop: bool,
+    },
+    /// 万能底层接口逃生舱：可调用任意已注册的底层游戏 RPC。
     RpcCall {
         category: String,
         method: String,
@@ -680,6 +740,8 @@ impl StepAction {
             Self::DailyRoutine { .. } => "daily_routine",
             Self::FriendBatch { .. } => "friend_batch",
             Self::FriendSteal { .. } => "friend_steal",
+            Self::MysteryShopBuy { .. } => "mystery_shop_buy",
+            Self::SellHarvest { .. } => "sell_harvest",
             Self::RpcCall { .. } => "rpc_call",
             Self::Delay { .. } => "delay",
         }
@@ -772,6 +834,20 @@ impl StepAction {
                         .is_none_or(str::is_empty)
                 {
                     bail!("friend_steal 需要提供 host_gid 或 friend_name");
+                }
+            }
+            Self::MysteryShopBuy {
+                allow_currencies,
+                max_price,
+            } => {
+                MysteryCurrencyPolicy::parse(allow_currencies)?;
+                if *max_price < 0 {
+                    bail!("mystery_shop_buy.max_price 不能为负数");
+                }
+            }
+            Self::SellHarvest { farm, ranch, .. } => {
+                if !farm && !ranch {
+                    bail!("sell_harvest 的 farm 和 ranch 不能同时为 false");
                 }
             }
             Self::RpcCall {
@@ -987,7 +1063,10 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
             accounts: Vec::new(),
             per_account: true,
             stagger_seconds: 20,
-            trigger: WorkflowTrigger::Interval { seconds: 600 },
+            trigger: WorkflowTrigger::Interval {
+                seconds: 600,
+                jitter_seconds: 0,
+            },
             steps: vec![
                 WorkflowStep {
                     name: Some("农场务农与收菜".to_string()),
@@ -1028,7 +1107,10 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
             accounts: Vec::new(),
             per_account: true,
             stagger_seconds: 20,
-            trigger: WorkflowTrigger::Interval { seconds: 1800 },
+            trigger: WorkflowTrigger::Interval {
+                seconds: 1800,
+                jitter_seconds: 0,
+            },
             steps: vec![WorkflowStep {
                 name: Some("领每日任务与全量福利".to_string()),
                 accounts: Vec::new(),
@@ -1064,7 +1146,10 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
             accounts: Vec::new(),
             per_account: true,
             stagger_seconds: 5,
-            trigger: WorkflowTrigger::Interval { seconds: 600 },
+            trigger: WorkflowTrigger::Interval {
+                seconds: 600,
+                jitter_seconds: 0,
+            },
             steps: vec![
                 WorkflowStep {
                     name: Some("农场临近成熟普通化肥催熟抢收".to_string()),
@@ -1483,7 +1568,10 @@ impl WorkflowEngine {
             accounts,
             per_account,
             stagger_seconds,
-            trigger: WorkflowTrigger::Interval { seconds: 60 },
+            trigger: WorkflowTrigger::Interval {
+                seconds: 60,
+                jitter_seconds: 0,
+            },
             steps,
             on_error,
             created_at: 0,
@@ -2380,6 +2468,34 @@ async fn dispatch_step_action(
             )
             .await
         }
+        StepAction::MysteryShopBuy {
+            allow_currencies,
+            max_price,
+        } => {
+            actions::run_mystery_shop_buy(state, accounts, allow_currencies, *max_price, dry_run)
+                .await
+        }
+        StepAction::SellHarvest {
+            farm,
+            ranch,
+            include_golden_fruits,
+            include_giant_ranch,
+            include_poop,
+        } => {
+            actions::run_sell_harvest(
+                state,
+                accounts,
+                SellHarvestOptions {
+                    farm: *farm,
+                    ranch: *ranch,
+                    include_golden_fruits: *include_golden_fruits,
+                    include_giant_ranch: *include_giant_ranch,
+                    include_poop: *include_poop,
+                    dry_run,
+                },
+            )
+            .await
+        }
         StepAction::RpcCall {
             category,
             method,
@@ -2649,6 +2765,43 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
                 errs,
             )
         }
+        StepAction::MysteryShopBuy { .. } => {
+            let bought = sum_u64("bought");
+            let would_buy = sum_u64("would_buy");
+            let did = bought + would_buy > 0;
+            let summary = if bought > 0 {
+                format!("神秘商人：购买{bought}件")
+            } else if would_buy > 0 {
+                format!("神秘商人(预览)：可购{would_buy}件")
+            } else {
+                "神秘商人：暂无可购".to_string()
+            };
+            (did, summary, errs)
+        }
+        StepAction::SellHarvest { .. } => {
+            let sold = sum_u64("sold_count") + sum_u64("would_sell_count");
+            let kinds = sum_u64("sold_kinds") + sum_u64("would_sell_kinds");
+            let gold = sum_u64("gold_gain");
+            let ticket = sum_u64("ticket_gain");
+            let did = sold > 0;
+            let mut parts = Vec::new();
+            if gold > 0 {
+                parts.push(format!("{gold}金币"));
+            }
+            if ticket > 0 {
+                parts.push(format!("{ticket}金券"));
+            }
+            let gain_txt = if parts.is_empty() {
+                String::new()
+            } else {
+                format!("，获{}", parts.join("+"))
+            };
+            (
+                did,
+                format!("出售收获：{kinds}种共{sold}个{gain_txt}"),
+                errs,
+            )
+        }
         StepAction::Delay { seconds } => (false, format!("等待 {seconds}s"), errs),
         StepAction::RpcCall {
             category, method, ..
@@ -2729,10 +2882,32 @@ mod tests {
     #[test]
     fn interval_and_once_triggers_fire_reliably_from_anchor() {
         let created = parse_beijing_datetime("2026-12-13 10:00").unwrap();
-        let iv = WorkflowTrigger::Interval { seconds: 600 };
+        let iv = WorkflowTrigger::Interval {
+            seconds: 600,
+            jitter_seconds: 0,
+        };
         // 创建时未到期，10 分钟后基于 schedule_anchor 自动到期
         assert_eq!(iv.next_run_after(created, None, Some(created)), Some(created + 600));
         assert!(iv.next_run_after(created + 605, None, Some(created)).unwrap() <= created + 605);
+
+        // 带抖动的 interval：触发点稳定且落在 [seconds - jitter, seconds + jitter] 内
+        let iv_jitter = WorkflowTrigger::Interval {
+            seconds: 600,
+            jitter_seconds: 120,
+        };
+        assert!(iv_jitter.validate().is_ok());
+        let next_j1 = iv_jitter.next_run_after(created, None, Some(created)).unwrap();
+        let next_j2 = iv_jitter.next_run_after(created + 5, None, Some(created)).unwrap();
+        assert_eq!(next_j1, next_j2);
+        assert!((created + 480..=created + 720).contains(&next_j1));
+        assert!(
+            WorkflowTrigger::Interval {
+                seconds: 600,
+                jitter_seconds: 301
+            }
+            .validate()
+            .is_err()
+        );
 
         // Once 在目标时间之前手动跑过一次，不应阻止目标时间点的定时触发
         let once = WorkflowTrigger::Once {
@@ -2744,7 +2919,14 @@ mod tests {
 
         // Cron 校验：支持 5/15 步长与 0-5 跨周日范围，拒绝超大步长与越界 interval
         assert!(CronSchedule::parse("5/15 * * * 0-5").is_ok());
-        assert!(WorkflowTrigger::Interval { seconds: u64::MAX }.validate().is_err());
+        assert!(
+            WorkflowTrigger::Interval {
+                seconds: u64::MAX,
+                jitter_seconds: 0
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -2878,5 +3060,44 @@ mod tests {
 
         reloaded.delete("nightly-pest-loop").unwrap();
         assert!(reloaded.get("nightly-pest-loop").is_none());
+    }
+
+    #[test]
+    fn mystery_shop_and_sell_harvest_step_serde_and_summary() {
+        let m: WorkflowStep = serde_json::from_value(json!({
+            "name": "检查神秘商人",
+            "action": "mystery_shop_buy",
+            "allow_currencies": ["all"]
+        }))
+        .unwrap();
+        assert!(m.action.validate().is_ok());
+        assert_eq!(m.action.label(), "mystery_shop_buy");
+        let (did_noop, _, _) = summarize_step_result(
+            &m.action,
+            &json!({ "accounts": [{ "nickname": "A", "active": false, "bought": 0 }] }),
+        );
+        assert!(!did_noop);
+        let (did_buy, msg_buy, _) = summarize_step_result(
+            &m.action,
+            &json!({ "accounts": [{ "nickname": "A", "active": true, "bought": 1 }] }),
+        );
+        assert!(did_buy);
+        assert!(msg_buy.contains("购买1件"));
+
+        let s: WorkflowStep = serde_json::from_value(json!({
+            "name": "出售普通农牧收获",
+            "action": "sell_harvest"
+        }))
+        .unwrap();
+        assert!(s.action.validate().is_ok());
+        assert_eq!(s.action.label(), "sell_harvest");
+        let (did_sell, msg_sell, _) = summarize_step_result(
+            &s.action,
+            &json!({ "accounts": [{ "nickname": "A", "sold_kinds": 2, "sold_count": 30, "gold_gain": 5000, "ticket_gain": 120 }] }),
+        );
+        assert!(did_sell);
+        assert!(msg_sell.contains("2种共30个"));
+        assert!(msg_sell.contains("5000金币"));
+        assert!(msg_sell.contains("120金券"));
     }
 }

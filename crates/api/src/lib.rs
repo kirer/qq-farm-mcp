@@ -416,6 +416,22 @@ pub fn catalog() -> &'static [Endpoint] {
             writes: true,
         },
         Endpoint {
+            service: svc::SHOP,
+            method: "RefreshShopInfo",
+            category: "shop",
+            summary: "查刷新/稀有商店货架（如 8=稀有种子商店）",
+            params: "shop_id: int64（8=稀有种子商店）, detail?: bool",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::SHOP,
+            method: "RefreshShopBuy",
+            category: "shop",
+            summary: "购买刷新/稀有商店货架商品",
+            params: "shop_id: int64, slot?: int64, quantity?: int64, source?: int64（默认1）",
+            writes: true,
+        },
+        Endpoint {
             service: svc::MALL,
             method: "GetMallListBySlotType",
             category: "shop",
@@ -1008,8 +1024,8 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            100,
-            "接口清单应为 100 条，实际 {}",
+            102,
+            "接口清单应为 102 条，实际 {}",
             entries.len()
         );
 

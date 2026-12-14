@@ -43,6 +43,48 @@ pub async fn buy_goods(
     client.call(service::SHOP, "BuyGoods", &request).await
 }
 
+/// 查刷新/稀有商店货架原始字节与解码结果（如 `shop_id=8` 稀有种子商店）。
+pub async fn refresh_shop_info_raw(
+    client: &GameClient,
+    shop_id: i64,
+) -> Result<(shoppb::RefreshShopInfoReply, Vec<u8>)> {
+    use prost::Message as _;
+    let request = shoppb::RefreshShopInfoRequest { shop_id };
+    let body = request.encode_to_vec();
+    let reply = client
+        .gateway()
+        .call(service::SHOP, "RefreshShopInfo", &body)
+        .await?;
+    let decoded = shoppb::RefreshShopInfoReply::decode(reply.body.as_slice())?;
+    Ok((decoded, reply.body))
+}
+
+/// 查刷新/稀有商店货架（如 `shop_id=8` 稀有种子商店）。
+pub async fn refresh_shop_info(
+    client: &GameClient,
+    shop_id: i64,
+) -> Result<shoppb::RefreshShopInfoReply> {
+    let (decoded, _) = refresh_shop_info_raw(client, shop_id).await?;
+    Ok(decoded)
+}
+
+/// 购买刷新/稀有商店货架商品。
+pub async fn refresh_shop_buy(
+    client: &GameClient,
+    shop_id: i64,
+    source: i64,
+    slot: Option<i64>,
+    quantity: i64,
+) -> Result<shoppb::RefreshShopBuyReply> {
+    let request = shoppb::RefreshShopBuyRequest {
+        shop_id,
+        source,
+        slot,
+        quantity,
+    };
+    client.call(service::SHOP, "RefreshShopBuy", &request).await
+}
+
 /// 查商城货架（农场）。
 pub async fn mall_list(
     client: &GameClient,

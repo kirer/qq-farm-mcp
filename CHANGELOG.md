@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### 新增
+- **工作流动作 `mystery_shop_buy`（农场神秘商人检查与购买）**：查询在营神秘商人，校验营业状态/过期时间/已购标记，支持按 `allow_currencies`（默认 `["gold"]`，可配 `["all"]` 或指定货币如 `gold`/`coupon`/`gold_bean`/`diamond`/数字 ID）与 `max_price` 策略自动购买，支持 `dry_run` 预览与单账号写节流。
+- **工作流动作 `sell_harvest`（出售背包普通农牧收获）**：支持独立开关 `farm` / `ranch` 与 `dry_run` 预览；内置字典严格区分普通作物果实（235 种）与黄金果实（174 种）、普通牧场产物（56 种）与巨大化牧场产物（56 种），默认仅出售普通农场果实与普通牧场产物，严格跳过已锁定/过期物品、黄金果实、巨大化牧场产物、便便（7002）、牧草（7001）与所有动物幼崽，并按批（每批最多 15 项且同 ID 不混批）携带精确 `uid` 提交 `ItemService.Sell`。
+- **工作流防风控抖动**：`interval` 触发器新增可选 `jitter_seconds`（±N 秒确定性周期打散），避免高频巡检形成固定时间间隔指纹。
+- **底层商店接口扩展**：`shop_call` 新增 `RefreshShopInfo` / `RefreshShopBuy`（支持如 `shop_id=8` 稀有种子商店），`parse_items` 支持透传 `uid` 字段。
+
 ## [0.2.1] - 2026-12-13
 
 ### 修复
@@ -49,7 +57,8 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kirer/qq-farm-mcp/releases/tag/v0.1.0

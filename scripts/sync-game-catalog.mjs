@@ -31,6 +31,7 @@ function parseGrowSecs(growPhases) {
 }
 
 const items = {};
+const itemMeta = new Map();
 for (const file of ['ItemInfo.json', 'EventItems.json', 'TravelItems.json']) {
   const list = readJson(file);
   if (!Array.isArray(list)) continue;
@@ -38,10 +39,26 @@ for (const file of ['ItemInfo.json', 'EventItems.json', 'TravelItems.json']) {
     const id = Number(row?.id || 0);
     const name = String(row?.name || '').trim();
     if (id > 0 && name) items[String(id)] = name;
+    if (id > 0 && !itemMeta.has(id)) itemMeta.set(id, row);
   }
 }
 
 const plantsBySeed = new Map();
+const ordinaryFruitIds = new Set();
+const goldenFruitIds = new Set();
+
+function isGoldenFruitMeta(fruitId, plantName, meta) {
+  const t = Number(meta?.type || 0);
+  const sells = String(meta?.sells || '');
+  const priceId = Number(meta?.price_id || 0);
+  const itemName = String(meta?.name || plantName || '');
+  if (itemName.startsWith('黄金·')) return true;
+  if (t === 17 || t === 18) return true;
+  if (/^104\d{4}$/.test(String(fruitId))) return true;
+  if (sells.startsWith('1005:') || priceId === 1005) return true;
+  return false;
+}
+
 for (const file of ['Plant.json', 'EventPlants.json']) {
   const list = readJson(file);
   if (!Array.isArray(list)) continue;
@@ -63,10 +80,25 @@ for (const file of ['Plant.json', 'EventPlants.json']) {
     });
     if (!items[String(seedId)]) items[String(seedId)] = `${name}种子`;
     if (fruitId > 0 && !items[String(fruitId)]) items[String(fruitId)] = name;
+
+    if (fruitId > 0 && fruitId !== 7001) {
+      const meta = itemMeta.get(fruitId);
+      const hasSellCond = Boolean(meta?.sell_cond);
+      const autoSellDisabled = meta?.auto_sell === false;
+      const sells = String(meta?.sells || '');
+      if (isGoldenFruitMeta(fruitId, name, meta)) {
+        if (!hasSellCond && !autoSellDisabled) {
+          goldenFruitIds.add(fruitId);
+        }
+      } else if (!hasSellCond && !autoSellDisabled && (!sells || sells.startsWith('1001:'))) {
+        ordinaryFruitIds.add(fruitId);
+      }
+    }
   }
 }
 
 const animals = [];
+const ordinaryRanchProductIds = new Set();
 const ranchManual = readJson('RanchManual.json');
 if (ranchManual && Array.isArray(ranchManual.animals)) {
   for (const row of ranchManual.animals) {
@@ -75,16 +107,40 @@ if (ranchManual && Array.isArray(ranchManual.animals)) {
     const name = String(row?.name || '').trim();
     const husbandryType = row?.husbandry_type === '窝' ? 1 : 2;
     if (id <= 0 || !name) continue;
+    const productItemId = Number(row?.product_item?.id || 0);
+    const byproductItemId = Number(row?.byproduct_item?.id || 0);
     animals.push({
       id,
       cub_item_id: cubItemId,
       name,
       husbandry_type: husbandryType,
-      product_item_id: Number(row?.product_item?.id || 0),
-      byproduct_item_id: Number(row?.byproduct_item?.id || 0),
+      product_item_id: productItemId,
+      byproduct_item_id: byproductItemId,
     });
+    if (productItemId > 0) ordinaryRanchProductIds.add(productItemId);
+    if (byproductItemId > 0) ordinaryRanchProductIds.add(byproductItemId);
     if (!items[String(cubItemId)]) items[String(cubItemId)] = name;
     if (!items[String(id)]) items[String(id)] = name;
+  }
+}
+
+// 补充 ItemInfo 中独立存在的黄金果实（如 104xxxx, type=17），防止与普通果实混淆
+for (const [id, meta] of itemMeta.entries()) {
+  if (ordinaryFruitIds.has(id) || goldenFruitIds.has(id)) continue;
+  const hasSellCond = Boolean(meta?.sell_cond);
+  const autoSellDisabled = meta?.auto_sell === false;
+  if (hasSellCond || autoSellDisabled) continue;
+  if (isGoldenFruitMeta(id, '', meta) && (Number(meta?.type || 0) === 17 || Number(meta?.type || 0) === 18)) {
+    goldenFruitIds.add(id);
+  }
+}
+
+// 巨大化牧场产物（type=106/107 且不在普通牧场产物集合内，卖出换 1008 松果）
+const giantRanchProductIds = new Set();
+for (const [id, meta] of itemMeta.entries()) {
+  const t = Number(meta?.type || 0);
+  if ((t === 106 || t === 107) && !ordinaryRanchProductIds.has(id)) {
+    giantRanchProductIds.add(id);
   }
 }
 
@@ -92,10 +148,14 @@ const catalog = {
   items,
   plants: [...plantsBySeed.values()].sort((a, b) => a.seed_id - b.seed_id),
   animals: animals.sort((a, b) => a.id - b.id),
+  ordinary_fruit_ids: [...ordinaryFruitIds].sort((a, b) => a - b),
+  golden_fruit_ids: [...goldenFruitIds].sort((a, b) => a - b),
+  ordinary_ranch_product_ids: [...ordinaryRanchProductIds].sort((a, b) => a - b),
+  giant_ranch_product_ids: [...giantRanchProductIds].sort((a, b) => a - b),
 };
 
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, JSON.stringify(catalog));
 console.log(
-  `Generated ${path.relative(repoRoot, outFile)}: items=${Object.keys(items).length}, plants=${catalog.plants.length}, animals=${catalog.animals.length}, size=${(fs.statSync(outFile).size / 1024).toFixed(1)}KB`
+  `Generated ${path.relative(repoRoot, outFile)}: items=${Object.keys(items).length}, plants=${catalog.plants.length}, animals=${catalog.animals.length}, ordinary_fruits=${catalog.ordinary_fruit_ids.length}, golden_fruits=${catalog.golden_fruit_ids.length}, ordinary_ranch=${catalog.ordinary_ranch_product_ids.length}, giant_ranch=${catalog.giant_ranch_product_ids.length}, size=${(fs.statSync(outFile).size / 1024).toFixed(1)}KB`
 );

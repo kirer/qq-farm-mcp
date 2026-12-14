@@ -3,7 +3,7 @@
 //! 由 `node scripts/sync-game-catalog.mjs` 从上游 `core/src/gameConfig/*.json`
 //! 提取并编译期嵌入，零运行时文件依赖。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
@@ -35,6 +35,14 @@ struct RawCatalog {
     items: HashMap<String, String>,
     plants: Vec<PlantEntry>,
     animals: Vec<AnimalEntry>,
+    #[serde(default)]
+    ordinary_fruit_ids: Vec<i64>,
+    #[serde(default)]
+    golden_fruit_ids: Vec<i64>,
+    #[serde(default)]
+    ordinary_ranch_product_ids: Vec<i64>,
+    #[serde(default)]
+    giant_ranch_product_ids: Vec<i64>,
 }
 
 pub struct GameCatalog {
@@ -43,6 +51,10 @@ pub struct GameCatalog {
     plants_by_seed: HashMap<i64, usize>,
     animals: Vec<AnimalEntry>,
     animals_by_id: HashMap<i64, usize>,
+    ordinary_fruits: HashSet<i64>,
+    golden_fruits: HashSet<i64>,
+    ordinary_ranch_products: HashSet<i64>,
+    giant_ranch_products: HashSet<i64>,
 }
 
 static CATALOG: OnceLock<GameCatalog> = OnceLock::new();
@@ -73,6 +85,10 @@ pub fn catalog() -> &'static GameCatalog {
             plants_by_seed,
             animals: raw.animals,
             animals_by_id,
+            ordinary_fruits: raw.ordinary_fruit_ids.into_iter().collect(),
+            golden_fruits: raw.golden_fruit_ids.into_iter().collect(),
+            ordinary_ranch_products: raw.ordinary_ranch_product_ids.into_iter().collect(),
+            giant_ranch_products: raw.giant_ranch_product_ids.into_iter().collect(),
         }
     })
 }
@@ -80,6 +96,26 @@ pub fn catalog() -> &'static GameCatalog {
 /// 按物品/种子/果实/狗/动物 ID 查中文名。
 pub fn item_name(id: i64) -> Option<&'static str> {
     catalog().items.get(&id).map(String::as_str)
+}
+
+/// 是否普通农场作物果实（排除黄金果实、牧草 7001 及带出售限制的活动项）。
+pub fn is_ordinary_fruit(id: i64) -> bool {
+    catalog().ordinary_fruits.contains(&id)
+}
+
+/// 是否黄金果实（卖出换金豆豆 1005）。
+pub fn is_golden_fruit(id: i64) -> bool {
+    catalog().golden_fruits.contains(&id)
+}
+
+/// 是否普通牧场动物产物/成熟动物（type=106/107，卖出换金券 1007；不含幼崽、巨大化产物与便便）。
+pub fn is_ordinary_ranch_product(id: i64) -> bool {
+    catalog().ordinary_ranch_products.contains(&id)
+}
+
+/// 是否巨大化牧场产物（卖出换松果 1008）。
+pub fn is_giant_ranch_product(id: i64) -> bool {
+    catalog().giant_ranch_products.contains(&id)
 }
 
 /// 按 `seed_id` 查作物信息。
@@ -234,5 +270,34 @@ mod tests {
         let chicken = animal_by_id(60001).unwrap();
         assert_eq!(chicken.name, "鸡");
         assert_eq!(chicken.husbandry_type, 1);
+    }
+
+    #[test]
+    fn classifies_fruits_and_ranch_products_strictly() {
+        // 普通果实（草莓 40001、红薯 40307）
+        assert!(is_ordinary_fruit(40001));
+        assert!(is_ordinary_fruit(40307));
+        assert!(!is_golden_fruit(40001));
+        // 黄金果实（1046024 黄金·木芙蓉）不得混入普通果实
+        assert!(!is_ordinary_fruit(1046024));
+        assert!(is_golden_fruit(1046024));
+        // 牧草 7001 与种子不得误判为果实
+        assert!(!is_ordinary_fruit(7001));
+        assert!(!is_ordinary_fruit(20001));
+
+        // 普通牧场产物（鸡蛋 1060001、成熟鸡 2060001）
+        assert!(is_ordinary_ranch_product(1060001));
+        assert!(is_ordinary_ranch_product(2060001));
+        assert!(!is_giant_ranch_product(1060001));
+        // 幼崽（鸡 60001、豪猪 60013、巨大刺猬幼崽 65009）与便便 7002 不得误判为牧场产物
+        assert!(!is_ordinary_ranch_product(60001));
+        assert!(!is_ordinary_ranch_product(60013));
+        assert!(!is_ordinary_ranch_product(65009));
+        assert!(!is_ordinary_ranch_product(7002));
+        // 巨大化产物（巨大鸡蛋 1065001、巨大鸡 2065001）单独归类，不得混入普通牧场产物
+        assert!(!is_ordinary_ranch_product(1065001));
+        assert!(!is_ordinary_ranch_product(2065001));
+        assert!(is_giant_ranch_product(1065001));
+        assert!(is_giant_ranch_product(2065001));
     }
 }

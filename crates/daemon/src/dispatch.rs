@@ -69,9 +69,11 @@ fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
             .filter(|&v| v > 0)
             .ok_or_else(|| anyhow!("items 元素缺少合法的正整数 id"))?;
         let count = item.get("count").and_then(|v| v.as_i64()).unwrap_or(1);
+        let uid = item.get("uid").and_then(|v| v.as_i64()).unwrap_or(0);
         result.push(qqfarm_proto::corepb::Item {
             id,
             count,
+            uid,
             ..Default::default()
         });
     }
@@ -809,6 +811,31 @@ async fn dispatch_inner(
                 need_i64("goods_id")?,
                 i64_of("num").unwrap_or(1),
                 i64_of("price").unwrap_or(0),
+            )
+            .await?,
+        ),
+        ("shop", "RefreshShopInfo") => {
+            let shop_id = need_i64("shop_id")?;
+            let detail = params
+                .get("detail")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (decoded, raw_bytes) = shop::refresh_shop_info_raw(client, shop_id).await?;
+            let mut val = json_of(decoded)?;
+            if detail {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("raw_wire_base64".to_string(), json!(base64_encode(&raw_bytes)));
+                }
+            }
+            Ok(val)
+        }
+        ("shop", "RefreshShopBuy") => json_of(
+            shop::refresh_shop_buy(
+                client,
+                need_i64("shop_id")?,
+                i64_of("source").unwrap_or(1),
+                i64_of("slot"),
+                i64_of("quantity").unwrap_or(1),
             )
             .await?,
         ),
