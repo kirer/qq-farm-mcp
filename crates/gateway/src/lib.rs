@@ -116,7 +116,14 @@ impl std::fmt::Debug for GatewayConfig {
             .field("client_version", &self.client_version)
             .field("platform", &self.platform)
             .field("os", &self.os)
-            .field("code", &if self.code.is_empty() { "" } else { "<redacted>" })
+            .field(
+                "code",
+                &if self.code.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("open_id", &self.open_id)
             .finish()
     }

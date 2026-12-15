@@ -64,7 +64,9 @@ impl WriteThrottle {
 
             match result {
                 Ok(value) => return Ok(value),
-                Err(error) if attempt < MAX_TRANSIENT_RETRIES && is_transient_busy_error(&error) => {
+                Err(error)
+                    if attempt < MAX_TRANSIENT_RETRIES && is_transient_busy_error(&error) =>
+                {
                     attempt += 1;
                     let backoff = Duration::from_millis(600 * attempt as u64);
                     debug!(

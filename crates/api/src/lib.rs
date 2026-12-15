@@ -30,6 +30,7 @@ pub mod ranch;
 pub mod shop;
 pub mod social;
 pub mod task;
+pub mod travel;
 
 /// 用户会话状态，登录后由 `Login` 接口填充。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ pub struct UserState {
     pub name: String,
     pub level: i32,
     pub gold: i64,
+    /// 金豆豆余额（背包物品 1005 的唯一有效堆叠；未知时为 `None`）。
+    pub gold_bean: Option<i64>,
     pub exp: i64,
     pub open_id: String,
 }
@@ -125,13 +128,13 @@ impl GameClient {
         *self.user.lock() = state;
     }
 
+    /// 更新金豆豆余额（只由背包 1005 的权威读取结果调用）。
+    pub(crate) fn set_gold_bean(&self, amount: i64) {
+        self.user.lock().gold_bean = Some(amount);
+    }
+
     /// 按服务器推送增量更新等级、金币与经验。
-    pub fn update_user_stats(
-        &self,
-        level: Option<i32>,
-        gold: Option<i64>,
-        exp: Option<i64>,
-    ) {
+    pub fn update_user_stats(&self, level: Option<i32>, gold: Option<i64>, exp: Option<i64>) {
         let mut user = self.user.lock();
         if let Some(level) = level.filter(|&value| value > 0) {
             user.level = level;
@@ -738,6 +741,190 @@ pub fn catalog() -> &'static [Endpoint] {
             params: "（无）",
             writes: true,
         },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "GetTravelInfo",
+            category: "activity",
+            summary: "查宠物游历行程与行囊",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "ClaimInitialItem",
+            category: "activity",
+            summary: "领取宠物游历初始行囊",
+            params: "（无）",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "PlaceItem",
+            category: "activity",
+            summary: "装好行囊出发（或接受同游邀请）",
+            params: "food: {id,count}, toy?: {id,count}, dog: int64, host?: int64, companionTrip?: int64, invite?: string",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "ClaimLetter",
+            category: "activity",
+            summary: "领取游历来信奖励",
+            params: "letter: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "ClaimSettle",
+            category: "activity",
+            summary: "领取游历归家结算",
+            params: "（无）",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "GetDiaries",
+            category: "activity",
+            summary: "查游历日记",
+            params: "cursor?: int64, limit?: int32",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "GetMap",
+            category: "activity",
+            summary: "查游历地图",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "ListSentInvites",
+            category: "activity",
+            summary: "查已发出的同游邀请",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "ListReceivedInvites",
+            category: "activity",
+            summary: "查收到的同游邀请",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "SendInvite",
+            category: "activity",
+            summary: "发出同游邀请",
+            params: "gids: uint32[]",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::TRAVEL,
+            method: "BuyGoods",
+            category: "activity",
+            summary: "购买游历行囊补给",
+            params: "goods: int64, quantity: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "GetDailyQuota",
+            category: "activity",
+            summary: "查明信片每日赠送/求卡额度",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "GetCardInbox",
+            category: "activity",
+            summary: "查明信片收件箱",
+            params: "（无）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "GetFriendCardCounts",
+            category: "activity",
+            summary: "查好友明信片数量",
+            params: "id: int64",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "UnlockCardByFragment",
+            category: "activity",
+            summary: "使用碎片解锁明信片",
+            params: "id: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "ClearNewCards",
+            category: "activity",
+            summary: "将新明信片标为已读",
+            params: "ids: uint32[]",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "GiftCard",
+            category: "activity",
+            summary: "赠送明信片",
+            params: "request: string, gid: int64, id: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "RequestCard",
+            category: "activity",
+            summary: "发出求卡请求",
+            params: "request: string, gid: int64, id: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "ClaimCardGift",
+            category: "activity",
+            summary: "收取赠卡",
+            params: "message: string",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "AgreeCardRequest",
+            category: "activity",
+            summary: "同意求卡并赠送",
+            params: "message: string",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "RejectCardRequest",
+            category: "activity",
+            summary: "谢绝求卡",
+            params: "message: string",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "GetCardBook",
+            category: "activity",
+            summary: "查明信片图册",
+            params: "category: int32, book?: int32",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::CARD_BOOK,
+            method: "ClaimBookProgressReward",
+            category: "activity",
+            summary: "领图册进度奖励",
+            params: "reward: int64, book: int32",
+            writes: true,
+        },
         // ── 牧场 ──
         Endpoint {
             service: svc::ANIMAL,
@@ -1024,16 +1211,16 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            102,
-            "接口清单应为 102 条，实际 {}",
+            125,
+            "接口清单应为 125 条（含宠物游历/明信片），实际 {}",
             entries.len()
         );
 
-        // 服务去重后应为 30 个
+        // 服务去重后应为 32 个（新增 TravelService / CardBookService）
         let mut services: Vec<_> = entries.iter().map(|e| e.service).collect();
         services.sort_unstable();
         services.dedup();
-        assert_eq!(services.len(), 30, "服务数应为 30，实际 {}", services.len());
+        assert_eq!(services.len(), 32, "服务数应为 32，实际 {}", services.len());
     }
 
     #[test]

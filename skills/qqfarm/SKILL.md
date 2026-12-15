@@ -46,6 +46,10 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | 指定好友批量**放满草和虫子** | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "put", "friend_name": "好友昵称" }] }` |
 | 指定好友批量**清除草和虫子** | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "clean", "friend_name": "好友昵称" }] }` |
 | **双号循环互刷**（A 放满 → B 清净至额度耗尽） | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "loop", "friend_name": "目标好友", "put_account": "账号A", "clean_account": "账号B" }] }` |
+| 对**指定好友**使用小兔子 / 发疯大葱（每次 1 个） | `workflows_run` | `{ "steps": [{ "action": "friend_item", "friend_name": "好友昵称", "item": "发疯大葱" }] }`（也可 `item_id: 6011/6012`） |
+| 按背包与容器余量自动填充化肥 | `workflows_run` | `{ "steps": [{ "action": "fertilizer_refill" }] }`（每次只提交一个堆叠，回执核对后继续） |
+| 领取游历行囊/来信/结算或查询行程 | `workflows_run` | `{ "steps": [{ "action": "pet_travel", "op": "settle" }] }`（`op` 可选 `info` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_*`） |
+| 商城安全下单（含 `slot_type=5` 限时特惠） | `workflows_run` | `{ "steps": [{ "action": "mall_buy", "slot_type": 5, "goods_id": 9001, "count": 1 }] }`（付费商品需显式 `allow_paid: true`） |
 | 查看所有内置/自定义工作流 | `workflows_list` | `{}` |
 | 新建或增量修改后台工作流 | `workflows_upsert` | `{ "id": "...", "trigger": { ... }, "steps": [ ... ] }` |
 | 查看后台工作流执行战报与告警 | `workflows_logs` | `{ "only_meaningful": true, "limit": 20 }`（传 `include_steps: true` 看每步详情） |
@@ -60,11 +64,15 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
   - `daily`：`{ "type": "daily", "time": "23:20", "days": [1,2,3,4,5,6,7] }`（`days` 可省略）
   - `cron`：`{ "type": "cron", "expr": "*/10 * * * *" }`（标准 5 段，周日支持 0 或 7）
   - `once`：`{ "type": "once", "at": "2026-12-13 18:15" }`（触发一次后自动停用）
-- **14 种动作（`action`）**：
+- **18 种动作（`action`）**：
   - `farm_maintain`、`farm_fertilize`、`farm_plant`
   - `ranch_maintain`、`ranch_feed`（`bucket_type: 1` 高级罐头 / `2` 普通罐头）、`ranch_stock`
   - `daily_claim`、`daily_routine`
   - `friend_batch`（`put` / `clean` / `loop`）、`friend_steal`
+  - `friend_item`（必须显式指定 `host_gid` / `friend_name`，仅 6011 小兔子 / 6012 发疯大葱，每次 1 个）
+  - `fertilizer_refill`（按背包实际堆叠与 1011/1012 容器余量逐次填充，带回执核对与防重复）
+  - `pet_travel`（`op`：`info` / `panel` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_inbox` / `card_quota` / `card_unlock` / `card_gift` / `card_request` / `card_claim` / `card_agree` / `card_reject` / `card_clear` / `card_book_reward`）
+  - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，金豆豆商品重读背包 1005）
   - `mystery_shop_buy`（农场神秘商人检查购买，支持 `allow_currencies: ["gold"] | ["all"]` 与 `max_price`）
   - `sell_harvest`（出售背包普通农场果实与普通牧场产物，默认排除黄金果实、巨大化产物、便便与幼崽，支持 `farm` / `ranch` 独立开关）
   - `rpc_call`（任意 `category` + `method` + `params`）、`delay`（`seconds: 1..300`）
@@ -100,6 +108,8 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 ### 默认安全约定
 - **日常维护不主动种菜/养殖**：`builtin-care` 中 `replant` 为 `false`，牧场不自动放养幼崽也不消耗加速罐头。
 - **每日任务随机好友互动仅帮忙清理**：缺「在1个好友农场进行互动」时，随机挑好友帮忙除虫或除草，**绝不放虫子和草**，离场自动调用 `Leave`。
+- **互动道具必须显式指定好友**：`friend_item` 只对 `host_gid` / `friend_name` 指定的目标使用，绝不进入每日随机好友清理流程。
+- **游历与付费默认关闭**：`pet_travel` 的自动出发/邀请与 `mall_buy` 的付费购买默认不启用；付费下单必须显式 `allow_paid: true`。`pet_travel invite` 必须显式给出 `gids`，可选 `whitelist` 二次白名单校验，绝不随机邀请好友。
 - **不误耗罐头加速桶**：`overview` 中的 `feedable_count`（可罐头加速）指可选的罐头加速桶（需显式使用 `ranch_feed` 或 `FeedAnimal` 传 `bucket_type: 1|2`），不代表动物缺草。
 
 ## 登录账号流程

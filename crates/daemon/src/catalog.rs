@@ -160,7 +160,10 @@ pub fn resolve_plant(query: &str) -> Result<&'static PlantEntry> {
                 .take(8)
                 .map(|p| format!("{}(seed_id={})", p.name, p.seed_id))
                 .collect();
-            bail!("匹配到多个作物「{trimmed}」，请更精确指定：{}", list.join("、"));
+            bail!(
+                "匹配到多个作物「{trimmed}」，请更精确指定：{}",
+                list.join("、")
+            );
         }
     }
 }
@@ -203,7 +206,10 @@ pub fn resolve_animal(query: &str) -> Result<&'static AnimalEntry> {
                 .take(8)
                 .map(|a| format!("{}(id={})", a.name, a.id))
                 .collect();
-            bail!("匹配到多个牧场动物「{trimmed}」，请更精确指定：{}", list.join("、"));
+            bail!(
+                "匹配到多个牧场动物「{trimmed}」，请更精确指定：{}",
+                list.join("、")
+            );
         }
     }
 }

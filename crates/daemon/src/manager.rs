@@ -31,6 +31,8 @@ pub struct Session {
     pub keepalive: Keepalive,
     /// 单账号写操作节流器（串行化写请求 + 瞬态退避重试）。
     pub write_throttle: WriteThrottle,
+    /// 场景闸门：记录最近一次确认的 `global_scene_id`，串行执行场景切换。
+    pub scene_gate: tokio::sync::Mutex<Option<i32>>,
     /// 上线时间（Unix 秒）。
     pub connected_at: i64,
 }
@@ -169,7 +171,10 @@ impl Manager {
     }
 
     /// 若账号当前未在线且未被手动断开，尝试按需自动重连。
-    pub async fn ensure_session(self: &Arc<Self>, account_id: Option<&str>) -> Result<Arc<Session>> {
+    pub async fn ensure_session(
+        self: &Arc<Self>,
+        account_id: Option<&str>,
+    ) -> Result<Arc<Session>> {
         self.reap_closed_sessions();
         if let Some(id) = account_id {
             if let Some(session) = self.session(id) {
@@ -351,8 +356,7 @@ impl Manager {
             {
                 Ok(farm_code) => farm_code.code,
                 Err(first_err)
-                    if account.can_refresh()
-                        && format!("{first_err:#}").contains("ManualAuth") =>
+                    if account.can_refresh() && format!("{first_err:#}").contains("ManualAuth") =>
                 {
                     warn!(
                         target: "manager",
@@ -443,6 +447,7 @@ impl Manager {
             client,
             keepalive,
             write_throttle: WriteThrottle::default(),
+            scene_gate: tokio::sync::Mutex::new(Some(1)),
             connected_at: crate::store::now_secs(),
         });
 
@@ -479,9 +484,7 @@ impl Manager {
             .resolve_account_id(query)
             .unwrap_or_else(|_| query.trim().to_string());
         self.disconnect_gen.fetch_add(1, Ordering::Release);
-        self.manually_disconnected
-            .lock()
-            .insert(account_id.clone());
+        self.manually_disconnected.lock().insert(account_id.clone());
         self.reconnect_backoff.lock().remove(&account_id);
         match self.sessions.lock().remove(&account_id) {
             Some(session) => {

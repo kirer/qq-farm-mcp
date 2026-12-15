@@ -13,6 +13,7 @@ use tokio::task::JoinSet;
 use qqfarm_api::{activity, farm, misc, ranch, shop, task, GameClient};
 
 use crate::api::ApiState;
+use crate::dispatch::message_to_json;
 use crate::routine::{decode_free_farm_mall_goods, filter_free_ranch_mall_goods};
 use crate::store::{now_secs, Account, AccountStore};
 use crate::throttle::DailyTracker;
@@ -31,11 +32,12 @@ pub async fn collect_overview(
     }
 
     let store = AccountStore::load(state.manager.data_dir())?;
-    let mut targets: Vec<Account> = if let Some(query) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-        vec![store.find_by_query(query)?.clone()]
-    } else {
-        store.accounts.clone()
-    };
+    let mut targets: Vec<Account> =
+        if let Some(query) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            vec![store.find_by_query(query)?.clone()]
+        } else {
+            store.accounts.clone()
+        };
 
     // 补充已在线但尚未出现在 store 里的会话（防御性处理）
     if account_id.is_none() {
@@ -101,16 +103,26 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
     };
 
     let client = session.client.clone();
+    refresh_gold_bean(&client).await;
     let user = client.user();
     let account_id = session.account_id.clone();
     let tracker = state.daily_tracker.clone();
 
-    let (farm_res, ranch_res, task_res, ranch_task_res, benefits_res) = tokio::join!(
-        summarize_farm(&client),
-        summarize_ranch(&client),
-        summarize_tasks(&client),
-        summarize_ranch_tasks(&client),
+    // 农场与牧场查询按场景分段串行，避免同一账号的 AllLands / 牧场详情
+    // 在并发时互相切换场景、打断对方回执。场景无关的福利与游历查询再并发。
+    if crate::routine::ensure_scene(&session, 1).await.is_err() {
+        tracing::debug!(target: "overview", "切换到农场场景失败，继续只读查询");
+    }
+    let farm_res = summarize_farm(&client).await;
+    let task_res = summarize_tasks(&client).await;
+    if crate::routine::ensure_scene(&session, 2).await.is_err() {
+        tracing::debug!(target: "overview", "切换到牧场场景失败，继续只读查询");
+    }
+    let ranch_res = summarize_ranch(&session).await;
+    let ranch_task_res = summarize_ranch_tasks(&session).await;
+    let (benefits_res, travel_res) = tokio::join!(
         summarize_benefits(&client, &account_id, &tracker),
+        summarize_travel(&client),
     );
 
     json!({
@@ -120,6 +132,7 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
         "online": true,
         "level": user.level,
         "gold": user.gold,
+        "gold_bean": user.gold_bean,
         "exp": user.exp,
         "connected_seconds": now_secs() - session.connected_at,
         "keepalive": {
@@ -132,7 +145,12 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
         "daily_tasks": task_res,
         "ranch_tasks": ranch_task_res,
         "daily_benefits": benefits_res,
+        "travel": travel_res,
     })
+}
+
+async fn refresh_gold_bean(client: &GameClient) {
+    let _ = farm::refresh_gold_bean(client).await;
 }
 
 use crate::catalog::normalize_sec;
@@ -265,16 +283,14 @@ async fn summarize_farm(client: &GameClient) -> Value {
     })
 }
 
-async fn summarize_ranch(client: &GameClient) -> Value {
-    let reply = match ranch::get_ranch_detail(client, client.gid(), &[]).await {
-        Ok(reply) => reply,
-        Err(_) => {
-            let _ = ranch::player_scene_login(client, 2).await;
-            match ranch::get_ranch_detail(client, client.gid(), &[]).await {
-                Ok(reply) => reply,
-                Err(_) => return json!({ "error": "查询失败" }),
-            }
-        }
+async fn summarize_ranch(session: &crate::manager::Session) -> Value {
+    let client = &session.client;
+    let reply = match crate::routine::ensure_scene(session, 2).await {
+        Ok(()) => match ranch::get_ranch_detail(client, client.gid(), &[]).await {
+            Ok(reply) => reply,
+            Err(_) => return json!({ "error": "查询失败" }),
+        },
+        Err(_) => return json!({ "error": "查询失败" }),
     };
 
     let now_ms = std::time::SystemTime::now()
@@ -478,7 +494,9 @@ fn summarize_task_slices<T: TaskLike, A: ActiveLike>(
     let total = daily.len();
     let completed = daily
         .iter()
-        .filter(|t| t.is_claimed() || (t.total_progress() > 0 && t.progress() >= t.total_progress()))
+        .filter(|t| {
+            t.is_claimed() || (t.total_progress() > 0 && t.progress() >= t.total_progress())
+        })
         .count();
     let daily_claimable = daily
         .iter()
@@ -526,24 +544,32 @@ async fn summarize_tasks(client: &GameClient) -> Value {
     let Some(info) = reply.task_info.as_ref() else {
         return empty_task_summary();
     };
-    summarize_task_slices(&info.daily_tasks, &info.growth_tasks, &info.tasks, &info.actives)
+    summarize_task_slices(
+        &info.daily_tasks,
+        &info.growth_tasks,
+        &info.tasks,
+        &info.actives,
+    )
 }
 
-async fn summarize_ranch_tasks(client: &GameClient) -> Value {
+async fn summarize_ranch_tasks(session: &crate::manager::Session) -> Value {
+    let client = &session.client;
+    if crate::routine::ensure_scene(session, 2).await.is_err() {
+        return json!({ "error": "查询失败" });
+    }
     let reply = match task::task_info_for_scene(client, 2).await {
         Ok(reply) => reply,
-        Err(_) => {
-            let _ = ranch::player_scene_login(client, 2).await;
-            match task::task_info_for_scene(client, 2).await {
-                Ok(reply) => reply,
-                Err(_) => return json!({ "error": "查询失败" }),
-            }
-        }
+        Err(_) => return json!({ "error": "查询失败" }),
     };
     let Some(info) = reply.task_info.as_ref() else {
         return empty_task_summary();
     };
-    summarize_task_slices(&info.daily_tasks, &info.growth_tasks, &info.tasks, &info.actives)
+    summarize_task_slices(
+        &info.daily_tasks,
+        &info.growth_tasks,
+        &info.tasks,
+        &info.actives,
+    )
 }
 
 async fn summarize_benefits(
@@ -662,6 +688,49 @@ fn format_duration(seconds: i64) -> String {
     }
 }
 
+async fn summarize_travel(client: &GameClient) -> Value {
+    let reply = match qqfarm_api::travel::travel_info(client).await {
+        Ok(reply) => reply,
+        Err(_) => return json!({ "available": false }),
+    };
+    let Some(data) = reply.data.as_ref() else {
+        return json!({ "available": false });
+    };
+    let preparing = data
+        .trip
+        .as_ref()
+        .is_some_and(|trip| trip.roster.iter().any(|dog| dog.state == 1));
+    let traveling = data
+        .trip
+        .as_ref()
+        .is_some_and(|trip| trip.roster.iter().any(|dog| dog.state == 2));
+    let has_settlement = data
+        .pending
+        .as_ref()
+        .is_some_and(|pending| !pending.cities.is_empty() || !pending.rewards.is_empty());
+    let stage = if preparing {
+        "preparing"
+    } else if traveling {
+        "traveling"
+    } else if has_settlement {
+        "settle"
+    } else {
+        "home"
+    };
+    let ready_letters = data.letters.iter().filter(|letter| letter.uid > 0).count();
+    let mut value = json!({
+        "available": true,
+        "stage": stage,
+        "initial_pending": data.starter.as_ref().is_some_and(|starter| starter.pending),
+        "ready_letters": ready_letters,
+        "settle_pending": has_settlement,
+    });
+    if let Some(object) = value.as_object_mut() {
+        object.insert("raw".to_string(), message_to_json(data));
+    }
+    value
+}
+
 fn format_task_segment(label: &str, node: Option<&Value>) -> Option<String> {
     let node = node?;
     if node.get("error").is_some() {
@@ -706,9 +775,7 @@ fn format_task_segment(label: &str, node: Option<&Value>) -> Option<String> {
 }
 
 fn escape_md_cell(value: &str) -> String {
-    value
-        .replace('|', "\\|")
-        .replace(['\r', '\n'], " ")
+    value.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
 fn build_markdown_table(rows: &[Value]) -> String {

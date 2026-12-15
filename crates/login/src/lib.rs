@@ -305,7 +305,8 @@ impl CookieJar {
                         if !d.is_empty() {
                             domain = Some(d);
                         }
-                    } else if k.eq_ignore_ascii_case("max-age") && v.parse::<i64>().is_ok_and(|n| n <= 0)
+                    } else if k.eq_ignore_ascii_case("max-age")
+                        && v.parse::<i64>().is_ok_and(|n| n <= 0)
                     {
                         expired = true;
                     }

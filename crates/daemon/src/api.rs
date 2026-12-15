@@ -33,6 +33,7 @@ pub struct ApiState {
     pub workflows: Arc<WorkflowEngine>,
     pub login: Arc<crate::login::LoginFlow>,
     pub daily_tracker: Arc<DailyTracker>,
+    pub fertilizer_refills: Arc<crate::actions::FertilizerRefillTracker>,
     pub token: String,
 }
 
@@ -75,13 +76,20 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>) -> Result<()> {
     if path == "/health" {
         return respond(
             &mut stream,
-            HttpResponse::Json(200, json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})),
+            HttpResponse::Json(
+                200,
+                json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+            ),
         )
         .await;
     }
 
     if !authorized(&authorization, &state.token) {
-        return respond(&mut stream, HttpResponse::Json(401, json!({"error": "令牌无效"}))).await;
+        return respond(
+            &mut stream,
+            HttpResponse::Json(401, json!({"error": "令牌无效"})),
+        )
+        .await;
     }
 
     let result = route(&method, path, &body, &state).await;
@@ -89,12 +97,21 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>) -> Result<()> {
         Ok(resp) => respond(&mut stream, resp).await,
         Err(error) => {
             let message = format!("{error:#}");
-            respond(&mut stream, HttpResponse::Json(400, json!({"error": message}))).await
+            respond(
+                &mut stream,
+                HttpResponse::Json(400, json!({"error": message})),
+            )
+            .await
         }
     }
 }
 
-async fn route(method: &str, path: &str, body: &[u8], state: &Arc<ApiState>) -> Result<HttpResponse> {
+async fn route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    state: &Arc<ApiState>,
+) -> Result<HttpResponse> {
     match (method, path) {
         // 运维用：一眼看账号在不在线
         ("GET", "/status") => Ok(HttpResponse::Json(200, status(state))),
@@ -156,7 +173,10 @@ fn authorized(header: &str, token: &str) -> bool {
 }
 
 /// 读一个 HTTP 请求（同时支持 `Content-Length` 与 `Transfer-Encoding: chunked`）。
-async fn read_request(stream: &mut TcpStream) -> Result<(String, String, String, Vec<u8>)> {
+async fn read_request<S>(stream: &mut S) -> Result<(String, String, String, Vec<u8>)>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -225,7 +245,10 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String, String,
     Ok((method, path, authorization, body))
 }
 
-async fn read_chunked_body(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Result<Vec<u8>> {
+async fn read_chunked_body<S>(stream: &mut S, raw: &mut Vec<u8>) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut out = Vec::new();
     let mut cursor = 0usize;
     let mut buf = [0u8; 4096];
@@ -357,17 +380,12 @@ mod tests {
 
     #[tokio::test]
     async fn reads_chunked_request_body() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let writer = tokio::spawn(async move {
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            let raw = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1,\r\n6\r\n\"b\":2}\r\n0\r\n\r\n";
-            client.write_all(raw).await.unwrap();
-            client.flush().await.unwrap();
-        });
-        let (mut server, _) = listener.accept().await.unwrap();
+        // 使用内存双工流，避免单测在受限沙箱中绑定本地端口。
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1,\r\n6\r\n\"b\":2}\r\n0\r\n\r\n";
+        let (mut server, mut client) = tokio::io::duplex(1024);
+        client.write_all(raw).await.unwrap();
+        client.shutdown().await.unwrap();
         let (method, path, auth, body) = read_request(&mut server).await.unwrap();
-        writer.await.unwrap();
         assert_eq!(method, "POST");
         assert_eq!(path, "/mcp");
         assert_eq!(auth, "Bearer tok");

@@ -410,10 +410,7 @@ fn compiled_module_cache() -> &'static ModuleCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_or_compile_module(
-    wasm_path: &Path,
-    platform: TsdkPlatform,
-) -> Result<(Engine, Module)> {
+fn load_or_compile_module(wasm_path: &Path, platform: TsdkPlatform) -> Result<(Engine, Module)> {
     let expected_sha = platform.sha256();
     let cache_key = (platform, expected_sha.to_string());
     if let Some(hit) = compiled_module_cache().lock().get(&cache_key).cloned() {
@@ -1541,9 +1538,15 @@ mod tests {
             warned: Mutex::new(Vec::new()),
             aborted: AtomicBool::new(false),
         };
-        assert_eq!(state.resolve_data_path("a/b.txt").unwrap(), root.join("a/b.txt"));
+        assert_eq!(
+            state.resolve_data_path("a/b.txt").unwrap(),
+            root.join("a/b.txt")
+        );
         let prefixed = format!("{}/sub/c.dat", root.display());
-        assert_eq!(state.resolve_data_path(&prefixed).unwrap(), root.join("sub/c.dat"));
+        assert_eq!(
+            state.resolve_data_path(&prefixed).unwrap(),
+            root.join("sub/c.dat")
+        );
         assert!(state.resolve_data_path("../escape.txt").is_err());
         assert!(state.resolve_data_path("a/../../escape.txt").is_err());
     }

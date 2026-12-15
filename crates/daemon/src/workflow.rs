@@ -44,6 +44,154 @@ const MAX_STAGGER_SECS: u64 = 300;
 const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
 const ADHOC_WORKFLOW_ID: &str = "_adhoc";
 
+fn parse_friend_item_name(raw: &str) -> Option<i64> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "6011" | "小兔子" | "兔子" | "rabbit" => Some(actions::FRIEND_ITEM_RABBIT),
+        "6012" | "发疯大葱" | "大葱" | "onion" => Some(actions::FRIEND_ITEM_ONION),
+        _ => None,
+    }
+}
+
+fn validate_pet_travel_action(action: &str, params: &Value) -> Result<()> {
+    match action {
+        "info" | "panel" | "initial" | "settle" | "diaries" | "cards" | "album" | "pass"
+        | "map" => Ok(()),
+        "letter" => params
+            .get("letter")
+            .and_then(Value::as_i64)
+            .map(|_| ())
+            .ok_or_else(|| anyhow!("pet_travel letter 需要 letter 参数")),
+        "start" => {
+            let has_item = |key: &str| {
+                params
+                    .get(key)
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id > 0)
+                    && params
+                        .get(key)
+                        .and_then(|item| item.get("count"))
+                        .and_then(Value::as_i64)
+                        .is_some_and(|count| count > 0)
+            };
+            if !has_item("food") {
+                bail!("pet_travel start 需要 food: {{id,count}}");
+            }
+            if params
+                .get("dog")
+                .and_then(Value::as_i64)
+                .is_none_or(|dog| dog <= 0)
+            {
+                bail!("pet_travel start 需要正整数 dog");
+            }
+            if let Some(whitelist) = params.get("whitelist") {
+                let whitelist = whitelist
+                    .as_array()
+                    .filter(|list| !list.is_empty())
+                    .ok_or_else(|| anyhow!("pet_travel start.whitelist 必须为非空数组"))?;
+                if whitelist
+                    .iter()
+                    .any(|gid| gid.as_i64().is_none_or(|gid| gid <= 0))
+                {
+                    bail!("pet_travel start.whitelist 必须全部为正整数 GID");
+                }
+                if params.get("host").and_then(Value::as_i64).is_none() {
+                    bail!("pet_travel start 使用 whitelist 时必须提供 host");
+                }
+            }
+            Ok(())
+        }
+        "invite" => {
+            let gids = params
+                .get("gids")
+                .and_then(Value::as_array)
+                .filter(|gids| !gids.is_empty())
+                .ok_or_else(|| anyhow!("pet_travel invite 需要非空 gids 数组"))?;
+            if gids
+                .iter()
+                .any(|gid| gid.as_i64().is_none_or(|gid| gid <= 0))
+            {
+                bail!("pet_travel invite 的 gids 必须全部为正整数");
+            }
+            if let Some(whitelist) = params.get("whitelist") {
+                let whitelist = whitelist
+                    .as_array()
+                    .ok_or_else(|| anyhow!("pet_travel invite.whitelist 必须为数组"))?;
+                let allowed: Vec<i64> = whitelist.iter().filter_map(Value::as_i64).collect();
+                if allowed.is_empty() {
+                    bail!("pet_travel invite.whitelist 不能为空");
+                }
+                let requested: Vec<i64> = gids.iter().filter_map(Value::as_i64).collect();
+                if requested.iter().any(|gid| !allowed.contains(gid)) {
+                    bail!("pet_travel invite 仅允许邀请 whitelist 中的好友");
+                }
+            }
+            if params
+                .get("allow_auto")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                bail!("pet_travel 不支持自动随机邀请，请显式提供 gids");
+            }
+            Ok(())
+        }
+        "buy" => params
+            .get("goods")
+            .and_then(Value::as_i64)
+            .map(|_| ())
+            .ok_or_else(|| anyhow!("pet_travel buy 需要 goods 参数")),
+        "card_unlock" | "card_gift" => {
+            if params.get("id").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel {action} 需要 id 参数");
+            }
+            if action == "card_gift" && params.get("gid").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel card_gift 需要 gid 参数");
+            }
+            Ok(())
+        }
+        "card_request" => {
+            if params.get("id").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel card_request 需要 id 参数");
+            }
+            if params.get("gid").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel card_request 需要 gid 参数");
+            }
+            Ok(())
+        }
+        "card_claim" | "card_agree" | "card_reject" => {
+            if params
+                .get("message")
+                .and_then(Value::as_str)
+                .is_none_or(|message| message.trim().is_empty())
+            {
+                bail!("pet_travel {action} 需要 message 参数");
+            }
+            Ok(())
+        }
+        "card_clear" => {
+            if params
+                .get("ids")
+                .and_then(Value::as_array)
+                .is_none_or(|ids| ids.is_empty())
+            {
+                bail!("pet_travel card_clear 需要非空 ids 数组");
+            }
+            Ok(())
+        }
+        "card_book_reward" => {
+            if params.get("reward").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel card_book_reward 需要 reward 参数");
+            }
+            if params.get("book").and_then(Value::as_i64).is_none() {
+                bail!("pet_travel card_book_reward 需要 book 参数");
+            }
+            Ok(())
+        }
+        "card_inbox" | "card_quota" => Ok(()),
+        other => bail!("不支持的 pet_travel.action「{other}」"),
+    }
+}
+
 // ==================== 北京时间与 Cron 调度 ====================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,12 +277,8 @@ fn parse_hhmm(raw: &str) -> Result<(u32, u32)> {
     let (h_str, m_str) = trimmed
         .split_once(':')
         .ok_or_else(|| anyhow!("时间格式应为 HH:MM（北京时间），实际为「{raw}」"))?;
-    let h: u32 = h_str
-        .parse()
-        .map_err(|_| anyhow!("无效小时「{h_str}」"))?;
-    let m: u32 = m_str
-        .parse()
-        .map_err(|_| anyhow!("无效分钟「{m_str}」"))?;
+    let h: u32 = h_str.parse().map_err(|_| anyhow!("无效小时「{h_str}」"))?;
+    let m: u32 = m_str.parse().map_err(|_| anyhow!("无效分钟「{m_str}」"))?;
     if h > 23 || m > 59 {
         bail!("时间超出范围（00:00~23:59）：「{raw}」");
     }
@@ -144,9 +288,9 @@ fn parse_hhmm(raw: &str) -> Result<(u32, u32)> {
 /// 解析北京时间 `YYYY-MM-DD HH:MM` 或 `YYYY-MM-DD HH:MM:SS`（也兼容 `T` 分隔）。
 fn parse_beijing_datetime(raw: &str) -> Result<i64> {
     let normalized = raw.trim().replace('T', " ");
-    let (date_part, time_part) = normalized
-        .split_once(' ')
-        .ok_or_else(|| anyhow!("一次性时间格式应为 YYYY-MM-DD HH:MM（北京时间），实际为「{raw}」"))?;
+    let (date_part, time_part) = normalized.split_once(' ').ok_or_else(|| {
+        anyhow!("一次性时间格式应为 YYYY-MM-DD HH:MM（北京时间），实际为「{raw}」")
+    })?;
     let d: Vec<&str> = date_part.split('-').collect();
     if d.len() != 3 {
         bail!("无效日期部分「{date_part}」");
@@ -187,7 +331,10 @@ impl CronSchedule {
     fn parse(expr: &str) -> Result<Self> {
         let parts: Vec<&str> = expr.split_whitespace().collect();
         if parts.len() != 5 {
-            bail!("Cron 表达式必须是 5 段（分 时 日 月 星期），实际 {} 段：「{expr}」", parts.len());
+            bail!(
+                "Cron 表达式必须是 5 段（分 时 日 月 星期），实际 {} 段：「{expr}」",
+                parts.len()
+            );
         }
         let minutes = parse_cron_field(parts[0], 0, 59, false)?;
         let hours = parse_cron_field(parts[1], 0, 23, false)?;
@@ -258,9 +405,7 @@ fn parse_cron_field(field: &str, min: usize, max: usize, is_dow: bool) -> Result
         }
         let (range_part, step, has_step) = match seg.split_once('/') {
             Some((r, s)) => {
-                let step: usize = s
-                    .parse()
-                    .map_err(|_| anyhow!("无效 Cron 步长「{s}」"))?;
+                let step: usize = s.parse().map_err(|_| anyhow!("无效 Cron 步长「{s}」"))?;
                 if step == 0 || step > max.saturating_add(1) {
                     bail!("Cron 步长越界：{step}（允许 1..={}）", max + 1);
                 }
@@ -558,6 +703,12 @@ fn default_true() -> bool {
 fn default_one() -> usize {
     1
 }
+fn default_item_count() -> i64 {
+    1
+}
+fn default_slot_type() -> i32 {
+    1
+}
 fn default_max_rounds() -> usize {
     10
 }
@@ -694,6 +845,37 @@ pub enum StepAction {
         #[serde(default = "default_true")]
         ranch: bool,
     },
+    /// 对指定好友使用 6011 小兔子 / 6012 发疯大葱（每次 1 个，必须显式指定目标）。
+    FriendItem {
+        #[serde(default)]
+        host_gid: Option<i64>,
+        #[serde(default)]
+        friend_name: Option<String>,
+        #[serde(default)]
+        item_id: Option<i64>,
+        #[serde(default)]
+        item: Option<String>,
+        #[serde(default = "default_item_count")]
+        count: i64,
+    },
+    /// 按背包实际堆叠与容器余量逐次填充化肥。
+    FertilizerRefill,
+    /// 宠物游历：info / initial / letter / settle / start / invite / buy / diaries / cards / album / pass / card_*。
+    PetTravel {
+        op: String,
+        #[serde(default)]
+        params: Value,
+    },
+    /// 商城安全下单：下单前重读分区并核对价格、库存、奖励与限购。
+    MallBuy {
+        #[serde(default = "default_slot_type")]
+        slot_type: i32,
+        goods_id: i64,
+        #[serde(default = "default_item_count")]
+        count: i64,
+        #[serde(default)]
+        allow_paid: bool,
+    },
     /// 检查农场神秘商人并在营业且符合货币策略时自动购买。
     MysteryShopBuy {
         /// 允许使用的货币：默认 `["gold"]`，支持 `"all"` / `"gold"` / `"coupon"` / `"gold_bean"` / `"diamond"` 或数字 ID。
@@ -740,6 +922,10 @@ impl StepAction {
             Self::DailyRoutine { .. } => "daily_routine",
             Self::FriendBatch { .. } => "friend_batch",
             Self::FriendSteal { .. } => "friend_steal",
+            Self::FriendItem { .. } => "friend_item",
+            Self::FertilizerRefill => "fertilizer_refill",
+            Self::PetTravel { .. } => "pet_travel",
+            Self::MallBuy { .. } => "mall_buy",
             Self::MysteryShopBuy { .. } => "mystery_shop_buy",
             Self::SellHarvest { .. } => "sell_harvest",
             Self::RpcCall { .. } => "rpc_call",
@@ -834,6 +1020,58 @@ impl StepAction {
                         .is_none_or(str::is_empty)
                 {
                     bail!("friend_steal 需要提供 host_gid 或 friend_name");
+                }
+            }
+            Self::FriendItem {
+                host_gid,
+                friend_name,
+                item_id,
+                item,
+                count,
+            } => {
+                if host_gid.is_none()
+                    && friend_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    bail!("friend_item 必须显式提供 host_gid 或 friend_name");
+                }
+                let resolved = item_id
+                    .as_ref()
+                    .copied()
+                    .or_else(|| item.as_deref().and_then(parse_friend_item_name));
+                if actions::friend_item_interval_hours(
+                    resolved.ok_or_else(|| {
+                        anyhow!("friend_item 需要 item_id=6011/6012 或 item 名称")
+                    })?,
+                )
+                .is_none()
+                {
+                    bail!("friend_item 仅支持 6011（小兔子）或 6012（发疯大葱）");
+                }
+                if *count != 1 {
+                    bail!("friend_item 每次只能使用 1 个");
+                }
+            }
+            Self::FertilizerRefill => {}
+            Self::PetTravel { op, params } => {
+                validate_pet_travel_action(op, params)?;
+            }
+            Self::MallBuy {
+                slot_type,
+                goods_id,
+                count,
+                ..
+            } => {
+                if !matches!(slot_type, 1 | 5) {
+                    bail!("mall_buy.slot_type 仅支持 1（普通礼包）或 5（限时特惠）");
+                }
+                if *goods_id <= 0 {
+                    bail!("mall_buy.goods_id 必须为正整数");
+                }
+                if *count <= 0 || *count > 99 {
+                    bail!("mall_buy.count 必须在 1~99 之间");
                 }
             }
             Self::MysteryShopBuy {
@@ -1673,11 +1911,13 @@ impl WorkflowEngine {
             // 更新运行统计；Interval 按结束时间计冷却，Once 仅在定时触发后自动关闭
             let mut list = self.workflows.lock();
             if let Some(entry) = list.iter_mut().find(|w| w.id == wf.id) {
-                entry.last_run_at = Some(if matches!(entry.trigger, WorkflowTrigger::Interval { .. }) {
-                    finished_unix
-                } else {
-                    started_unix
-                });
+                entry.last_run_at = Some(
+                    if matches!(entry.trigger, WorkflowTrigger::Interval { .. }) {
+                        finished_unix
+                    } else {
+                        started_unix
+                    },
+                );
                 entry.last_status = Some(log.status.clone());
                 entry.last_summary = Some(log.summary.clone());
                 entry.run_count = entry.run_count.saturating_add(1);
@@ -1758,11 +1998,7 @@ struct RunOutcome {
     steps: Vec<StepLogEntry>,
 }
 
-async fn run_workflow_steps(
-    state: &Arc<ApiState>,
-    wf: &WorkflowDef,
-    dry_run: bool,
-) -> RunOutcome {
+async fn run_workflow_steps(state: &Arc<ApiState>, wf: &WorkflowDef, dry_run: bool) -> RunOutcome {
     let mut step_logs = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
@@ -1789,8 +2025,10 @@ async fn run_workflow_steps(
 
         for (acc_idx, session) in sessions.into_iter().enumerate() {
             if acc_idx > 0 && wf.stagger_seconds > 0 && !dry_run {
-                tokio::time::sleep(Duration::from_secs(wf.stagger_seconds.min(MAX_STAGGER_SECS)))
-                    .await;
+                tokio::time::sleep(Duration::from_secs(
+                    wf.stagger_seconds.min(MAX_STAGGER_SECS),
+                ))
+                .await;
             }
             let scope_label = if !session.nickname.is_empty() {
                 session.nickname.clone()
@@ -1966,7 +2204,11 @@ async fn execute_one_step(
                 meaningful_notes.push(format!("{prefix}{step_summary}"));
             }
             let step_status = if had_errors {
-                if did_work { "partial" } else { "error" }
+                if did_work {
+                    "partial"
+                } else {
+                    "error"
+                }
             } else {
                 "executed"
             };
@@ -2010,7 +2252,11 @@ enum CondEval {
     },
 }
 
-fn check_time_window(now_min: u32, after: Option<&str>, before: Option<&str>) -> Result<Option<String>> {
+fn check_time_window(
+    now_min: u32,
+    after: Option<&str>,
+    before: Option<&str>,
+) -> Result<Option<String>> {
     match (after, before) {
         (Some(a), Some(b)) => {
             let (ah, am) = parse_hhmm(a)?;
@@ -2117,7 +2363,11 @@ async fn evaluate_condition(
                     ok = false;
                     last_reason = format!("{} 成熟地块 {mature} 块未达阈值", s.nickname);
                 }
-                if ok && cond.farm_empty_or_dead_gte.is_some_and(|n| empty_or_dead < n) {
+                if ok
+                    && cond
+                        .farm_empty_or_dead_gte
+                        .is_some_and(|n| empty_or_dead < n)
+                {
                     ok = false;
                     last_reason = format!("{} 空/枯地块 {empty_or_dead} 块未达阈值", s.nickname);
                 }
@@ -2226,7 +2476,9 @@ async fn evaluate_condition(
         let (probe, target_gid, label) = match resolved {
             Some(v) => v,
             None => {
-                return Err(last_err.unwrap_or_else(|| anyhow!("无法解析目标好友「{trimmed_friend}」")));
+                return Err(
+                    last_err.unwrap_or_else(|| anyhow!("无法解析目标好友「{trimmed_friend}」"))
+                );
             }
         };
 
@@ -2468,6 +2720,52 @@ async fn dispatch_step_action(
             )
             .await
         }
+        StepAction::FriendItem {
+            host_gid,
+            friend_name,
+            item_id,
+            item,
+            count,
+        } => {
+            let resolved = item_id
+                .as_ref()
+                .copied()
+                .or_else(|| item.as_deref().and_then(parse_friend_item_name))
+                .ok_or_else(|| anyhow!("friend_item 缺少有效的道具"))?;
+            actions::run_friend_item(
+                state,
+                accounts,
+                *host_gid,
+                friend_name.as_deref(),
+                resolved,
+                *count,
+                dry_run,
+            )
+            .await
+        }
+        StepAction::FertilizerRefill => {
+            actions::run_fertilizer_refill(state, accounts, dry_run).await
+        }
+        StepAction::PetTravel { op, params } => {
+            actions::run_pet_travel(state, accounts, op, params, dry_run).await
+        }
+        StepAction::MallBuy {
+            slot_type,
+            goods_id,
+            count,
+            allow_paid,
+        } => {
+            actions::run_mall_buy(
+                state,
+                accounts,
+                *slot_type,
+                *goods_id,
+                *count,
+                *allow_paid,
+                dry_run,
+            )
+            .await
+        }
         StepAction::MysteryShopBuy {
             allow_currencies,
             max_price,
@@ -2523,8 +2821,28 @@ async fn dispatch_step_action(
                     crate::dispatch::dispatch(&s.client, category, method, params).await
                 };
                 match res {
-                    Ok(v) => results.push(json!({ "nickname": s.nickname, "ok": true, "result": v })),
-                    Err(e) => results.push(json!({ "nickname": s.nickname, "ok": false, "error": format!("{e:#}") })),
+                    Ok(v) => {
+                        if category == "ranch" && method == "PlayerSceneLogin" {
+                            if let Some(scene_id) =
+                                params.get("global_scene_id").and_then(Value::as_i64)
+                            {
+                                routine::mark_scene(&s, scene_id as i32).await;
+                            }
+                        }
+                        if category == "ranch" && method == "GetRanchDetail" {
+                            let host = params
+                                .get("host_gid")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_else(|| s.client.gid());
+                            if host == s.client.gid() {
+                                routine::mark_scene(&s, 2).await;
+                            }
+                        }
+                        results.push(json!({ "nickname": s.nickname, "ok": true, "result": v }))
+                    }
+                    Err(e) => results.push(
+                        json!({ "nickname": s.nickname, "ok": false, "error": format!("{e:#}") }),
+                    ),
                 }
             }
             Ok(json!({ "ok": true, "accounts": results }))
@@ -2588,7 +2906,11 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|a| a.get(sub).and_then(|s| s.get(field)).and_then(Value::as_u64))
+                    .filter_map(|a| {
+                        a.get(sub)
+                            .and_then(|s| s.get(field))
+                            .and_then(Value::as_u64)
+                    })
                     .sum()
             })
             .unwrap_or(0)
@@ -2647,7 +2969,8 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
 
     match action {
         StepAction::FarmMaintain { .. } => {
-            let cared = sum_nested("farm", "cared") + sum_nested_arr_len("farm", "pending_care_ids");
+            let cared =
+                sum_nested("farm", "cared") + sum_nested_arr_len("farm", "pending_care_ids");
             let harvested =
                 sum_nested("farm", "harvested") + sum_nested_arr_len("farm", "pending_harvest_ids");
             let planted = sum_nested("farm", "planted");
@@ -2678,8 +3001,8 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
         StepAction::RanchMaintain { .. } => {
             let clean = sum_nested("ranch", "cleaned_hazards");
             let prod = sum_nested("ranch", "triggered_produce");
-            let harv = sum_nested("ranch", "harvested_shelves")
-                + sum_nested("ranch", "harvested_animals");
+            let harv =
+                sum_nested("ranch", "harvested_shelves") + sum_nested("ranch", "harvested_animals");
             let did = clean + prod + harv > 0;
             (
                 did,
@@ -2765,6 +3088,40 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
                 errs,
             )
         }
+        StepAction::FriendItem { .. } => {
+            let used = sum_u64("used");
+            let target = value
+                .get("accounts")
+                .and_then(Value::as_array)
+                .and_then(|accounts| accounts.first())
+                .and_then(|account| account.get("target_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("好友");
+            (
+                used > 0,
+                format!("好友互动道具「{target}」：使用{used}个"),
+                errs,
+            )
+        }
+        StepAction::FertilizerRefill => {
+            let used = sum_u64("used");
+            (used > 0, format!("化肥填充：使用{used}个"), errs)
+        }
+        StepAction::PetTravel { op, .. } => {
+            let done = value
+                .get("accounts")
+                .and_then(Value::as_array)
+                .is_some_and(|accounts| {
+                    accounts
+                        .iter()
+                        .all(|account| account.get("errors").is_none())
+                });
+            (done, format!("宠物游历：{op}"), errs)
+        }
+        StepAction::MallBuy { .. } => {
+            let bought = sum_u64("bought");
+            (bought > 0, format!("商城下单：购买{bought}份"), errs)
+        }
         StepAction::MysteryShopBuy { .. } => {
             let bought = sum_u64("bought");
             let would_buy = sum_u64("would_buy");
@@ -2808,7 +3165,11 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
         } => (true, format!("调用 {category}.{method}"), errs),
         StepAction::DailyClaim { .. } => {
             let claimed = count_daily_claims();
-            (claimed > 0, format!("每日任务与福利：领取{claimed}项"), errs)
+            (
+                claimed > 0,
+                format!("每日任务与福利：领取{claimed}项"),
+                errs,
+            )
         }
         StepAction::DailyRoutine { .. } => {
             let farm_work = sum_nested("farm", "cared")
@@ -2838,7 +3199,10 @@ mod tests {
         // 2026-12-13 是周日 (weekday == 7)
         let ts = parse_beijing_datetime("2026-12-13 23:20").unwrap();
         let dt = beijing_datetime(ts);
-        assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.minute), (2026, 12, 13, 23, 20));
+        assert_eq!(
+            (dt.year, dt.month, dt.day, dt.hour, dt.minute),
+            (2026, 12, 13, 23, 20)
+        );
         assert_eq!(dt.weekday, 7);
         assert_eq!(format_beijing_full(ts), "2026-12-13 23:20:00");
         assert!(parse_beijing_datetime("2026-02-30 10:00").is_err());
@@ -2875,7 +3239,9 @@ mod tests {
         let due = trig.next_run_after(tick_late, None, Some(before)).unwrap();
         assert!(due <= tick_late, "10 秒轮询偏移不应漏掉首次触发");
 
-        let after_run = trig.next_run_after(next + 5, Some(next), Some(before)).unwrap();
+        let after_run = trig
+            .next_run_after(next + 5, Some(next), Some(before))
+            .unwrap();
         assert_eq!(format_beijing_full(after_run), "2026-12-14 23:20:00");
     }
 
@@ -2887,8 +3253,15 @@ mod tests {
             jitter_seconds: 0,
         };
         // 创建时未到期，10 分钟后基于 schedule_anchor 自动到期
-        assert_eq!(iv.next_run_after(created, None, Some(created)), Some(created + 600));
-        assert!(iv.next_run_after(created + 605, None, Some(created)).unwrap() <= created + 605);
+        assert_eq!(
+            iv.next_run_after(created, None, Some(created)),
+            Some(created + 600)
+        );
+        assert!(
+            iv.next_run_after(created + 605, None, Some(created))
+                .unwrap()
+                <= created + 605
+        );
 
         // 带抖动的 interval：触发点稳定且落在 [seconds - jitter, seconds + jitter] 内
         let iv_jitter = WorkflowTrigger::Interval {
@@ -2896,37 +3269,43 @@ mod tests {
             jitter_seconds: 120,
         };
         assert!(iv_jitter.validate().is_ok());
-        let next_j1 = iv_jitter.next_run_after(created, None, Some(created)).unwrap();
-        let next_j2 = iv_jitter.next_run_after(created + 5, None, Some(created)).unwrap();
+        let next_j1 = iv_jitter
+            .next_run_after(created, None, Some(created))
+            .unwrap();
+        let next_j2 = iv_jitter
+            .next_run_after(created + 5, None, Some(created))
+            .unwrap();
         assert_eq!(next_j1, next_j2);
         assert!((created + 480..=created + 720).contains(&next_j1));
-        assert!(
-            WorkflowTrigger::Interval {
-                seconds: 600,
-                jitter_seconds: 301
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(WorkflowTrigger::Interval {
+            seconds: 600,
+            jitter_seconds: 301
+        }
+        .validate()
+        .is_err());
 
         // Once 在目标时间之前手动跑过一次，不应阻止目标时间点的定时触发
         let once = WorkflowTrigger::Once {
             at: "2026-12-13 18:00".to_string(),
         };
         let target = parse_beijing_datetime("2026-12-13 18:00").unwrap();
-        assert_eq!(once.next_run_after(target, Some(created), Some(created)), Some(target));
-        assert_eq!(once.next_run_after(target + 10, Some(target), Some(created)), None);
+        assert_eq!(
+            once.next_run_after(target, Some(created), Some(created)),
+            Some(target)
+        );
+        assert_eq!(
+            once.next_run_after(target + 10, Some(target), Some(created)),
+            None
+        );
 
         // Cron 校验：支持 5/15 步长与 0-5 跨周日范围，拒绝超大步长与越界 interval
         assert!(CronSchedule::parse("5/15 * * * 0-5").is_ok());
-        assert!(
-            WorkflowTrigger::Interval {
-                seconds: u64::MAX,
-                jitter_seconds: 0
-            }
-            .validate()
-            .is_err()
-        );
+        assert!(WorkflowTrigger::Interval {
+            seconds: u64::MAX,
+            jitter_seconds: 0
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -2947,7 +3326,8 @@ mod tests {
         let (did, _, _) = summarize_step_result(&act, &noop_val);
         assert!(!did, "空巡检每日福利不应标记为 meaningful");
 
-        let real_val = json!({ "accounts": [{ "nickname": "A", "daily": { "emails_claimed": 2 } }] });
+        let real_val =
+            json!({ "accounts": [{ "nickname": "A", "daily": { "emails_claimed": 2 } }] });
         let (did2, _, _) = summarize_step_result(&act, &real_val);
         assert!(did2);
     }
@@ -3099,5 +3479,138 @@ mod tests {
         assert!(msg_sell.contains("2种共30个"));
         assert!(msg_sell.contains("5000金币"));
         assert!(msg_sell.contains("120金券"));
+    }
+
+    #[test]
+    fn new_sync_actions_validate_and_serialize() {
+        let friend: WorkflowStep = serde_json::from_value(json!({
+            "action": "friend_item",
+            "friend_name": "好友A",
+            "item": "发疯大葱"
+        }))
+        .unwrap();
+        assert!(friend.action.validate().is_ok());
+        assert_eq!(friend.action.label(), "friend_item");
+        let missing_target: WorkflowStep = serde_json::from_value(json!({
+            "action": "friend_item",
+            "item_id": 6011
+        }))
+        .unwrap();
+        assert!(missing_target.action.validate().is_err());
+        let bad_count: WorkflowStep = serde_json::from_value(json!({
+            "action": "friend_item",
+            "host_gid": 1,
+            "item_id": 6011,
+            "count": 2
+        }))
+        .unwrap();
+        assert!(bad_count.action.validate().is_err());
+
+        let refill: WorkflowStep =
+            serde_json::from_value(json!({ "action": "fertilizer_refill" })).unwrap();
+        assert!(refill.action.validate().is_ok());
+        assert_eq!(refill.action.label(), "fertilizer_refill");
+
+        let travel: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "settle"
+        }))
+        .unwrap();
+        assert!(travel.action.validate().is_ok());
+        assert_eq!(travel.action.label(), "pet_travel");
+        let travel_start: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "start",
+            "params": { "dog": 90001, "food": { "id": 8010011, "count": 2 } }
+        }))
+        .unwrap();
+        assert!(travel_start.action.validate().is_ok());
+        let travel_bad: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "invite"
+        }))
+        .unwrap();
+        assert!(travel_bad.action.validate().is_err());
+        let travel_invite: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "invite",
+            "params": { "gids": [1001, 1002], "whitelist": [1001, 1002] }
+        }))
+        .unwrap();
+        assert!(travel_invite.action.validate().is_ok());
+        let travel_invite_denied: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "invite",
+            "params": { "gids": [1001, 1002], "whitelist": [1001] }
+        }))
+        .unwrap();
+        assert!(travel_invite_denied.action.validate().is_err());
+        let travel_join: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "start",
+            "params": {
+                "dog": 90001,
+                "food": { "id": 8010011, "count": 2 },
+                "host": 1001,
+                "whitelist": [1001]
+            }
+        }))
+        .unwrap();
+        assert!(travel_join.action.validate().is_ok());
+        let travel_join_missing_host: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "start",
+            "params": {
+                "dog": 90001,
+                "food": { "id": 8010011, "count": 2 },
+                "whitelist": [1001]
+            }
+        }))
+        .unwrap();
+        assert!(travel_join_missing_host.action.validate().is_err());
+        let travel_auto: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "invite",
+            "params": { "gids": [1001], "allow_auto": true }
+        }))
+        .unwrap();
+        assert!(travel_auto.action.validate().is_err());
+        let travel_card: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "card_claim",
+            "params": { "message": "m-1" }
+        }))
+        .unwrap();
+        assert!(travel_card.action.validate().is_ok());
+        let travel_card_missing: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "card_claim"
+        }))
+        .unwrap();
+        assert!(travel_card_missing.action.validate().is_err());
+        let travel_book: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "card_book_reward",
+            "params": { "reward": 1, "book": 2 }
+        }))
+        .unwrap();
+        assert!(travel_book.action.validate().is_ok());
+
+        let mall: WorkflowStep = serde_json::from_value(json!({
+            "action": "mall_buy",
+            "slot_type": 5,
+            "goods_id": 9001,
+            "count": 1
+        }))
+        .unwrap();
+        assert!(mall.action.validate().is_ok());
+        assert_eq!(mall.action.label(), "mall_buy");
+        let bad_slot: WorkflowStep = serde_json::from_value(json!({
+            "action": "mall_buy",
+            "slot_type": 6,
+            "goods_id": 9001
+        }))
+        .unwrap();
+        assert!(bad_slot.action.validate().is_err());
     }
 }

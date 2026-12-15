@@ -66,10 +66,6 @@ pub mod gamepb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.mallpb.rs"));
     }
 
-    pub mod milkteapb {
-        include!(concat!(env!("OUT_DIR"), "/gamepb.milkteapb.rs"));
-    }
-
     pub mod mysteryshoppb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.mysteryshoppb.rs"));
     }
@@ -119,6 +115,54 @@ pub mod gamepb {
     }
 }
 
+pub mod farm {
+    pub mod panel {
+        include!(concat!(env!("OUT_DIR"), "/farm.panel.rs"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corepb;
+    use super::gamepb::itempb;
+    use prost::Message as _;
+
+    #[test]
+    fn use_request_encodes_optional_friend_target() {
+        let request = itempb::UseRequest {
+            item: Some(corepb::Item {
+                id: 6012,
+                count: 1,
+                uid: 42,
+                ..Default::default()
+            }),
+            target: Some(itempb::UseTarget {
+                host_gid: 10001,
+                land_ids: vec![7, 8],
+                use_config_id: 3,
+            }),
+        };
+        let bytes = request.encode_to_vec();
+        let decoded = itempb::UseRequest::decode(&bytes[..]).unwrap();
+        let target = decoded.target.unwrap();
+        assert_eq!(target.host_gid, 10001);
+        assert_eq!(target.land_ids, vec![7, 8]);
+        assert_eq!(target.use_config_id, 3);
+
+        let without = itempb::UseRequest {
+            item: Some(corepb::Item {
+                id: 1011,
+                count: 1,
+                uid: 9,
+                ..Default::default()
+            }),
+            target: None,
+        };
+        let decoded = itempb::UseRequest::decode(&without.encode_to_vec()[..]).unwrap();
+        assert!(decoded.target.is_none());
+    }
+}
+
 pub use prost::Message;
 
 /// 服务名常量：与 Node 版 `sendMsgAsync(service, method, ...)` 完全一致。
@@ -146,6 +190,8 @@ pub mod service {
     pub const MYSTERY_SHOP: &str = "gamepb.mysteryshoppb.MysteryShopService";
     pub const BULLETIN_BOARD: &str = "gamepb.bulletinboardpb.BulletinBoardService";
     pub const RED_PACKET: &str = "gamepb.redpacketpb.RedPacketService";
+    pub const TRAVEL: &str = "gamepb.travelpb.TravelService";
+    pub const CARD_BOOK: &str = "gamepb.cardbookpb.CardBookService";
 
     pub const ANIMAL: &str = "gamepb.animalpb.AnimalService";
     pub const RANCH: &str = "gamepb.animalpb.RanchService";

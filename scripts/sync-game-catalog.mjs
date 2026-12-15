@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const cfgDir = path.join(repoRoot, 'upstream/core/src/gameConfig');
+const cfgDir = process.env.QQFARM_GAMECONFIG_DIR
+  ? path.resolve(process.env.QQFARM_GAMECONFIG_DIR)
+  : path.join(repoRoot, 'upstream/core/src/gameConfig');
 const outFile = path.join(repoRoot, 'crates/daemon/assets/game_catalog.json');
 
 function readJson(name) {

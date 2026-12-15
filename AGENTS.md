@@ -5,7 +5,7 @@
 
 ## 当前上游对齐基线（每次完成同步后务必更新）
 
-- last_synced_main: `5fbb295415491c2f822a83febd1be4e7170f6d53`（2026-12-13，`v2.3.83`，`refactor: 优化农牧概览和好友调度，修复施肥、礼包与游历回执`）
+- last_synced_main: `d60cb430da22c0a7b46daa1393d34d74badbfe4f`（2026-12-15，`v2.3.88`，`fix: reconcile gold bean offers against current inventory in v2.3.88`）
 - Submodule 路径：`upstream/`（追踪 `https://github.com/Xb-Fishing/qq-farm-evolution.git` 的 `main` 分支）
 - 一键巡检命令：`bash scripts/check-upstream-sync.sh`（自动比对 `last_synced_main` 与 `upstream/` 当前 HEAD 或 `origin/main`）
 
@@ -47,7 +47,8 @@ bash scripts/check-upstream-sync.sh
 #### 已知的 Rust 侧合理差异（同步 proto 时勿误覆盖）
 - `crates/proto/proto/ranchpb.proto`：Rust 专有文件，提取自 `ranch-codec.js` 内联牧场协议。
 - `crates/proto/proto/plantpb.proto`：`FertilizeReply.fertilizer` 修正为 `bytes`（解决 LengthDelimited 解码失败）。
-- `crates/proto/proto/milk-tea.proto` / `userpb.proto`：保留 `protoc` 所需的显式 `import`。
+- `crates/proto/proto/shop-travel.proto`：从上游 `shop-travel.proto` 导入的宠物游历/明信片/纪行协议（`farm.panel` 包），`InviteOrder.gids` 保持 `int64` 以匹配游戏 GID。
+- `crates/proto/proto/userpb.proto`：保留 `protoc` 所需的显式 `import`。
 
 ---
 

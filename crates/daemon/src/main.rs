@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
         workflows: workflows.clone(),
         login: Arc::new(login::LoginFlow::new()),
         daily_tracker,
+        fertilizer_refills: Arc::new(actions::FertilizerRefillTracker::default()),
         token,
     });
 

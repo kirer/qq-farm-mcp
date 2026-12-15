@@ -7,19 +7,437 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+use prost::Message as _;
 use serde_json::{json, Value};
 use tokio::task::JoinSet;
 use tracing::warn;
 
 use qqfarm_api::{farm, misc, ranch, shop, social};
 use qqfarm_proto::corepb;
-use qqfarm_proto::gamepb::{mysteryshoppb, plantpb, ranchpb, shoppb};
+use qqfarm_proto::gamepb::mallpb;
+use qqfarm_proto::gamepb::{itempb, mysteryshoppb, plantpb, ranchpb, shoppb};
 
 use crate::api::ApiState;
 use crate::catalog::{self, AnimalEntry};
 use crate::manager::Session;
 use crate::routine;
 use crate::store::now_secs;
+
+/// 好友互动道具：6011 小兔子（1 小时）、6012 发疯大葱（4 小时）。
+pub const FRIEND_ITEM_RABBIT: i64 = 6011;
+pub const FRIEND_ITEM_ONION: i64 = 6012;
+
+pub fn friend_item_interval_hours(item_id: i64) -> Option<i64> {
+    match item_id {
+        FRIEND_ITEM_RABBIT => Some(1),
+        FRIEND_ITEM_ONION => Some(4),
+        _ => None,
+    }
+}
+
+/// 化肥容器物品 ID 与 990 小时上限。
+pub const FERTILIZER_CONTAINER_NORMAL: i64 = 1011;
+pub const FERTILIZER_CONTAINER_ORGANIC: i64 = 1012;
+pub const FERTILIZER_CONTAINER_LIMIT_HOURS: i64 = 990;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FertilizerKind {
+    Normal,
+    Organic,
+}
+
+/// 化肥道具 ID → (类型, 单个提供小时数)。
+pub fn fertilizer_kind_and_hours(item_id: i64) -> Option<(FertilizerKind, i64)> {
+    match item_id {
+        79873 | 80001 => Some((FertilizerKind::Normal, 1)),
+        80514 | 80002 => Some((FertilizerKind::Normal, 4)),
+        80003 => Some((FertilizerKind::Normal, 8)),
+        80132 | 80004 => Some((FertilizerKind::Normal, 12)),
+        80011 => Some((FertilizerKind::Organic, 1)),
+        80012 => Some((FertilizerKind::Organic, 4)),
+        80013 => Some((FertilizerKind::Organic, 8)),
+        80014 => Some((FertilizerKind::Organic, 12)),
+        _ => None,
+    }
+}
+
+/// 从背包读取两种化肥容器剩余秒数。
+pub fn fertilizer_container_seconds(bag: &itempb::BagReply) -> (i64, i64) {
+    let mut normal = 0i64;
+    let mut organic = 0i64;
+    if let Some(item_bag) = bag.item_bag.as_ref() {
+        for item in &item_bag.items {
+            if item.id == FERTILIZER_CONTAINER_NORMAL {
+                normal = item.count.max(0);
+            } else if item.id == FERTILIZER_CONTAINER_ORGANIC {
+                organic = item.count.max(0);
+            }
+        }
+    }
+    (normal, organic)
+}
+
+/// 按容器余量计算某个化肥堆叠本次最多可用数量。
+pub fn fertilizer_capacity(
+    kind: FertilizerKind,
+    per_item_hours: i64,
+    bag: &itempb::BagReply,
+) -> i64 {
+    if per_item_hours <= 0 {
+        return 0;
+    }
+    let (normal, organic) = fertilizer_container_seconds(bag);
+    let used = match kind {
+        FertilizerKind::Normal => normal,
+        FertilizerKind::Organic => organic,
+    };
+    let limit = FERTILIZER_CONTAINER_LIMIT_HOURS * 3600;
+    let remain = (limit - used).max(0);
+    remain / (per_item_hours * 3600)
+}
+
+/// 金豆豆商品下单前必须重新读取背包并确认余额。
+pub async fn ensure_gold_bean_balance(
+    client: &qqfarm_api::GameClient,
+    price: &MallPrice,
+    count: i64,
+) -> Result<()> {
+    if price.currency_id != 1005 {
+        return Ok(());
+    }
+    let reply = farm::bag(client).await?;
+    let Some(amount) = farm::gold_bean_amount(&reply) else {
+        bail!("金豆豆余额无法核实，已停止下单");
+    };
+    let need = price
+        .amount
+        .checked_mul(count)
+        .ok_or_else(|| anyhow::anyhow!("金豆豆价格溢出"))?;
+    if amount < need {
+        bail!("金豆豆余额不足：当前 {amount}，需要 {need}");
+    }
+    Ok(())
+}
+
+/// 商城价格/限购的严格 wire 解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MallPrice {
+    pub currency_id: i64,
+    pub amount: i64,
+}
+
+pub fn parse_mall_price(raw: &[u8]) -> Option<MallPrice> {
+    let mut currency_id = 0i64;
+    let mut amount = 0i64;
+    let mut seen_currency = false;
+    let mut seen_amount = false;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let (tag, next) = read_wire_varint(raw, pos)?;
+        pos = next;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if wire != 0 {
+            return None;
+        }
+        let (value, next) = read_wire_varint(raw, pos)?;
+        pos = next;
+        match field {
+            1 => {
+                if seen_currency || value > i64::MAX as u64 {
+                    return None;
+                }
+                seen_currency = true;
+                currency_id = value as i64;
+            }
+            2 => {
+                if seen_amount || value > i64::MAX as u64 {
+                    return None;
+                }
+                seen_amount = true;
+                amount = value as i64;
+            }
+            _ => {}
+        }
+    }
+    if !seen_amount && currency_id != 0 {
+        return None;
+    }
+    Some(MallPrice {
+        currency_id,
+        amount,
+    })
+}
+
+pub fn parse_mall_limit(raw: &[u8]) -> Option<(i64, i64, i64)> {
+    let mut limit_type = 0i64;
+    let mut bought = 0i64;
+    let mut limit = 0i64;
+    let mut seen = [false; 3];
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let (tag, next) = read_wire_varint(raw, pos)?;
+        pos = next;
+        let field = tag >> 3;
+        let wire = tag & 7;
+        if wire != 0 {
+            return None;
+        }
+        let (value, next) = read_wire_varint(raw, pos)?;
+        pos = next;
+        let index = match field {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            _ => continue,
+        };
+        if seen[index] || value > i64::MAX as u64 {
+            return None;
+        }
+        seen[index] = true;
+        match index {
+            0 => limit_type = value as i64,
+            1 => bought = value as i64,
+            _ => limit = value as i64,
+        }
+    }
+    Some((limit_type, bought, limit))
+}
+
+fn read_wire_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    while pos < buf.len() && shift < 64 {
+        let byte = buf[pos];
+        pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct PendingRefill {
+    before: i64,
+    count: i64,
+    attempts: u32,
+    retry_at: i64,
+}
+
+/// 化肥填充的进程内回执状态（重启后自然清空，不持久化）。
+#[derive(Default)]
+pub struct FertilizerRefillTracker {
+    inner: parking_lot::Mutex<HashMap<String, HashMap<i64, PendingRefill>>>,
+}
+
+impl FertilizerRefillTracker {
+    fn pending_for(&self, account_id: &str) -> HashMap<i64, PendingRefill> {
+        self.inner
+            .lock()
+            .get(account_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn put(&self, account_id: &str, item_id: i64, pending: PendingRefill) {
+        self.inner
+            .lock()
+            .entry(account_id.to_string())
+            .or_default()
+            .insert(item_id, pending);
+    }
+
+    fn clear(&self, account_id: &str, item_id: i64) {
+        if let Some(entries) = self.inner.lock().get_mut(account_id) {
+            entries.remove(&item_id);
+        }
+    }
+}
+
+/// 自动填充化肥：每轮重新读背包，只提交一个堆叠，回执核对后再继续。
+pub async fn run_fertilizer_refill(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    dry_run: bool,
+) -> Result<Value> {
+    let started = Instant::now();
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut set = JoinSet::new();
+    for (idx, session) in sessions.into_iter().enumerate() {
+        let tracker = state.fertilizer_refills.clone();
+        set.spawn(async move {
+            let result = refill_account(&session, &tracker, dry_run).await;
+            (idx, result)
+        });
+    }
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(item) => ordered.push(item),
+            Err(error) => warn!(target: "actions", "化肥填充并发任务异常: {error}"),
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let accounts: Vec<Value> = ordered.into_iter().map(|(_, value)| value).collect();
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "count": accounts.len(),
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": accounts,
+    }))
+}
+
+async fn refill_account(
+    session: &Session,
+    tracker: &FertilizerRefillTracker,
+    dry_run: bool,
+) -> Value {
+    let client = &session.client;
+    let mut used_total = 0i64;
+    let mut errors = Vec::new();
+    let mut notes = Vec::new();
+    let mut pending = tracker.pending_for(&session.account_id);
+
+    if let Err(error) = routine::ensure_scene(session, 1).await {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "used": 0,
+            "errors": [format!("切换到农场场景失败: {error:#}")],
+        });
+    }
+    for _round in 0..4 {
+        let bag = match farm::bag(client).await {
+            Ok(bag) => bag,
+            Err(error) => {
+                errors.push(format!("读取背包失败: {error:#}"));
+                break;
+            }
+        };
+        let items = bag
+            .item_bag
+            .as_ref()
+            .map(|bag| bag.items.as_slice())
+            .unwrap_or_default();
+
+        let totals: HashMap<i64, i64> = items
+            .iter()
+            .filter(|item| fertilizer_kind_and_hours(item.id).is_some())
+            .fold(HashMap::new(), |mut totals, item| {
+                *totals.entry(item.id).or_insert(0) += item.count.max(0);
+                totals
+            });
+
+        let mut settled = Vec::new();
+        for (item_id, row) in pending.iter() {
+            let now_total = totals.get(item_id).copied().unwrap_or(0);
+            if now_total <= row.before - row.count {
+                settled.push(*item_id);
+            }
+        }
+        for item_id in settled {
+            pending.remove(&item_id);
+            tracker.clear(&session.account_id, item_id);
+            notes.push(format!("已核对化肥 {item_id} 库存减少，不再重复提交"));
+        }
+
+        if dry_run {
+            for item in items {
+                let Some((kind, hours)) = fertilizer_kind_and_hours(item.id) else {
+                    continue;
+                };
+                if item.count <= 0 || pending.contains_key(&item.id) {
+                    continue;
+                }
+                let capacity = fertilizer_capacity(kind, hours, &bag);
+                let count = item.count.min(capacity);
+                if count > 0 {
+                    used_total += count;
+                }
+            }
+            break;
+        }
+
+        let now = now_secs();
+        let mut submitted = false;
+        for item in items {
+            let Some((kind, hours)) = fertilizer_kind_and_hours(item.id) else {
+                continue;
+            };
+            if item.count <= 0 || item.uid <= 0 {
+                continue;
+            }
+            if let Some(row) = pending.get(&item.id) {
+                if now < row.retry_at || row.attempts >= 3 {
+                    continue;
+                }
+            }
+            let capacity = fertilizer_capacity(kind, hours, &bag);
+            let count = item.count.min(capacity);
+            if count <= 0 {
+                continue;
+            }
+            let row = PendingRefill {
+                before: totals.get(&item.id).copied().unwrap_or(item.count),
+                count,
+                attempts: pending.get(&item.id).map_or(0, |row| row.attempts + 1),
+                retry_at: now + 60,
+            };
+            tracker.put(&session.account_id, item.id, row.clone());
+            pending.insert(item.id, row.clone());
+
+            let request = corepb::Item {
+                id: item.id,
+                count,
+                uid: item.uid,
+                ..Default::default()
+            };
+            let reply = session
+                .write_throttle
+                .run(|| farm::batch_use(client, vec![request.clone()]))
+                .await;
+            match reply {
+                Ok(reply) => {
+                    let exact = reply.used_items.len() == 1
+                        && reply.used_items[0].id == item.id
+                        && reply.used_items[0].count == count
+                        && (reply.used_items[0].uid == 0 || reply.used_items[0].uid == item.uid);
+                    if exact {
+                        tracker.clear(&session.account_id, item.id);
+                        pending.remove(&item.id);
+                        used_total += count;
+                    } else {
+                        notes.push(format!(
+                            "化肥 {} 使用回执不完整，稍后复查背包后再核对（第 {} 次）",
+                            item.id, row.attempts
+                        ));
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("使用化肥 {} 失败: {error:#}", item.id));
+                }
+            }
+            submitted = true;
+            break;
+        }
+        if !submitted {
+            break;
+        }
+    }
+
+    json!({
+        "account_id": session.account_id,
+        "nickname": session.nickname,
+        "used": used_total,
+        "pending": pending.len(),
+        "notes": notes,
+        "errors": errors,
+    })
+}
 
 // ==================== 共享辅助 ====================
 
@@ -67,7 +485,11 @@ pub(crate) fn earliest_ranch_ready_sec(ranches: &[ranchpb::RanchDetail], now: i6
     let mut earliest: Option<i64> = None;
     for r in ranches {
         for a in &r.animals {
-            for raw_ms in [a.produce_ready_at_ms, a.grow_ready_at_ms, a.mature_ready_at_ms] {
+            for raw_ms in [
+                a.produce_ready_at_ms,
+                a.grow_ready_at_ms,
+                a.mature_ready_at_ms,
+            ] {
                 if raw_ms <= 0 {
                     continue;
                 }
@@ -111,7 +533,12 @@ pub enum RanchStockStrategy {
 
 impl RanchStockStrategy {
     pub fn parse(raw: Option<&str>) -> Result<Self> {
-        match raw.map(str::trim).unwrap_or("most_expensive").to_ascii_lowercase().as_str() {
+        match raw
+            .map(str::trim)
+            .unwrap_or("most_expensive")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "" | "most_expensive" | "expensive" | "max_price" | "最贵" => Ok(Self::MostExpensive),
             "cheapest" | "min_price" | "最便宜" => Ok(Self::Cheapest),
             other => bail!("不支持的补栏策略「{other}」，可选 most_expensive（默认）或 cheapest"),
@@ -135,7 +562,9 @@ fn pick_ranch_shop_animal<'a>(
         .collect();
 
     candidates.sort_by(|(a1, g1), (a2, g2)| match strategy {
-        RanchStockStrategy::MostExpensive => g2.price.cmp(&g1.price).then_with(|| a2.id.cmp(&a1.id)),
+        RanchStockStrategy::MostExpensive => {
+            g2.price.cmp(&g1.price).then_with(|| a2.id.cmp(&a1.id))
+        }
         RanchStockStrategy::Cheapest => g1.price.cmp(&g2.price).then_with(|| a1.id.cmp(&a2.id)),
     });
     candidates.into_iter().next()
@@ -153,15 +582,12 @@ fn calc_buyable_qty(need: i64, goods: &shoppb::GoodsInfo) -> i64 {
     }
 }
 
-pub(crate) async fn fetch_own_ranch_detail(session: &Session) -> Result<ranchpb::GetRanchDetailReply> {
+pub(crate) async fn fetch_own_ranch_detail(
+    session: &Session,
+) -> Result<ranchpb::GetRanchDetailReply> {
     let client = &session.client;
-    match ranch::get_ranch_detail(client, client.gid(), &[]).await {
-        Ok(reply) => Ok(reply),
-        Err(_) => {
-            let _ = ranch::player_scene_login(client, 2).await;
-            ranch::get_ranch_detail(client, client.gid(), &[]).await
-        }
-    }
+    routine::ensure_scene(session, 2).await?;
+    ranch::get_ranch_detail(client, client.gid(), &[]).await
 }
 
 // ==================== 1. 农场一键施肥（可选催熟后自动收菜） ====================
@@ -220,6 +646,15 @@ async fn fertilize_account(
     let client = &session.client;
     let mut errors = Vec::new();
 
+    if let Err(error) = routine::ensure_scene(session, 1).await {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "fertilized": 0,
+            "harvested": 0,
+            "errors": [format!("切换到农场场景失败: {error:#}")],
+        });
+    }
     let reply = match farm::all_lands(client).await {
         Ok(r) => r,
         Err(error) => {
@@ -402,6 +837,14 @@ async fn plant_account(
     let client = &session.client;
     let mut errors = Vec::new();
 
+    if let Err(error) = routine::ensure_scene(session, 1).await {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "planted": 0,
+            "errors": [format!("切换到农场场景失败: {error:#}")],
+        });
+    }
     let lands_reply = match farm::all_lands(client).await {
         Ok(r) => r,
         Err(error) => {
@@ -473,7 +916,9 @@ async fn plant_account(
             true,
         ),
         Err(error) => {
-            errors.push(format!("查询背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            errors.push(format!(
+                "查询背包失败（已跳过自动购买防多花金币）: {error:#}"
+            ));
             (0, false)
         }
     };
@@ -682,7 +1127,11 @@ pub(crate) fn pick_highest_unlocked_seed(
             let plant = catalog::plant_by_seed_id(g.item_id)?;
             (plant.size == 1).then_some((plant, g))
         })
-        .max_by(|(p1, g1), (p2, g2)| g1.price.cmp(&g2.price).then_with(|| p1.seed_id.cmp(&p2.seed_id)))
+        .max_by(|(p1, g1), (p2, g2)| {
+            g1.price
+                .cmp(&g2.price)
+                .then_with(|| p1.seed_id.cmp(&p2.seed_id))
+        })
 }
 
 pub async fn run_farm_plant_smart(
@@ -755,6 +1204,14 @@ pub(crate) async fn plant_account_smart(
     let client = &session.client;
     let mut errors = Vec::new();
 
+    if let Err(error) = routine::ensure_scene(session, 1).await {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "planted": 0,
+            "errors": [format!("切换到农场场景失败: {error:#}")],
+        });
+    }
     let lands_reply = match farm::all_lands(client).await {
         Ok(r) => r,
         Err(error) => {
@@ -819,7 +1276,9 @@ pub(crate) async fn plant_account_smart(
             true
         }
         Err(error) => {
-            errors.push(format!("查询背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            errors.push(format!(
+                "查询背包失败（已跳过自动购买防多花金币）: {error:#}"
+            ));
             false
         }
     };
@@ -1167,7 +1626,8 @@ pub async fn run_ranch_stock(
     let mut set = JoinSet::new();
     for (idx, session) in sessions.into_iter().enumerate() {
         set.spawn(async move {
-            let res = stock_ranch_account(&session, target_animal, strategy, auto_buy, dry_run).await;
+            let res =
+                stock_ranch_account(&session, target_animal, strategy, auto_buy, dry_run).await;
             (idx, res)
         });
     }
@@ -1273,7 +1733,9 @@ async fn stock_ranch_account(
             true
         }
         Err(error) => {
-            errors.push(format!("查询牧场背包失败（已跳过自动购买防多花金币）: {error:#}"));
+            errors.push(format!(
+                "查询牧场背包失败（已跳过自动购买防多花金币）: {error:#}"
+            ));
             false
         }
     };
@@ -1572,12 +2034,12 @@ pub async fn run_friend_steal(
         let ranch_report = if do_ranch {
             let entered = match social::enter_homestead(client, target_gid, 2).await {
                 Ok(_) => Ok(()),
-                Err(_) => {
-                    let _ = ranch::player_scene_login(client, 2).await;
-                    social::enter_homestead(client, target_gid, 2)
+                Err(_) => match routine::ensure_scene(session, 2).await {
+                    Ok(()) => social::enter_homestead(client, target_gid, 2)
                         .await
-                        .map(|_| ())
-                }
+                        .map(|_| ()),
+                    Err(error) => Err(error),
+                },
             };
 
             match entered {
@@ -1687,6 +2149,1195 @@ pub async fn run_friend_steal(
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "accounts": per_account,
     }))
+}
+
+/// 对指定好友使用互动道具（每次 1 个，必须显式指定目标好友与 6011/6012）。
+pub async fn run_friend_item(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    host_gid: Option<i64>,
+    friend_name: Option<&str>,
+    item_id: i64,
+    count: i64,
+    dry_run: bool,
+) -> Result<Value> {
+    let started = Instant::now();
+    let Some(interval_hours) = friend_item_interval_hours(item_id) else {
+        bail!("好友互动道具仅支持 6011（小兔子）或 6012（发疯大葱）");
+    };
+    if count != 1 {
+        bail!("好友互动道具每次只能使用 1 个（收到 count={count}）");
+    }
+    if host_gid.is_none()
+        && friend_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_none()
+    {
+        bail!("必须显式指定目标好友（host_gid 或 friend_name），每日随机好友互动绝不使用互动道具");
+    }
+    let item_name = catalog::item_name(item_id).unwrap_or("互动道具");
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut results = Vec::new();
+    for session in sessions {
+        results.push(
+            friend_item_account(
+                state,
+                &session,
+                &FriendItemRequest {
+                    host_gid,
+                    friend_name,
+                    item_id,
+                    item_name,
+                    interval_hours,
+                    dry_run,
+                },
+            )
+            .await,
+        );
+    }
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "item_id": item_id,
+        "item_name": item_name,
+        "interval_hours": interval_hours,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "accounts": results,
+    }))
+}
+
+/// 宠物游历动作：只读、领奖、出发、同游、补给、图册与纪行。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pet_travel(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    action: &str,
+    params: &Value,
+    dry_run: bool,
+) -> Result<Value> {
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut results = Vec::new();
+    for session in sessions {
+        results.push(pet_travel_account(state, &session, action, params, dry_run).await);
+    }
+    Ok(json!({
+        "ok": true,
+        "action": action,
+        "dry_run": dry_run,
+        "accounts": results,
+    }))
+}
+
+/// 游历事件防重复记录：持久化到 `/data/travel_events.json`，键为 `gid:event_id`。
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct TravelEventStore {
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+fn record_travel_event(data_dir: &std::path::Path, gid: i64, event_id: &str) -> Result<bool> {
+    let path = data_dir.join("travel_events.json");
+    let mut store: TravelEventStore = if path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&path)?).unwrap_or_default()
+    } else {
+        TravelEventStore::default()
+    };
+    let key = format!("{gid}:{event_id}");
+    if store.events.iter().any(|existing| existing == &key) {
+        return Ok(false);
+    }
+    store.events.push(key);
+    if store.events.len() > 2000 {
+        let excess = store.events.len() - 2000;
+        store.events.drain(0..excess);
+    }
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_vec(&store)?)?;
+    std::fs::rename(&temp, &path)?;
+    Ok(true)
+}
+
+fn travel_event_exists(data_dir: &std::path::Path, gid: i64, event_id: &str) -> bool {
+    let path = data_dir.join("travel_events.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let store: TravelEventStore = serde_json::from_str(&raw).unwrap_or_default();
+    let key = format!("{gid}:{event_id}");
+    store.events.iter().any(|existing| existing == &key)
+}
+
+/// 为可重复提交的游历动作生成稳定事件键（`gid` 由持久化层再拼接）。
+///
+/// 优先使用参数中显式的事件标识；对依赖服务端状态的领取类动作，读取当前
+/// 快照中的 serial / 信件 / 消息 / 邀请 token，保证同一事件重跑时键一致。
+async fn travel_event_id(
+    client: &qqfarm_api::GameClient,
+    action: &str,
+    params: &Value,
+) -> Option<String> {
+    use qqfarm_api::travel;
+
+    let param_i64 = |key: &str| params.get(key).and_then(Value::as_i64);
+    let param_str = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(String::from)
+    };
+    match action {
+        "letter" => param_i64("letter").map(|letter| format!("letter:{letter}")),
+        "card_claim" | "card_agree" | "card_reject" => {
+            param_str("message").map(|message| format!("{action}:{message}"))
+        }
+        "card_unlock" => param_i64("id").map(|id| format!("card_unlock:{id}")),
+        "card_gift" | "card_request" => match (param_i64("id"), param_i64("gid")) {
+            (Some(id), Some(gid)) => Some(format!("{action}:{gid}:{id}:{}", beijing_day())),
+            _ => None,
+        },
+        "card_clear" => {
+            let ids = params
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            (!ids.is_empty()).then(|| format!("card_clear:{ids}:{}", beijing_day()))
+        }
+        "card_book_reward" => match (param_i64("reward"), param_i64("book")) {
+            (Some(reward), Some(book)) => Some(format!("card_book_reward:{book}:{reward}")),
+            _ => None,
+        },
+        "initial" => travel::travel_info(client).await.ok().and_then(|reply| {
+            let data = reply.data.as_ref()?;
+            if data.serial <= 0 {
+                return None;
+            }
+            data.starter
+                .as_ref()
+                .filter(|starter| starter.pending)
+                .map(|_| format!("initial:{}", data.serial))
+        }),
+        "settle" => travel::travel_info(client).await.ok().and_then(|reply| {
+            let data = reply.data.as_ref()?;
+            if data.serial <= 0 {
+                return None;
+            }
+            let settlement = data.settlement.as_ref()?;
+            (!settlement.stops.is_empty() || !settlement.diaries.is_empty())
+                .then(|| format!("settle:{}", data.serial))
+        }),
+        "start" => {
+            let food = params
+                .get("food")
+                .and_then(|food| food.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let dog = param_i64("dog").unwrap_or(0);
+            let companion = param_i64("companion_trip").unwrap_or(0);
+            if dog <= 0 {
+                return None;
+            }
+            let serial = travel::travel_info(client)
+                .await
+                .ok()
+                .and_then(|reply| reply.data)
+                .map(|data| data.serial)
+                .unwrap_or(0);
+            Some(format!("start:{serial}:{dog}:{food}:{companion}"))
+        }
+        "invite" => {
+            let gids = params
+                .get("gids")
+                .and_then(Value::as_array)
+                .map(|gids| {
+                    gids.iter()
+                        .filter_map(Value::as_i64)
+                        .map(|gid| gid.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            if gids.is_empty() {
+                return None;
+            }
+            let serial = travel::travel_info(client)
+                .await
+                .ok()
+                .and_then(|reply| reply.data)
+                .map(|data| data.serial)
+                .unwrap_or(0);
+            Some(format!("invite:{serial}:{gids}"))
+        }
+        "buy" => match param_i64("goods") {
+            Some(goods) => {
+                let quantity = param_i64("quantity").unwrap_or(1);
+                let bought = travel::travel_info(client)
+                    .await
+                    .ok()
+                    .and_then(|reply| reply.data)
+                    .and_then(|data| {
+                        data.supplies
+                            .iter()
+                            .find(|supply| supply.goods == goods)
+                            .map(|supply| supply.bought)
+                    })
+                    .unwrap_or(0);
+                Some(format!("buy:{goods}:{quantity}:{bought}"))
+            }
+            None => None,
+        },
+        "pass" => Some(format!(
+            "pass:{}:{}:{}",
+            param_i64("id").unwrap_or(travel::TRAVEL_PASS),
+            param_i64("command").unwrap_or(travel::TRAVEL_PASS_COMMAND),
+            beijing_day()
+        )),
+        _ => None,
+    }
+}
+
+async fn pet_travel_account(
+    state: &Arc<ApiState>,
+    session: &Session,
+    action: &str,
+    params: &Value,
+    dry_run: bool,
+) -> Value {
+    match pet_travel_account_inner(state, session, action, params, dry_run).await {
+        Ok(value) => json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "action": action,
+            "result": value,
+        }),
+        Err(error) => json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "action": action,
+            "errors": [format!("{error:#}")],
+        }),
+    }
+}
+
+async fn pet_travel_account_inner(
+    state: &Arc<ApiState>,
+    session: &Session,
+    action: &str,
+    params: &Value,
+    dry_run: bool,
+) -> Result<Value> {
+    use qqfarm_api::travel;
+
+    let client = &session.client;
+    let event_id = travel_event_id(client, action, params).await;
+    if !dry_run {
+        if let Some(event_id) = event_id.as_deref() {
+            if travel_event_exists(state.manager.data_dir(), session.gid, event_id) {
+                return Ok(json!({
+                    "duplicate_skipped": true,
+                    "event_id": event_id,
+                    "reason": "该游历事件已处理过，已跳过重复提交",
+                }));
+            }
+        }
+    }
+    let result = match action {
+        "info" | "panel" => travel::travel_info(client)
+            .await
+            .map(|reply| json_of_panel(&reply))
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+        "initial" => {
+            if dry_run {
+                Ok(json!({ "would_claim_initial": true }))
+            } else {
+                travel::claim_initial_item(client)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "letter" => {
+            let letter = params
+                .get("letter")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("letter 动作需要 letter 参数"));
+            match letter {
+                Ok(letter) if dry_run => Ok(json!({ "would_claim_letter": letter })),
+                Ok(letter) => travel::claim_letter(client, letter)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}")),
+                Err(error) => Err(error),
+            }
+        }
+        "settle" => {
+            if dry_run {
+                Ok(json!({ "would_settle": true }))
+            } else {
+                travel::claim_settle(client)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "diaries" => {
+            let cursor = params.get("cursor").and_then(Value::as_i64);
+            travel::diaries(client, cursor)
+                .await
+                .map(|reply| json_of_panel(&reply))
+                .map_err(|error| anyhow::anyhow!("{error:#}"))
+        }
+        "start" => {
+            let food = parse_panel_item(params, "food")?;
+            let toy = params
+                .get("toy")
+                .filter(|value| !value.is_null())
+                .map(|_| parse_panel_item(params, "toy"))
+                .transpose()?;
+            let dog = params
+                .get("dog")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("start 动作需要 dog 参数"))?;
+            let luggage = qqfarm_proto::farm::panel::Luggage {
+                food: Some(food),
+                toy,
+                dog,
+                host: params.get("host").and_then(Value::as_i64),
+                companion_trip: params
+                    .get("companion_trip")
+                    .and_then(Value::as_i64)
+                    .or_else(|| params.get("companionTrip").and_then(Value::as_i64)),
+                invite: params
+                    .get("invite")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+            };
+            if let (Some(host), Some(whitelist)) = (
+                luggage.host,
+                params.get("whitelist").and_then(Value::as_array),
+            ) {
+                let whitelist: HashSet<i64> = whitelist.iter().filter_map(Value::as_i64).collect();
+                if !whitelist.contains(&host) {
+                    return Err(anyhow::anyhow!(
+                        "同游邀请人 {host} 不在 whitelist 白名单内，已拒绝自动接受"
+                    ));
+                }
+            }
+            if dry_run {
+                Ok(json!({
+                    "would_start": true,
+                    "dog": luggage.dog,
+                    "food": luggage.food.map(|item| json!({ "id": item.id, "count": item.count })),
+                    "toy": luggage.toy.map(|item| json!({ "id": item.id, "count": item.count })),
+                }))
+            } else {
+                travel::place_item(client, luggage)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "invite" => {
+            let gids: Vec<i64> = params
+                .get("gids")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            if gids.is_empty() {
+                Err(anyhow::anyhow!("invite 动作需要非空的 gids 数组"))
+            } else if let Some(whitelist) = params.get("whitelist").and_then(Value::as_array) {
+                let whitelist: HashSet<i64> = whitelist.iter().filter_map(Value::as_i64).collect();
+                if let Some(denied) = gids.iter().find(|gid| !whitelist.contains(gid)) {
+                    Err(anyhow::anyhow!(
+                        "邀请目标 {denied} 不在 whitelist 白名单内，已拒绝自动邀请"
+                    ))
+                } else {
+                    invite_or_dry_run(client, &gids, dry_run).await
+                }
+            } else if dry_run {
+                Ok(json!({ "would_invite": gids }))
+            } else {
+                invite_or_dry_run(client, &gids, false).await
+            }
+        }
+        "buy" => {
+            let goods = params
+                .get("goods")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("buy 动作需要 goods 参数"))?;
+            let quantity = params.get("quantity").and_then(Value::as_i64).unwrap_or(1);
+            if dry_run {
+                Ok(json!({ "would_buy": goods, "quantity": quantity }))
+            } else {
+                travel::buy_food(client, goods, quantity)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "cards" => {
+            let inbox = travel::card_inbox(client).await;
+            let quota = travel::daily_quota(client).await;
+            match (inbox, quota) {
+                (Ok(inbox), Ok(quota)) => {
+                    Ok(json!({ "inbox": json_of_panel(&inbox), "quota": json_of_panel(&quota) }))
+                }
+                (Err(error), _) | (_, Err(error)) => Err(anyhow::anyhow!("{error:#}")),
+            }
+        }
+        "map" => travel::travel_map(client)
+            .await
+            .map(|reply| json_of_panel(&reply))
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+        "album" => {
+            let category = params.get("category").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let book = params
+                .get("book")
+                .and_then(Value::as_i64)
+                .map(|value| value as i32);
+            travel::card_book(client, category, book)
+                .await
+                .map(|reply| json_of_panel(&reply))
+                .map_err(|error| anyhow::anyhow!("{error:#}"))
+        }
+        "pass" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_i64)
+                .unwrap_or(travel::TRAVEL_PASS);
+            let command = params
+                .get("command")
+                .and_then(Value::as_i64)
+                .unwrap_or(travel::TRAVEL_PASS_COMMAND);
+            if dry_run {
+                Ok(json!({ "would_claim_pass": id, "command": command }))
+            } else {
+                travel::operate_pass(client, id, command)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "card_inbox" => travel::card_inbox(client)
+            .await
+            .map(|reply| json_of_panel(&reply))
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+        "card_quota" => travel::daily_quota(client)
+            .await
+            .map(|reply| json_of_panel(&reply))
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
+        "card_unlock" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_unlock 需要 id 参数"))?;
+            if dry_run {
+                Ok(json!({ "would_unlock_card": id }))
+            } else {
+                travel::unlock_card_by_fragment(client, id)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "card_gift" => {
+            let request = params
+                .get("request")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let gid = params
+                .get("gid")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_gift 需要 gid 参数"))?;
+            let id = params
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_gift 需要 id 参数"))?;
+            if dry_run {
+                Ok(json!({ "would_gift_card": { "gid": gid, "id": id } }))
+            } else {
+                travel::gift_card(client, request, gid, id)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "card_request" => {
+            let gid = params
+                .get("gid")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_request 需要 gid 参数"))?;
+            let id = params
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_request 需要 id 参数"))?;
+            let request = params
+                .get("request")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| travel_request_token(session.gid, gid, id));
+            if dry_run {
+                Ok(json!({ "would_request_card": { "gid": gid, "id": id, "request": request } }))
+            } else {
+                travel::request_card(client, request, gid, id)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "card_claim" | "card_agree" | "card_reject" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("{action} 需要 message 参数"))?
+                .to_string();
+            if dry_run {
+                Ok(json!({ "would_handle_card_message": { "action": action, "message": message } }))
+            } else {
+                match action {
+                    "card_claim" => travel::claim_card_gift(client, message)
+                        .await
+                        .map(|reply| json_of_panel(&reply))
+                        .map_err(|error| anyhow::anyhow!("{error:#}")),
+                    "card_agree" => travel::agree_card_request(client, message)
+                        .await
+                        .map(|reply| json_of_panel(&reply))
+                        .map_err(|error| anyhow::anyhow!("{error:#}")),
+                    _ => travel::reject_card_request(client, message)
+                        .await
+                        .map(|reply| json_of_panel(&reply))
+                        .map_err(|error| anyhow::anyhow!("{error:#}")),
+                }
+            }
+        }
+        "card_clear" => {
+            let ids: Vec<u32> = params
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|id| u32::try_from(id).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                Err(anyhow::anyhow!("card_clear 需要非空 ids 数组"))
+            } else if dry_run {
+                Ok(json!({ "would_clear_new_cards": ids }))
+            } else {
+                travel::clear_new_cards(client, ids)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        "card_book_reward" => {
+            let reward = params
+                .get("reward")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("card_book_reward 需要 reward 参数"))?;
+            let book = params
+                .get("book")
+                .and_then(Value::as_i64)
+                .and_then(|book| i32::try_from(book).ok())
+                .ok_or_else(|| anyhow::anyhow!("card_book_reward 需要 book 参数"))?;
+            if dry_run {
+                Ok(json!({ "would_claim_book_reward": { "book": book, "reward": reward } }))
+            } else {
+                travel::claim_book_progress_reward(client, reward, book)
+                    .await
+                    .map(|reply| json_of_panel(&reply))
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))
+            }
+        }
+        other => Err(anyhow::anyhow!("不支持的游历动作「{other}」")),
+    };
+    if !dry_run && result.is_ok() {
+        if let Some(event_id) = event_id.as_deref() {
+            if let Err(error) = record_travel_event(state.manager.data_dir(), session.gid, event_id)
+            {
+                tracing::debug!(target: "actions", "游历事件记录失败: {error:#}");
+            }
+        }
+    }
+    result
+}
+
+fn parse_panel_item(params: &Value, key: &str) -> Result<corepb::Item> {
+    let item = params
+        .get(key)
+        .ok_or_else(|| anyhow::anyhow!("缺少 {key}"))?;
+    Ok(corepb::Item {
+        id: item
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| anyhow::anyhow!("{key}.id 必须为正整数"))?,
+        count: item
+            .get("count")
+            .and_then(Value::as_i64)
+            .filter(|&count| count > 0)
+            .ok_or_else(|| anyhow::anyhow!("{key}.count 必须为正整数"))?,
+        ..Default::default()
+    })
+}
+
+async fn invite_or_dry_run(
+    client: &qqfarm_api::GameClient,
+    gids: &[i64],
+    dry_run: bool,
+) -> Result<Value> {
+    if dry_run {
+        Ok(json!({ "would_invite": gids }))
+    } else {
+        qqfarm_api::travel::send_invite(client, gids.to_vec())
+            .await
+            .map(|reply| json_of_panel(&reply))
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+}
+
+/// 为明信片求卡生成稳定的请求 token（同一账号、好友、卡片、当天唯一）。
+fn travel_request_token(gid: i64, peer_gid: i64, card_id: i64) -> String {
+    let day = crate::store::now_secs() / 86_400;
+    format!("qqfarm-{gid}-{peer_gid}-{card_id}-{day}")
+}
+
+/// 北京时间自然日（YYYY-MM-DD），用于每日重置类游历事件的去重键。
+fn beijing_day() -> String {
+    let secs = crate::store::now_secs() + 8 * 3600;
+    let days = secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn json_of_panel<T: prost::Message + std::fmt::Debug>(message: &T) -> Value {
+    crate::dispatch::message_to_json(message)
+}
+
+/// 商城安全下单：下单前重读对应分区，核对报价、库存、奖励与限购。
+pub async fn run_mall_buy(
+    state: &Arc<ApiState>,
+    account_ids: Option<&[String]>,
+    slot_type: i32,
+    goods_id: i64,
+    count: i64,
+    allow_paid: bool,
+    dry_run: bool,
+) -> Result<Value> {
+    if count <= 0 {
+        bail!("商城购买数量必须为正整数");
+    }
+    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
+    let mut results = Vec::new();
+    for session in sessions {
+        results.push(
+            mall_buy_account(&session, slot_type, goods_id, count, allow_paid, dry_run).await,
+        );
+    }
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "slot_type": slot_type,
+        "goods_id": goods_id,
+        "count": count,
+        "allow_paid": allow_paid,
+        "accounts": results,
+    }))
+}
+
+fn find_mall_goods(
+    reply: &mallpb::GetMallListBySlotTypeResponse,
+    goods_id: i64,
+) -> Option<mallpb::MallGoods> {
+    reply
+        .goods_list
+        .iter()
+        .filter_map(|raw| mallpb::MallGoods::decode(&raw[..]).ok())
+        .find(|goods| goods.goods_id == goods_id)
+}
+
+async fn mall_buy_account(
+    session: &Session,
+    slot_type: i32,
+    goods_id: i64,
+    count: i64,
+    allow_paid: bool,
+    dry_run: bool,
+) -> Value {
+    let client = &session.client;
+    let mut errors = Vec::new();
+    if !matches!(slot_type, 1 | 5) {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["mall_buy.slot_type 仅支持 1（普通礼包）或 5（限时特惠）"],
+        });
+    }
+    let scene_id = if slot_type == 5 { 1 } else { 0 };
+    let reply = match shop::mall_list_with(client, slot_type, slot_type == 5, scene_id).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            errors.push(format!("读取商城分区失败: {error:#}"));
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "bought": 0,
+                "errors": errors,
+            });
+        }
+    };
+
+    let Some(goods) = find_mall_goods(&reply, goods_id) else {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": format!("当前分区没有商品 {goods_id}，请刷新后重试"),
+        });
+    };
+    let Some(price) = parse_mall_price(&goods.price) else {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["商城价格数据畸形，已停止下单"],
+        });
+    };
+    let Some((_, bought, limit)) = parse_mall_limit(&goods.limit) else {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["商城限购数据畸形，已停止下单"],
+        });
+    };
+    let now = crate::store::now_secs();
+    if goods.end_time > 0 && goods.end_time <= now + 30 {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "商品即将结束，请刷新分区后重试",
+        });
+    }
+    if goods.promotion_end_time > 0 && goods.promotion_end_time <= now + 30 {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "商品限时优惠即将结束，请刷新分区后重试",
+        });
+    }
+    let is_free = price.amount == 0 && goods.is_free;
+    if goods.is_free && price.amount != 0 {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["商城免费标记与报价不一致，已停止下单"],
+        });
+    }
+    if !goods.is_free && (goods.price.is_empty() || (price.currency_id == 0 && price.amount != 0)) {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["商城报价缺少货币或价格字段，已停止下单"],
+        });
+    }
+    if goods.is_limited && goods.limit.is_empty() {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": ["商城限购商品缺少限购额度，已停止下单"],
+        });
+    }
+    if goods.ad_only
+        || goods.ad_id > 0
+        || goods.share.as_ref().is_some_and(|share| share.share_only)
+    {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "广告/分享礼包需在游戏内完成对应条件，本工具不自动代领",
+        });
+    }
+    if goods.is_owned {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "商品已拥有",
+        });
+    }
+    if limit > 0 && bought >= limit {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "商品已达限购上限",
+        });
+    }
+    if limit > 0 && bought + count > limit {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "errors": [format!("剩余限购不足：已购 {bought}，限购 {limit}，本次请求 {count}")],
+        });
+    }
+    if !is_free && !allow_paid {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "bought": 0,
+            "skipped": true,
+            "reason": "付费商品需显式 allow_paid=true 才会下单",
+            "price": { "currency_id": price.currency_id, "amount": price.amount },
+        });
+    }
+    if !is_free && price.amount > 0 {
+        if let Err(error) = ensure_gold_bean_balance(client, &price, count).await {
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "bought": 0,
+                "errors": [format!("{error:#}")],
+            });
+        }
+    }
+
+    if dry_run {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "goods_id": goods_id,
+            "goods_name": goods.name,
+            "would_buy": count,
+            "bought": 0,
+            "price": { "currency_id": price.currency_id, "amount": price.amount },
+            "limit": { "bought": bought, "limit": limit },
+        });
+    }
+
+    let request = mallpb::PurchaseRequest {
+        goods_id: i32::try_from(goods_id).unwrap_or(0),
+        count: i32::try_from(count).unwrap_or(0),
+    };
+    match session
+        .write_throttle
+        .run(|| shop::mall_purchase(client, request))
+        .await
+    {
+        Ok(reply) => match check_mall_receipt(&goods, count, &reply) {
+            Ok(reward_verified) => json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "goods_id": goods_id,
+                "goods_name": goods.name,
+                "bought": count,
+                "reward_verified": reward_verified,
+                "pending_review": false,
+                "errors": Vec::<String>::new(),
+            }),
+            Err(reason) => json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "goods_id": goods_id,
+                "goods_name": goods.name,
+                "bought": 0,
+                "pending_review": true,
+                "errors": [reason],
+            }),
+        },
+        Err(error) => json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "goods_id": goods_id,
+            "bought": 0,
+            "errors": [format!("商城下单失败: {error:#}")],
+        }),
+    }
+}
+
+struct FriendItemRequest<'a> {
+    host_gid: Option<i64>,
+    friend_name: Option<&'a str>,
+    item_id: i64,
+    item_name: &'a str,
+    interval_hours: i64,
+    dry_run: bool,
+}
+
+fn decode_mall_reward_items(raw_items: &[prost::bytes::Bytes]) -> Option<Vec<corepb::Item>> {
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let item = corepb::Item::decode(&raw[..]).ok()?;
+        if item.id <= 0 || item.count <= 0 {
+            return None;
+        }
+        items.push(item);
+    }
+    Some(items)
+}
+
+/// 校验商城购买回执：商品 ID、数量与奖励明细必须与下单内容一致。
+///
+/// 返回 `Ok(true)` 表示带奖励明细且已逐项核对；`Ok(false)` 表示服务端未回传
+/// 奖励明细，但数量回执与请求完全一致；`Err` 表示回执矛盾或不完整。
+fn check_mall_receipt(
+    goods: &mallpb::MallGoods,
+    count: i64,
+    reply: &mallpb::PurchaseResponse,
+) -> Result<bool, String> {
+    if reply.goods_id != goods.goods_id {
+        return Err(format!(
+            "商城回执商品 ID 不匹配：期望 {}，实际 {}",
+            goods.goods_id, reply.goods_id
+        ));
+    }
+    let units = i64::from(reply.count);
+    if units != 1 && units != count {
+        return Err(format!("商城回执数量异常：期望 1 或 {count}，实际 {units}"));
+    }
+    if reply.reward_items.is_empty() {
+        return if units == count {
+            Ok(false)
+        } else {
+            Err("商城回执缺少奖励明细，且数量仅为成功标记，无法核对实际到账".to_string())
+        };
+    }
+    let Some(delivery) = decode_mall_reward_items(&reply.reward_items) else {
+        return Err("商城回执奖励明细无法解析，已标记待人工核对".to_string());
+    };
+    let mut remaining: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for raw in &goods.item_ids {
+        let Ok(item) = corepb::Item::decode(&raw[..]) else {
+            return Err("商城商品奖励定义无法解析，已停止核对".to_string());
+        };
+        if item.id <= 0 || item.count <= 0 {
+            return Err("商城商品奖励定义畸形，已停止核对".to_string());
+        }
+        let total = item
+            .count
+            .checked_mul(count)
+            .ok_or_else(|| "商城商品奖励数量溢出".to_string())?;
+        *remaining.entry(item.id).or_default() += total;
+    }
+    if remaining.is_empty() {
+        return Err("商城商品未声明奖励明细，但回执携带奖励，无法核对".to_string());
+    }
+    for item in delivery {
+        let Some(amount) = remaining.get_mut(&item.id) else {
+            return Err(format!("商城回执包含未声明的奖励物品 {}", item.id));
+        };
+        *amount -= item.count;
+    }
+    if remaining.values().any(|amount| *amount != 0) {
+        return Err("商城回执奖励数量与商品定义不一致，已标记待人工核对".to_string());
+    }
+    Ok(true)
+}
+
+async fn friend_item_account(
+    state: &Arc<ApiState>,
+    session: &Session,
+    request: &FriendItemRequest<'_>,
+) -> Value {
+    let FriendItemRequest {
+        host_gid,
+        friend_name,
+        item_id,
+        item_name,
+        interval_hours,
+        dry_run,
+    } = *request;
+    let mut errors = Vec::new();
+    let (target_gid, target_name) =
+        match routine::resolve_friend_target(state, session, host_gid, friend_name).await {
+            Ok(target) => target,
+            Err(error) => {
+                return json!({
+                    "account_id": session.account_id,
+                    "nickname": session.nickname,
+                    "used": 0,
+                    "errors": [format!("解析目标好友失败: {error:#}")],
+                });
+            }
+        };
+    if target_gid == session.gid {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "target_gid": target_gid,
+            "target_name": target_name,
+            "used": 0,
+            "skipped": true,
+            "reason": "目标好友与当前账号相同，已跳过",
+        });
+    }
+    let bag = match farm::bag(&session.client).await {
+        Ok(bag) => bag,
+        Err(error) => {
+            return json!({
+                "account_id": session.account_id,
+                "nickname": session.nickname,
+                "target_gid": target_gid,
+                "target_name": target_name,
+                "used": 0,
+                "errors": [format!("读取背包失败: {error:#}")],
+            });
+        }
+    };
+    let stacks: Vec<&corepb::Item> = bag
+        .item_bag
+        .as_ref()
+        .map(|bag| {
+            bag.items
+                .iter()
+                .filter(|item| item.id == item_id && item.count > 0 && !item.is_locked)
+                .collect()
+        })
+        .unwrap_or_default();
+    if stacks.len() != 1 {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "target_gid": target_gid,
+            "target_name": target_name,
+            "item_id": item_id,
+            "available": stacks.iter().map(|item| item.count).sum::<i64>(),
+            "used": 0,
+            "skipped": true,
+            "reason": if stacks.is_empty() {
+                format!("背包中没有可用的{item_name}")
+            } else {
+                format!("{item_name}存在多个堆叠，无法精确核对 UID")
+            },
+        });
+    }
+    let stack = stacks[0];
+    if stack.uid <= 0 {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "target_gid": target_gid,
+            "target_name": target_name,
+            "used": 0,
+            "errors": [format!("{item_name}缺少可核对的背包 UID")],
+        });
+    }
+    if dry_run {
+        return json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "target_gid": target_gid,
+            "target_name": target_name,
+            "item_id": item_id,
+            "item_name": item_name,
+            "available": stack.count,
+            "would_use": 1,
+            "used": 0,
+            "next_available_in_hours": interval_hours,
+        });
+    }
+
+    let request_item = corepb::Item {
+        id: item_id,
+        count: 1,
+        uid: stack.uid,
+        ..Default::default()
+    };
+    let target = qqfarm_proto::gamepb::itempb::UseTarget {
+        host_gid: target_gid,
+        land_ids: Vec::new(),
+        use_config_id: 0,
+    };
+    let client = &session.client;
+    match session
+        .write_throttle
+        .run(|| farm::use_item_on(client, request_item.clone(), Some(target.clone())))
+        .await
+    {
+        Ok(reply) => {
+            let exact = reply.used_items.len() == 1
+                && reply.used_items[0].id == item_id
+                && reply.used_items[0].count == 1
+                && (reply.used_items[0].uid == 0 || reply.used_items[0].uid == stack.uid);
+            if exact {
+                json!({
+                    "account_id": session.account_id,
+                    "nickname": session.nickname,
+                    "target_gid": target_gid,
+                    "target_name": target_name,
+                    "item_id": item_id,
+                    "item_name": item_name,
+                    "used": 1,
+                    "next_available_in_hours": interval_hours,
+                })
+            } else {
+                errors.push(format!(
+                    "{item_name}使用回执不完整，实际效果以游戏为准，请刷新背包核对"
+                ));
+                json!({
+                    "account_id": session.account_id,
+                    "nickname": session.nickname,
+                    "target_gid": target_gid,
+                    "target_name": target_name,
+                    "item_id": item_id,
+                    "item_name": item_name,
+                    "used": 0,
+                    "pending_review": true,
+                    "errors": errors,
+                })
+            }
+        }
+        Err(error) => json!({
+            "account_id": session.account_id,
+            "nickname": session.nickname,
+            "target_gid": target_gid,
+            "target_name": target_name,
+            "item_id": item_id,
+            "item_name": item_name,
+            "used": 0,
+            "errors": [format!("使用{item_name}失败: {error:#}")],
+        }),
+    }
 }
 
 // ==================== 5. 农场神秘商人自动检查与购买 ====================
@@ -1846,10 +3497,8 @@ async fn mystery_shop_buy_one(
         });
     };
 
-    let active = reply.active
-        && !npc.purchased
-        && npc.npc_id > 0
-        && (end_time == 0 || end_time > now);
+    let active =
+        reply.active && !npc.purchased && npc.npc_id > 0 && (end_time == 0 || end_time > now);
     if !active {
         return json!({
             "account_id": session.account_id,
@@ -2276,6 +3925,250 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_friend_item_ids_and_intervals() {
+        assert_eq!(friend_item_interval_hours(FRIEND_ITEM_RABBIT), Some(1));
+        assert_eq!(friend_item_interval_hours(FRIEND_ITEM_ONION), Some(4));
+        assert_eq!(friend_item_interval_hours(6013), None);
+    }
+
+    #[test]
+    fn fertilizer_refill_tracker_isolates_accounts_and_clears_on_confirmation() {
+        let tracker = FertilizerRefillTracker::default();
+        tracker.put(
+            "acc-1",
+            80001,
+            PendingRefill {
+                before: 10,
+                count: 2,
+                attempts: 1,
+                retry_at: 100,
+            },
+        );
+        let pending = tracker.pending_for("acc-1");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[&80001].count, 2);
+        assert_eq!(pending[&80001].attempts, 1);
+        assert!(tracker.pending_for("acc-2").is_empty());
+
+        tracker.clear("acc-1", 80001);
+        assert!(tracker.pending_for("acc-1").is_empty());
+    }
+
+    #[test]
+    fn computes_fertilizer_capacity_from_container_seconds() {
+        let bag = itempb::BagReply {
+            item_bag: Some(corepb::ItemBag {
+                items: vec![
+                    corepb::Item {
+                        id: FERTILIZER_CONTAINER_NORMAL,
+                        count: 980 * 3600,
+                        ..Default::default()
+                    },
+                    corepb::Item {
+                        id: FERTILIZER_CONTAINER_ORGANIC,
+                        count: 990 * 3600,
+                        ..Default::default()
+                    },
+                ],
+            }),
+        };
+        assert_eq!(fertilizer_container_seconds(&bag), (980 * 3600, 990 * 3600));
+        assert_eq!(fertilizer_capacity(FertilizerKind::Normal, 4, &bag), 2);
+        assert_eq!(fertilizer_capacity(FertilizerKind::Normal, 8, &bag), 1);
+        assert_eq!(fertilizer_capacity(FertilizerKind::Organic, 1, &bag), 0);
+    }
+
+    #[test]
+    fn parses_mall_price_and_limit_strictly() {
+        // corepb.Item { id: 1005, count: 120 }
+        let price = parse_mall_price(&[0x08, 0xed, 0x07, 0x10, 0x78]).unwrap();
+        assert_eq!(price.currency_id, 1005);
+        assert_eq!(price.amount, 120);
+        assert!(parse_mall_price(&[0x08, 0xed]).is_none());
+        assert!(parse_mall_price(&[0x10, 0x01, 0x08, 0x01]).is_some());
+
+        let (limit_type, bought, limit) =
+            parse_mall_limit(&[0x08, 0x01, 0x10, 0x01, 0x18, 0x03]).unwrap();
+        assert_eq!((limit_type, bought, limit), (1, 1, 3));
+        assert!(parse_mall_limit(&[0x08, 0x01, 0x08, 0x02]).is_none());
+    }
+
+    #[test]
+    fn mall_receipt_verifies_rewards_and_rejects_mismatch() {
+        let item = |id: i64, count: i64| {
+            let mut raw = Vec::new();
+            corepb::Item {
+                id,
+                count,
+                ..Default::default()
+            }
+            .encode(&mut raw)
+            .unwrap();
+            raw
+        };
+        let goods = mallpb::MallGoods {
+            goods_id: 9001,
+            item_ids: vec![item(1001, 10).into(), item(1005, 2).into()],
+            ..Default::default()
+        };
+        let reply = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 1,
+            reward_items: vec![item(1001, 20).into(), item(1005, 4).into()],
+            ..Default::default()
+        };
+        assert_eq!(check_mall_receipt(&goods, 2, &reply), Ok(true));
+
+        let count_only = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 2,
+            reward_items: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(check_mall_receipt(&goods, 2, &count_only), Ok(false));
+
+        let success_bit = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 1,
+            reward_items: Vec::new(),
+            ..Default::default()
+        };
+        assert!(check_mall_receipt(&goods, 2, &success_bit).is_err());
+
+        let short = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 1,
+            reward_items: vec![item(1001, 20).into()],
+            ..Default::default()
+        };
+        assert!(check_mall_receipt(&goods, 2, &short).is_err());
+
+        let extra = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 1,
+            reward_items: vec![
+                item(1001, 20).into(),
+                item(1005, 4).into(),
+                item(9999, 1).into(),
+            ],
+            ..Default::default()
+        };
+        assert!(check_mall_receipt(&goods, 2, &extra).is_err());
+
+        let malformed = mallpb::PurchaseResponse {
+            goods_id: 9001,
+            count: 1,
+            reward_items: vec![prost::bytes::Bytes::from_static(&[0xff, 0xff])],
+            ..Default::default()
+        };
+        assert!(check_mall_receipt(&goods, 2, &malformed).is_err());
+
+        let wrong_goods = mallpb::PurchaseResponse {
+            goods_id: 9002,
+            count: 2,
+            ..Default::default()
+        };
+        assert!(check_mall_receipt(&goods, 2, &wrong_goods).is_err());
+    }
+
+    #[test]
+    fn gold_bean_amount_requires_single_valid_stack() {
+        let bag_with = |items: Vec<corepb::Item>| itempb::BagReply {
+            item_bag: Some(corepb::ItemBag { items }),
+        };
+        assert_eq!(
+            farm::gold_bean_amount(&bag_with(vec![corepb::Item {
+                id: 1005,
+                count: 320,
+                ..Default::default()
+            }])),
+            Some(320)
+        );
+        assert_eq!(
+            farm::gold_bean_amount(&bag_with(vec![
+                corepb::Item {
+                    id: 1005,
+                    count: 1,
+                    ..Default::default()
+                },
+                corepb::Item {
+                    id: 1005,
+                    count: 2,
+                    ..Default::default()
+                },
+            ])),
+            None
+        );
+        assert_eq!(
+            farm::gold_bean_amount(&bag_with(vec![corepb::Item {
+                id: 1005,
+                count: 3,
+                is_locked: true,
+                ..Default::default()
+            }])),
+            None
+        );
+        assert_eq!(
+            farm::gold_bean_amount(&bag_with(vec![corepb::Item {
+                id: 1005,
+                count: -1,
+                ..Default::default()
+            }])),
+            None
+        );
+    }
+
+    #[test]
+    fn mall_goods_lookup_skips_malformed_rows() {
+        let target = mallpb::MallGoods {
+            goods_id: 9001,
+            name: "限时礼包".to_string(),
+            is_free: true,
+            ..Default::default()
+        };
+        let reply = mallpb::GetMallListBySlotTypeResponse {
+            goods_list: vec![vec![0xff, 0xff].into(), target.encode_to_vec().into()],
+            timestamp: 0,
+        };
+        let found = find_mall_goods(&reply, 9001).unwrap();
+        assert_eq!(found.name, "限时礼包");
+        assert!(find_mall_goods(&reply, 9002).is_none());
+    }
+
+    #[test]
+    fn travel_events_deduplicate_by_gid_and_event_id() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(record_travel_event(dir.path(), 10001, "settle:10001:42").unwrap());
+        assert!(!record_travel_event(dir.path(), 10001, "settle:10001:42").unwrap());
+        assert!(record_travel_event(dir.path(), 10002, "settle:10001:42").unwrap());
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("travel_events.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["events"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn beijing_day_and_civil_calendar_are_consistent() {
+        // 1970-01-01 为 Unix 纪元；北京时间当天应为 1970-01-01。
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        // 2026-12-15 对应的公历日序（UTC 天数）校验闰年与跨年。
+        assert_eq!(civil_from_days(20_802), (2026, 12, 15));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(beijing_day().len(), 10);
+        assert!(beijing_day().starts_with("20"));
+    }
+
+    #[test]
+    fn travel_request_token_is_stable_per_day_and_peer() {
+        let a = travel_request_token(1001, 2002, 3003);
+        let b = travel_request_token(1001, 2002, 3003);
+        assert_eq!(a, b);
+        assert_ne!(a, travel_request_token(1001, 2002, 3004));
+        assert_ne!(a, travel_request_token(1001, 2003, 3003));
+    }
+
+    #[test]
     fn parses_fertilizer_aliases() {
         assert_eq!(parse_fertilizer_id(None).unwrap(), 1011);
         assert_eq!(parse_fertilizer_id(Some(&json!(1011))).unwrap(), 1011);
@@ -2323,8 +4216,7 @@ mod tests {
         assert_eq!(animal.id, 60003);
         assert_eq!(g.id, 2);
 
-        let (cheap, cg) =
-            pick_ranch_shop_animal(&goods, 1, RanchStockStrategy::Cheapest).unwrap();
+        let (cheap, cg) = pick_ranch_shop_animal(&goods, 1, RanchStockStrategy::Cheapest).unwrap();
         assert_eq!(cheap.id, 60001);
         assert_eq!(cg.id, 1);
 
@@ -2466,9 +4358,12 @@ mod tests {
         assert!(all_p.allows(1002));
         assert!(all_p.allows(1005));
 
-        let custom_p =
-            MysteryCurrencyPolicy::parse(&["gold".to_string(), "点券".to_string(), "1005".to_string()])
-                .unwrap();
+        let custom_p = MysteryCurrencyPolicy::parse(&[
+            "gold".to_string(),
+            "点券".to_string(),
+            "1005".to_string(),
+        ])
+        .unwrap();
         assert!(custom_p.allows(1001));
         assert!(custom_p.allows(1002));
         assert!(custom_p.allows(1005));
@@ -2480,10 +4375,30 @@ mod tests {
     #[test]
     fn splits_sell_batches_respecting_limit_and_unique_ids() {
         let items = vec![
-            corepb::Item { id: 40001, count: 10, uid: 1, ..Default::default() },
-            corepb::Item { id: 40001, count: 5, uid: 2, ..Default::default() },
-            corepb::Item { id: 40307, count: 20, uid: 3, ..Default::default() },
-            corepb::Item { id: 40002, count: 8, uid: 4, ..Default::default() },
+            corepb::Item {
+                id: 40001,
+                count: 10,
+                uid: 1,
+                ..Default::default()
+            },
+            corepb::Item {
+                id: 40001,
+                count: 5,
+                uid: 2,
+                ..Default::default()
+            },
+            corepb::Item {
+                id: 40307,
+                count: 20,
+                uid: 3,
+                ..Default::default()
+            },
+            corepb::Item {
+                id: 40002,
+                count: 8,
+                uid: 4,
+                ..Default::default()
+            },
         ];
         let batches = split_sell_batches(&items, 2);
         assert_eq!(batches.len(), 3);
@@ -2501,15 +4416,41 @@ mod tests {
         let now = 1_800_000_000;
         let farm_bag = vec![
             // 普通草莓果实 -> 应选
-            corepb::Item { id: 40001, count: 12, uid: 101, ..Default::default() },
+            corepb::Item {
+                id: 40001,
+                count: 12,
+                uid: 101,
+                ..Default::default()
+            },
             // 已锁定的普通红薯果实 -> 排除
-            corepb::Item { id: 40307, count: 8, uid: 102, is_locked: true, ..Default::default() },
+            corepb::Item {
+                id: 40307,
+                count: 8,
+                uid: 102,
+                is_locked: true,
+                ..Default::default()
+            },
             // 黄金果实 -> 默认排除，开启 include_golden_fruits 后才选
-            corepb::Item { id: 1046024, count: 3, uid: 103, ..Default::default() },
+            corepb::Item {
+                id: 1046024,
+                count: 3,
+                uid: 103,
+                ..Default::default()
+            },
             // 种子 -> 排除
-            corepb::Item { id: 20001, count: 50, uid: 104, ..Default::default() },
+            corepb::Item {
+                id: 20001,
+                count: 50,
+                uid: 104,
+                ..Default::default()
+            },
             // 牧草 -> 排除
-            corepb::Item { id: 7001, count: 100, uid: 105, ..Default::default() },
+            corepb::Item {
+                id: 7001,
+                count: 100,
+                uid: 105,
+                ..Default::default()
+            },
         ];
         let ordinary_farm = select_farm_sell_items(&farm_bag, false, now);
         assert_eq!(ordinary_farm.len(), 1);
@@ -2522,25 +4463,71 @@ mod tests {
         let sellable_show = |cid: i64, cnt: i64| {
             Some(ranchpb::ItemShow {
                 sell_cond: vec![],
-                sells: vec![ranchpb::ItemEntry { id: cid, count: cnt }],
+                sells: vec![ranchpb::ItemEntry {
+                    id: cid,
+                    count: cnt,
+                }],
                 cond_sells: vec![],
             })
         };
         let ranch_bag = vec![
             // 普通鸡蛋 -> 应选
-            ranchpb::Item { id: 1060001, count: 20, uid: 201, show: sellable_show(1007, 1), ..Default::default() },
+            ranchpb::Item {
+                id: 1060001,
+                count: 20,
+                uid: 201,
+                show: sellable_show(1007, 1),
+                ..Default::default()
+            },
             // 普通成熟鸡 -> 应选
-            ranchpb::Item { id: 2060001, count: 2, uid: 202, show: sellable_show(1007, 3), ..Default::default() },
+            ranchpb::Item {
+                id: 2060001,
+                count: 2,
+                uid: 202,
+                show: sellable_show(1007, 3),
+                ..Default::default()
+            },
             // 已锁定普通鸭蛋 -> 排除
-            ranchpb::Item { id: 1060002, count: 5, uid: 203, is_locked: true, show: sellable_show(1007, 54), ..Default::default() },
+            ranchpb::Item {
+                id: 1060002,
+                count: 5,
+                uid: 203,
+                is_locked: true,
+                show: sellable_show(1007, 54),
+                ..Default::default()
+            },
             // 动物幼崽（豪猪，也有 sells） -> 严格排除
-            ranchpb::Item { id: 60013, count: 1, uid: 204, show: sellable_show(1007, 7608), ..Default::default() },
+            ranchpb::Item {
+                id: 60013,
+                count: 1,
+                uid: 204,
+                show: sellable_show(1007, 7608),
+                ..Default::default()
+            },
             // 巨大化动物幼崽 -> 严格排除
-            ranchpb::Item { id: 65009, count: 1, uid: 205, show: sellable_show(1007, 5280), ..Default::default() },
+            ranchpb::Item {
+                id: 65009,
+                count: 1,
+                uid: 205,
+                show: sellable_show(1007, 5280),
+                ..Default::default()
+            },
             // 巨大鸡蛋（换松果） -> 默认排除
-            ranchpb::Item { id: 1065001, count: 4, uid: 206, show: sellable_show(1008, 3), ..Default::default() },
+            ranchpb::Item {
+                id: 1065001,
+                count: 4,
+                uid: 206,
+                show: sellable_show(1008, 3),
+                ..Default::default()
+            },
             // 便便（留给仓鼠驿站） -> 默认排除
-            ranchpb::Item { id: 7002, count: 676, uid: 207, show: sellable_show(1007, 100), ..Default::default() },
+            ranchpb::Item {
+                id: 7002,
+                count: 676,
+                uid: 207,
+                show: sellable_show(1007, 100),
+                ..Default::default()
+            },
         ];
         let ordinary_ranch = select_ranch_sell_items(&ranch_bag, false, false, now);
         assert_eq!(ordinary_ranch.len(), 2);

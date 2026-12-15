@@ -79,6 +79,69 @@ fn parse_items(params: &Value) -> Result<Vec<qqfarm_proto::corepb::Item>> {
     }
     Ok(result)
 }
+
+fn parse_use_target(params: &Value) -> Result<Option<qqfarm_proto::gamepb::itempb::UseTarget>> {
+    let Some(target) = params.get("target").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let host_gid = target
+        .get("host_gid")
+        .and_then(Value::as_i64)
+        .filter(|&gid| gid > 0)
+        .ok_or_else(|| anyhow!("target 缺合法的 host_gid"))?;
+    let land_ids = target
+        .get("land_ids")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    Ok(Some(qqfarm_proto::gamepb::itempb::UseTarget {
+        host_gid,
+        land_ids,
+        use_config_id: target
+            .get("use_config_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    }))
+}
+
+fn parse_travel_luggage(params: &Value) -> Result<qqfarm_proto::farm::panel::Luggage> {
+    let i64_of = |key: &str| params.get(key).and_then(Value::as_i64);
+    let str_of = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let parse_item = |key: &str| -> Result<qqfarm_proto::corepb::Item> {
+        let item = params.get(key).ok_or_else(|| anyhow!("缺少 {key}"))?;
+        Ok(qqfarm_proto::corepb::Item {
+            id: item
+                .get("id")
+                .and_then(Value::as_i64)
+                .filter(|&id| id > 0)
+                .ok_or_else(|| anyhow!("{key}.id 必须为正整数"))?,
+            count: item
+                .get("count")
+                .and_then(Value::as_i64)
+                .filter(|&count| count > 0)
+                .ok_or_else(|| anyhow!("{key}.count 必须为正整数"))?,
+            ..Default::default()
+        })
+    };
+    Ok(qqfarm_proto::farm::panel::Luggage {
+        food: Some(parse_item("food")?),
+        toy: params
+            .get("toy")
+            .filter(|v| !v.is_null())
+            .map(|_| parse_item("toy"))
+            .transpose()?,
+        dog: i64_of("dog").ok_or_else(|| anyhow!("缺少参数 dog"))?,
+        host: i64_of("host"),
+        companion_trip: i64_of("companion_trip").or_else(|| i64_of("companionTrip")),
+        invite: Some(str_of("invite")),
+    })
+}
 fn base64_encode(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
@@ -89,7 +152,9 @@ fn count_non_empty_json_fields(object: &serde_json::Map<String, Value>) -> usize
         .filter(|value| match value {
             Value::Null => false,
             Value::Bool(b) => *b,
-            Value::Number(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0),
+            Value::Number(n) => {
+                n.as_i64() != Some(0) && n.as_u64() != Some(0) && n.as_f64() != Some(0.0)
+            }
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
             Value::Object(m) => !m.is_empty(),
@@ -257,6 +322,19 @@ fn debug_to_json<T: std::fmt::Debug>(message: &T) -> Value {
     let fields = fields.strip_suffix(" }").unwrap_or(fields);
     debug_fields_to_json(fields)
 }
+pub(crate) fn message_to_json<T: prost::Message + std::fmt::Debug>(message: &T) -> Value {
+    let mut bytes = Vec::new();
+    let _ = message.encode(&mut bytes);
+    let mut value = debug_to_json(message);
+    if let Value::Object(object) = &mut value {
+        let non_empty = count_non_empty_json_fields(object);
+        object.insert("ok".to_string(), Value::Bool(true));
+        object.insert("fields".to_string(), json!(non_empty));
+        object.insert("bytes".to_string(), json!(bytes.len()));
+    }
+    value
+}
+
 fn json_of<T: prost::Message + std::fmt::Debug>(message: T) -> Result<Value> {
     let mut bytes = Vec::new();
     message.encode(&mut bytes).context("编码响应失败")?;
@@ -401,8 +479,7 @@ fn enrich_names(category: &str, action: &str, result: &mut Value) {
                             rmap.get_mut("shelves").and_then(|v| v.as_array_mut())
                         {
                             for s in shelves.iter_mut() {
-                                if let Some(lots) =
-                                    s.get_mut("lots").and_then(|v| v.as_array_mut())
+                                if let Some(lots) = s.get_mut("lots").and_then(|v| v.as_array_mut())
                                 {
                                     for lot in lots.iter_mut() {
                                         if let Some(lmap) = lot.as_object_mut() {
@@ -473,8 +550,8 @@ fn compact_land_payload(category: &str, action: &str, result: &mut Value) {
     }
 
     // 2. AllLands / Enter：保留全部可操作字段并计算预计成熟北京时间，剔除冗长的 phases/buff/升级条件（~54 KB -> ~6 KB）。
-    let is_land_read = (category == "farm" && action == "AllLands")
-        || (category == "social" && action == "Enter");
+    let is_land_read =
+        (category == "farm" && action == "AllLands") || (category == "social" && action == "Enter");
     if is_land_read {
         let now = crate::store::now_secs();
         let mut next_mature_at: Option<i64> = None;
@@ -782,7 +859,8 @@ async fn dispatch_inner(
                         .into_iter()
                         .next()
                         .ok_or_else(|| anyhow!("缺少 item"))?;
-                    json_of(farm::use_item(client, item).await?)
+                    let target = parse_use_target(params)?;
+                    json_of(farm::use_item_on(client, item, target).await?)
                 }
                 "BatchUse" => json_of(farm::batch_use(client, items).await?),
                 _ => json_of(farm::sell(client, items).await?),
@@ -824,7 +902,10 @@ async fn dispatch_inner(
             let mut val = json_of(decoded)?;
             if detail {
                 if let Some(obj) = val.as_object_mut() {
-                    obj.insert("raw_wire_base64".to_string(), json!(base64_encode(&raw_bytes)));
+                    obj.insert(
+                        "raw_wire_base64".to_string(),
+                        json!(base64_encode(&raw_bytes)),
+                    );
                 }
             }
             Ok(val)
@@ -840,22 +921,25 @@ async fn dispatch_inner(
             .await?,
         ),
         ("shop", "GetMallListBySlotType") => {
-            if let Some(scene_id) = i32_of("global_scene_id").filter(|&id| id > 0) {
+            let slot_type = i32_of("slot_type").unwrap_or(1);
+            let scene_id = i32_of("global_scene_id").filter(|&id| id > 0);
+            if scene_id == Some(2) {
                 let is_manual_open = params
                     .get("is_manual_open")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                json_of(
-                    shop::ranch_mall_list(
-                        client,
-                        i32_of("slot_type").unwrap_or(6),
-                        is_manual_open,
-                        scene_id,
-                    )
-                    .await?,
-                )
+                json_of(shop::ranch_mall_list(client, slot_type, is_manual_open, 2).await?)
+            } else if slot_type == 5 {
+                json_of(shop::mall_list_with(client, 5, true, 1).await?)
             } else {
-                json_of(shop::mall_list(client, i32_of("slot_type").unwrap_or(0)).await?)
+                let is_manual_open = params
+                    .get("is_manual_open")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                json_of(
+                    shop::mall_list_with(client, slot_type, is_manual_open, scene_id.unwrap_or(0))
+                        .await?,
+                )
             }
         }
         ("shop", "Purchase") => {
@@ -1066,6 +1150,94 @@ async fn dispatch_inner(
         ("activity", "CheckCanShare") => json_of(activity::check_can_share(client).await?),
         ("activity", "ReportShare") => json_of(activity::report_share(client).await?),
         ("activity", "ClaimShareReward") => json_of(activity::claim_share_reward(client).await?),
+        ("activity", "GetTravelInfo") => json_of(qqfarm_api::travel::travel_info(client).await?),
+        ("activity", "ClaimInitialItem") => {
+            json_of(qqfarm_api::travel::claim_initial_item(client).await?)
+        }
+        ("activity", "PlaceItem") => {
+            let request = parse_travel_luggage(params)?;
+            json_of(qqfarm_api::travel::place_item(client, request).await?)
+        }
+        ("activity", "ClaimLetter") => {
+            json_of(qqfarm_api::travel::claim_letter(client, need_i64("letter")?).await?)
+        }
+        ("activity", "ClaimSettle") => json_of(qqfarm_api::travel::claim_settle(client).await?),
+        ("activity", "GetDiaries") => json_of(
+            qqfarm_api::travel::diaries(client, i64_of("cursor").filter(|&cursor| cursor > 0))
+                .await?,
+        ),
+        ("activity", "GetMap") => json_of(qqfarm_api::travel::travel_map(client).await?),
+        ("activity", "ListSentInvites") => {
+            json_of(qqfarm_api::travel::list_sent_invites(client).await?)
+        }
+        ("activity", "ListReceivedInvites") => {
+            json_of(qqfarm_api::travel::list_received_invites(client).await?)
+        }
+        ("activity", "SendInvite") => {
+            json_of(qqfarm_api::travel::send_invite(client, i64_list("gids")).await?)
+        }
+        ("activity", "BuyGoods") => json_of(
+            qqfarm_api::travel::buy_food(
+                client,
+                need_i64("goods")?,
+                i64_of("quantity").unwrap_or(1),
+            )
+            .await?,
+        ),
+        ("activity", "GetDailyQuota") => json_of(qqfarm_api::travel::daily_quota(client).await?),
+        ("activity", "GetCardInbox") => json_of(qqfarm_api::travel::card_inbox(client).await?),
+        ("activity", "GetFriendCardCounts") => {
+            json_of(qqfarm_api::travel::friend_card_counts(client, need_i64("id")?).await?)
+        }
+        ("activity", "UnlockCardByFragment") => {
+            json_of(qqfarm_api::travel::unlock_card_by_fragment(client, need_i64("id")?).await?)
+        }
+        ("activity", "ClearNewCards") => {
+            let mut ids = Vec::new();
+            for raw in i64_list("ids") {
+                ids.push(u32::try_from(raw).context("id 超出 uint32 范围")?);
+            }
+            json_of(qqfarm_api::travel::clear_new_cards(client, ids).await?)
+        }
+        ("activity", "GiftCard") => json_of(
+            qqfarm_api::travel::gift_card(
+                client,
+                str_of("request"),
+                need_i64("gid")?,
+                need_i64("id")?,
+            )
+            .await?,
+        ),
+        ("activity", "RequestCard") => json_of(
+            qqfarm_api::travel::request_card(
+                client,
+                str_of("request"),
+                need_i64("gid")?,
+                need_i64("id")?,
+            )
+            .await?,
+        ),
+        ("activity", "ClaimCardGift") => {
+            json_of(qqfarm_api::travel::claim_card_gift(client, str_of("message")).await?)
+        }
+        ("activity", "AgreeCardRequest") => {
+            json_of(qqfarm_api::travel::agree_card_request(client, str_of("message")).await?)
+        }
+        ("activity", "RejectCardRequest") => {
+            json_of(qqfarm_api::travel::reject_card_request(client, str_of("message")).await?)
+        }
+        ("activity", "GetCardBook") => json_of(
+            qqfarm_api::travel::card_book(client, i32_of("category").unwrap_or(0), i32_of("book"))
+                .await?,
+        ),
+        ("activity", "ClaimBookProgressReward") => json_of(
+            qqfarm_api::travel::claim_book_progress_reward(
+                client,
+                need_i64("reward")?,
+                i32_of("book").unwrap_or(0),
+            )
+            .await?,
+        ),
 
         // ── 牧场 ──
         ("ranch", "GetRanchDetail") => {
@@ -1074,7 +1246,7 @@ async fn dispatch_inner(
             let reply = match ranch::get_ranch_detail(client, host_gid, &inst_ids).await {
                 Ok(r) => r,
                 Err(_) if host_gid == client.gid() => {
-                    let _ = ranch::player_scene_login(client, 2).await;
+                    ranch::player_scene_login(client, 2).await?;
                     ranch::get_ranch_detail(client, host_gid, &inst_ids).await?
                 }
                 Err(err) => return Err(err),
@@ -1210,9 +1382,10 @@ async fn dispatch_inner(
             )
             .await?,
         ),
-        ("ranch", "PlayerSceneLogin") => json_of(
-            ranch::player_scene_login(client, i32_of("global_scene_id").unwrap_or(2)).await?,
-        ),
+        ("ranch", "PlayerSceneLogin") => {
+            let scene_id = i32_of("global_scene_id").unwrap_or(2);
+            json_of(ranch::player_scene_login(client, scene_id).await?)
+        }
 
         // ── 其他 ──
         ("misc", "GetIllustratedListV2") => {

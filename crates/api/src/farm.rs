@@ -13,11 +13,7 @@ use crate::{DeviceProfile, GameClient, UserState};
 /// 客户端 1.15 起把登录拆成 `PlayerLogin` + `PlayerSceneLogin(1)` 两段；
 /// 1.18 客户端继续发旧版 `Login` 会被网关按过期客户端踢下线（code=10）。
 fn uses_player_scene_login(client_version: &str) -> bool {
-    let base = client_version
-        .trim()
-        .split('_')
-        .next()
-        .unwrap_or_default();
+    let base = client_version.trim().split('_').next().unwrap_or_default();
     let mut parts = base.split('.');
     let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -96,6 +92,7 @@ pub async fn login(client: &GameClient) -> Result<UserState> {
         name: basic.name.clone(),
         level: i32::try_from(basic.level).unwrap_or(i32::MAX),
         gold: basic.gold,
+        gold_bean: None,
         exp: basic.exp,
         open_id: basic.open_id.clone(),
     };
@@ -198,10 +195,7 @@ pub async fn all_lands(client: &GameClient) -> Result<plantpb::AllLandsReply> {
 }
 
 /// 查指定农场主的全部地块。
-pub async fn all_lands_for(
-    client: &GameClient,
-    host_gid: i64,
-) -> Result<plantpb::AllLandsReply> {
+pub async fn all_lands_for(client: &GameClient, host_gid: i64) -> Result<plantpb::AllLandsReply> {
     let request = plantpb::AllLandsRequest { host_gid };
     client.call(service::PLANT, "AllLands", &request).await
 }
@@ -438,7 +432,9 @@ pub async fn get_bag(client: &GameClient) -> Result<itempb::BagReply> {
 }
 
 /// 查牧场背包（`global_scene_id = 2`：幼崽、产物、罐头等）。
-pub async fn get_ranch_bag(client: &GameClient) -> Result<qqfarm_proto::gamepb::ranchpb::GetBagReply> {
+pub async fn get_ranch_bag(
+    client: &GameClient,
+) -> Result<qqfarm_proto::gamepb::ranchpb::GetBagReply> {
     let request = qqfarm_proto::gamepb::ranchpb::GetBagRequest {
         global_scene_id: 2,
         tab_id: 0,
@@ -448,8 +444,43 @@ pub async fn get_ranch_bag(client: &GameClient) -> Result<qqfarm_proto::gamepb::
 
 /// 使用单个道具。
 pub async fn use_item(client: &GameClient, item: corepb::Item) -> Result<itempb::UseReply> {
-    let request = itempb::UseRequest { item: Some(item) };
+    use_item_on(client, item, None).await
+}
+
+/// 对指定好友农场使用单个道具（`UseRequest.target.host_gid`）。
+pub async fn use_item_on(
+    client: &GameClient,
+    item: corepb::Item,
+    target: Option<itempb::UseTarget>,
+) -> Result<itempb::UseReply> {
+    let request = itempb::UseRequest {
+        item: Some(item),
+        target,
+    };
     client.call(service::ITEM, "Use", &request).await
+}
+
+/// 从背包解析金豆豆余额：必须恰好存在一条有效 `1005` 堆叠，否则返回 `None`。
+pub fn gold_bean_amount(reply: &itempb::BagReply) -> Option<i64> {
+    let items = reply.item_bag.as_ref()?.items.as_slice();
+    let mut found: Option<i64> = None;
+    for item in items.iter().filter(|item| item.id == 1005) {
+        if item.is_locked || item.count < 0 || found.is_some() {
+            return None;
+        }
+        found = Some(item.count);
+    }
+    found
+}
+
+/// 刷新会话中的金豆豆余额（背包中恰好一条有效 1005 记录时才会更新）。
+pub async fn refresh_gold_bean(client: &GameClient) -> Result<Option<i64>> {
+    let reply = bag(client).await?;
+    let amount = gold_bean_amount(&reply);
+    if let Some(value) = amount {
+        client.set_gold_bean(value);
+    }
+    Ok(amount)
 }
 
 /// 批量使用道具。

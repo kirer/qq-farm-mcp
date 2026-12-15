@@ -215,14 +215,29 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
                 .is_some_and(|entry| entry.writes);
 
             debug!(target: "mcp", "调用 {category}.{action} (writes={is_write})");
-            if is_write {
+            let result = if is_write {
                 session
                     .write_throttle
                     .run(|| crate::dispatch::dispatch(&session.client, category, action, &params))
                     .await
             } else {
                 crate::dispatch::dispatch(&session.client, category, action, &params).await
+            };
+            if category == "ranch" && action == "PlayerSceneLogin" && result.is_ok() {
+                if let Some(scene_id) = params.get("global_scene_id").and_then(|v| v.as_i64()) {
+                    crate::routine::mark_scene(&session, scene_id as i32).await;
+                }
             }
+            if category == "ranch" && action == "GetRanchDetail" && result.is_ok() {
+                let host = params
+                    .get("host_gid")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| session.client.gid());
+                if host == session.client.gid() {
+                    crate::routine::mark_scene(&session, 2).await;
+                }
+            }
+            result
         }
     }
 }
@@ -298,7 +313,9 @@ async fn handle_workflows_run(args: &Value, state: &Arc<ApiState>) -> anyhow::Re
     let dry_run = bool_arg(args, "dry_run", false);
 
     if id.is_some() && has_steps {
-        anyhow::bail!("workflows_run 请只传 id（执行已有工作流）或 steps（临时即席执行），不要同时传入");
+        anyhow::bail!(
+            "workflows_run 请只传 id（执行已有工作流）或 steps（临时即席执行），不要同时传入"
+        );
     }
 
     if let Some(id) = id {
@@ -310,8 +327,9 @@ async fn handle_workflows_run(args: &Value, state: &Arc<ApiState>) -> anyhow::Re
     }
 
     if let Some(raw_steps) = args.get("steps") {
-        let steps: Vec<crate::workflow::WorkflowStep> = serde_json::from_value(raw_steps.clone())
-            .map_err(|err| anyhow::anyhow!("steps 格式错误: {err}"))?;
+        let steps: Vec<crate::workflow::WorkflowStep> =
+            serde_json::from_value(raw_steps.clone())
+                .map_err(|err| anyhow::anyhow!("steps 格式错误: {err}"))?;
         let name = args
             .get("name")
             .and_then(|v| v.as_str())
@@ -347,7 +365,9 @@ async fn handle_workflows_run(args: &Value, state: &Arc<ApiState>) -> anyhow::Re
         return Ok(serde_json::to_value(log)?);
     }
 
-    anyhow::bail!("workflows_run 需要提供 id（执行已有/内置工作流）或 steps（临时即席执行一组动作步骤）")
+    anyhow::bail!(
+        "workflows_run 需要提供 id（执行已有/内置工作流）或 steps（临时即席执行一组动作步骤）"
+    )
 }
 
 fn handle_workflows_logs(args: &Value, state: &Arc<ApiState>) -> anyhow::Result<Value> {
@@ -532,7 +552,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_upsert",
-            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600,jitter_seconds?:120}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / mystery_shop_buy / sell_harvest / rpc_call / delay。",
+            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600,jitter_seconds?:120}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / pet_travel / mall_buy / mystery_shop_buy / sell_harvest / rpc_call / delay。friend_item 必须显式指定目标好友；pet_travel 的自动出发/邀请与 mall_buy 的付费购买默认不启用；pet_travel invite 仅支持显式 gids，可用 whitelist 二次校验。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -563,7 +583,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_run",
-            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / mystery_shop_buy / sell_harvest / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。",
+            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / pet_travel / mall_buy / mystery_shop_buy / sell_harvest / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。pet_travel 支持 card_request / card_claim / card_agree / card_reject / card_clear / card_book_reward。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

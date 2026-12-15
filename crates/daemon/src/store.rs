@@ -246,7 +246,10 @@ impl AccountStore {
                     .take(6)
                     .map(|a| format!("{}({})", a.nickname, a.id))
                     .collect();
-                anyhow::bail!("匹配到多个账号「{q}」，请更精确指定：{}", candidates.join("、"));
+                anyhow::bail!(
+                    "匹配到多个账号「{q}」，请更精确指定：{}",
+                    candidates.join("、")
+                );
             }
         }
     }

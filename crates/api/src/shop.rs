@@ -90,7 +90,24 @@ pub async fn mall_list(
     client: &GameClient,
     slot_type: i32,
 ) -> Result<mallpb::GetMallListBySlotTypeResponse> {
-    let request = mallpb::GetMallListBySlotTypeRequest { slot_type };
+    mall_list_with(client, slot_type, false, 0).await
+}
+
+/// 查商城货架（显式场景参数）。
+///
+/// `slot_type = 5` 的农场限时特惠必须传 `is_manual_open = true, global_scene_id = 1`；
+/// 牧场礼包则使用 `global_scene_id = 2`。
+pub async fn mall_list_with(
+    client: &GameClient,
+    slot_type: i32,
+    is_manual_open: bool,
+    global_scene_id: i32,
+) -> Result<mallpb::GetMallListBySlotTypeResponse> {
+    let request = mallpb::GetMallListBySlotTypeRequest {
+        slot_type,
+        is_manual_open,
+        global_scene_id,
+    };
     client
         .call(service::MALL, "GetMallListBySlotType", &request)
         .await

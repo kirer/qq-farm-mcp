@@ -95,7 +95,7 @@ if [[ -z "$PROTO_DIFF" ]]; then
   echo "  状态 : 全部一致 ✓（已忽略 Rust 专有的 ranchpb.proto）"
 else
   printf '%s\n' "$PROTO_DIFF" | sed 's/^/  /'
-  echo "  提示 : milk-tea.proto / userpb.proto 保留了 protoc 所需显式 import，plantpb.proto 保留了 FertilizeReply.fertilizer bytes 修复，均属已知差异。"
+  echo "  提示 : userpb.proto 保留了 protoc 所需显式 import，plantpb.proto 保留了 FertilizeReply.fertilizer bytes 修复，shop-travel.proto 为新增游历/明信片协议，均属已知差异。"
 fi
 
 echo
