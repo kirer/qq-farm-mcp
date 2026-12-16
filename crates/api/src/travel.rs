@@ -19,6 +19,13 @@ pub async fn travel_info(client: &GameClient) -> Result<panel::TravelReply> {
         .await
 }
 
+/// 查询看门狗与名下宠物列表（`current` 为当前守卫犬 ID，游历出发需避开）。
+pub async fn guard_dog(client: &GameClient) -> Result<panel::Guard> {
+    client
+        .call(service::DOG, "GetDogInfo", &panel::Empty {})
+        .await
+}
+
 pub async fn claim_initial_item(client: &GameClient) -> Result<panel::TravelReply> {
     client
         .call(service::TRAVEL, "ClaimInitialItem", &panel::Empty {})

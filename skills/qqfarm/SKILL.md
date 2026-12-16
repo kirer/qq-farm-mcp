@@ -48,7 +48,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | **双号循环互刷**（A 放满 → B 清净至额度耗尽） | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "loop", "friend_name": "目标好友", "put_account": "账号A", "clean_account": "账号B" }] }` |
 | 对**指定好友**使用小兔子 / 发疯大葱（每次 1 个） | `workflows_run` | `{ "steps": [{ "action": "friend_item", "friend_name": "好友昵称", "item": "发疯大葱" }] }`（也可 `item_id: 6011/6012`） |
 | 按背包与容器余量自动填充化肥 | `workflows_run` | `{ "steps": [{ "action": "fertilizer_refill" }] }`（每次只提交一个堆叠，回执核对后继续） |
-| 领取游历行囊/来信/结算或查询行程 | `workflows_run` | `{ "steps": [{ "action": "pet_travel", "op": "settle" }] }`（`op` 可选 `info` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_*`） |
+| 宠物游历一站式自动巡检/轮班出发 | `workflows_run` | `{ "steps": [{ "action": "pet_travel", "op": "cycle", "params": { "auto_depart": true, "food_id": 8010011, "food_count": 9, "auto_buy_food": true } }] }`（自动领初始行囊/来信/结算/川蜀纪行可领档位，避开看门狗与疲劳狗自动轮班；其余底层 `op` 可选 `info` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_*`） |
 | 商城安全下单（含 `slot_type=5` 限时特惠） | `workflows_run` | `{ "steps": [{ "action": "mall_buy", "slot_type": 5, "goods_id": 9001, "count": 1 }] }`（付费商品需显式 `allow_paid: true`） |
 | 查看所有内置/自定义工作流 | `workflows_list` | `{}` |
 | 新建或增量修改后台工作流 | `workflows_upsert` | `{ "id": "...", "trigger": { ... }, "steps": [ ... ] }` |
@@ -71,7 +71,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
   - `friend_batch`（`put` / `clean` / `loop`）、`friend_steal`
   - `friend_item`（必须显式指定 `host_gid` / `friend_name`，仅 6011 小兔子 / 6012 发疯大葱，每次 1 个）
   - `fertilizer_refill`（按背包实际堆叠与 1011/1012 容器余量逐次填充，带回执核对与防重复）
-  - `pet_travel`（`op`：`info` / `panel` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_inbox` / `card_quota` / `card_unlock` / `card_gift` / `card_request` / `card_claim` / `card_agree` / `card_reject` / `card_clear` / `card_book_reward`）
+  - `pet_travel`（`op`：`cycle` 一站式状态感知巡检与空闲犬自动轮班出发；底层 `info` / `panel` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_inbox` / `card_quota` / `card_unlock` / `card_gift` / `card_request` / `card_claim` / `card_agree` / `card_reject` / `card_clear` / `card_book_reward`）
   - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，金豆豆商品重读背包 1005）
   - `mystery_shop_buy`（农场神秘商人检查购买，支持 `allow_currencies: ["gold"] | ["all"]` 与 `max_price`）
   - `sell_harvest`（出售背包普通农场果实与普通牧场产物，默认排除黄金果实、巨大化产物、便便与幼崽，支持 `farm` / `ranch` 独立开关）

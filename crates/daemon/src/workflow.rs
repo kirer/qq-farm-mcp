@@ -56,6 +56,22 @@ fn validate_pet_travel_action(action: &str, params: &Value) -> Result<()> {
     match action {
         "info" | "panel" | "initial" | "settle" | "diaries" | "cards" | "album" | "pass"
         | "map" => Ok(()),
+        "cycle" => {
+            if let Some(cnt) = params.get("food_count").and_then(Value::as_i64) {
+                if !(1..=9).contains(&cnt) {
+                    bail!("pet_travel cycle.food_count 需在 1~9 之间");
+                }
+            }
+            if let Some(dogs) = params.get("dogs") {
+                let arr = dogs
+                    .as_array()
+                    .ok_or_else(|| anyhow!("pet_travel cycle.dogs 必须是整数数组"))?;
+                if arr.iter().any(|d| d.as_i64().is_none_or(|id| id <= 0)) {
+                    bail!("pet_travel cycle.dogs 必须全部为正整数宠物 ID");
+                }
+            }
+            Ok(())
+        }
         "letter" => params
             .get("letter")
             .and_then(Value::as_i64)
@@ -3108,6 +3124,54 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
             (used > 0, format!("化肥填充：使用{used}个"), errs)
         }
         StepAction::PetTravel { op, .. } => {
+            if op == "cycle" {
+                let actions_done = sum_u64("actions_done");
+                let letters = sum_u64("letters_claimed");
+                let settled = sum_u64("settled");
+                let pass = sum_u64("pass_claimed");
+                let departed = sum_u64("departed");
+                let bought = sum_u64("bought_food");
+                let mut parts = Vec::new();
+                if letters > 0 {
+                    parts.push(format!("来信{letters}"));
+                }
+                if settled > 0 {
+                    parts.push(format!("结算{settled}"));
+                }
+                if pass > 0 {
+                    parts.push(format!("纪行{pass}档"));
+                }
+                if bought > 0 {
+                    parts.push(format!("补粮{bought}"));
+                }
+                if departed > 0 {
+                    if let Some(label) = value
+                        .get("accounts")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.iter().find_map(|a| a.get("departed_dog").and_then(Value::as_str)))
+                    {
+                        parts.push(format!("出发:{label}"));
+                    } else {
+                        parts.push(format!("出发{departed}"));
+                    }
+                }
+                let summary = if parts.is_empty() {
+                    let hint = value
+                        .get("accounts")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find_map(|a| a.get("depart_skipped").and_then(Value::as_str))
+                        });
+                    match hint {
+                        Some(reason) => format!("宠物游历：{reason}"),
+                        None => "宠物游历：在途或暂无待办".to_string(),
+                    }
+                } else {
+                    format!("宠物游历：{}", parts.join("/"))
+                };
+                return (actions_done > 0, summary, errs);
+            }
             let done = value
                 .get("accounts")
                 .and_then(Value::as_array)
@@ -3612,5 +3676,34 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_slot.action.validate().is_err());
+
+        let travel_cycle: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "cycle",
+            "params": { "auto_depart": true, "food_id": 8010011, "food_count": 3, "auto_buy_food": true }
+        }))
+        .unwrap();
+        assert!(travel_cycle.action.validate().is_ok());
+        let (did_noop, msg_noop, _) = summarize_step_result(
+            &travel_cycle.action,
+            &json!({ "accounts": [{ "nickname": "TWT", "actions_done": 0, "depart_skipped": "暂无空闲可用宠物（最早 12-17 04:55 恢复）" }] }),
+        );
+        assert!(!did_noop);
+        assert!(msg_noop.contains("暂无空闲可用宠物"));
+        let (did_run, msg_run, _) = summarize_step_result(
+            &travel_cycle.action,
+            &json!({ "accounts": [{ "nickname": "TWT", "actions_done": 2, "settled": 1, "departed": 1, "departed_dog": "柯基(90011) 带宠物香肠x3" }] }),
+        );
+        assert!(did_run);
+        assert!(msg_run.contains("结算1"));
+        assert!(msg_run.contains("柯基(90011)"));
+
+        let bad_cycle: WorkflowStep = serde_json::from_value(json!({
+            "action": "pet_travel",
+            "op": "cycle",
+            "params": { "food_count": 10 }
+        }))
+        .unwrap();
+        assert!(bad_cycle.action.validate().is_err());
     }
 }

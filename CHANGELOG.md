@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### 新增
+- **宠物游历一站式状态感知巡检（`pet_travel(op="cycle")`）**：
+  - 自动按实时状态依次处理：领取初始行囊、领取全部未领游历来信、仅在确实有待结算行程时执行归家结算、查询川蜀纪行实际可领档位后按需领取（不再受「按自然日去重」误杀当天新升级奖励）。
+  - 显式开启 `auto_depart: true` 时，自动核对当前看门狗（`DogService.GetDogInfo`）并排除疲劳/在途宠物，按优先级（或自定义 `dogs` 列表）**自动轮班派出空闲宠物**；全员疲劳或在途时静默返回跳过原因与最早恢复时间，不刷无效报错。
+  - 支持 `food_id`、`food_count`（1~9）及可选 `auto_buy_food: true`（仅允许用金币购买基础食物，绝不消耗金豆豆/点券）。
+
+### 修复
+- **双号循环互刷（`friend_batch(mode="loop")`）**：
+  - 修复循环内部放前、清前及终态核验错用 `PlantService.AllLands(host_gid)`（服务端忽略 `host_gid`、始终返回调用者自己地块）导致清理方跳过整轮清理、第 2 轮重复放草撞上限并留残余虫草离场的问题，统一改为 `VisitService.Enter` 获取目标好友实时地块。
+  - 为 `clean_friend_pests_once` 增加批量失败降级逐块清理与「无需除草/除虫/浇水」（`1001014`/`1001015`/`1001018`）容错，避免单块地状态变化导致整批放弃清理。
+  - 补齐 `1001036`（当前植物野草次数达到上限）等单株已满错误码归类；`put_pests_fast` 批量遇到每日额度耗尽时立即停止，不再逐块空试。
+
 ## [0.4.0] - 2026-12-15
 
 ### 新增
@@ -78,7 +92,9 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.1.0...v0.2.0
