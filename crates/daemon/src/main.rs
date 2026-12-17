@@ -10,9 +10,11 @@ mod actions;
 mod api;
 mod catalog;
 mod dispatch;
+mod forage;
 mod keepalive;
 mod login;
 mod manager;
+mod market;
 mod mcp;
 mod overview;
 mod routine;
@@ -68,6 +70,7 @@ async fn main() -> Result<()> {
 
     // 后台并发恢复已保存账号，不阻塞 HTTP 控制端口监听（/health 与 /mcp 秒级就绪）
     let restore_manager = manager.clone();
+    let restored_workflows = workflows.clone();
     tokio::spawn(async move {
         info!(target: "daemon", "正在后台并发恢复已保存的账号...");
         let results = restore_manager.connect_all_saved().await;
@@ -80,6 +83,8 @@ async fn main() -> Result<()> {
                 Err(error) => warn!(target: "daemon", "账号 {id} 恢复失败: {error:#}"),
             }
         }
+        let builtins = restored_workflows.builtin_ids();
+        info!(target: "daemon", "恢复结束，{} 个账号在线，内置工作流已加载 [{}]",restore_manager.online_ids().len(),builtins.join(", "));
     });
 
     // 启动控制接口，并监听 SIGINT/SIGTERM 以便 Docker 重建时毫秒级优雅退出（免等 10 秒超时）

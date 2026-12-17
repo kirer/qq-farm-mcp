@@ -587,6 +587,7 @@ pub async fn maintain_farm(session: &Session, options: &FarmMaintainOptions) -> 
             session,
             &[],
             crate::actions::FarmPlantStrategy::BagFirst,
+            None,
             false,
             true,
             false,
@@ -1939,7 +1940,10 @@ async fn clean_friend_pests_once(
 ///
 /// 注意：游戏服务端 `PlantService.AllLands` 会忽略 `host_gid` 并始终返回调用者自己的地块，
 /// 必须通过 `VisitService.Enter` 获取好友农田实时快照。
-async fn fetch_friend_lands(client: &GameClient, target_gid: i64) -> Result<Vec<plantpb::LandInfo>> {
+async fn fetch_friend_lands(
+    client: &GameClient,
+    target_gid: i64,
+) -> Result<Vec<plantpb::LandInfo>> {
     Ok(social::enter_farm(client, target_gid, 0).await?.lands)
 }
 

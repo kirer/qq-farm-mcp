@@ -14,7 +14,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
    - 查在线会话、心跳与反作弊计数、工作流摘要 → `status {}`。
 2. **高频操作 & 自动化全部统一走工作流引擎（`workflows_*`）**：
    - **触发内置通用流程** → `workflows_run { "id": "builtin-care" }`（日常农场+牧场维护，不补种不养殖）、`workflows_run { "id": "builtin-daily-claim" }`（每日任务+随机好友清虫草+全量每日福利）、`workflows_run { "id": "builtin-ripen-and-restock" }`（临近成熟催熟抢收+策略补种+牧场罐头催产+自动补栏）。
-   - **单次口头指令（临时执行、不落盘）** → 直接调 `workflows_run { "steps": [ ... ] }` 现场即席执行任意动作或组合流程（`farm_maintain` / `farm_fertilize` / `farm_plant` / `ranch_maintain` / `ranch_feed` / `ranch_stock` / `daily_claim` / `daily_routine` / `friend_batch` / `friend_steal` / `mystery_shop_buy` / `sell_harvest` / `rpc_call` / `delay`），1 次调用在 daemon 内并发完成，**严禁用底层 `*_call` 做多轮循环**！
+   - **单次口头指令（临时执行、不落盘）** → 直接调 `workflows_run { "steps": [ ... ] }` 现场即席执行任意动作或组合流程（`farm_maintain` / `farm_fertilize` / `farm_plant` / `ranch_maintain` / `ranch_feed` / `ranch_stock` / `gold_bean_gift` / `daily_claim` / `daily_routine` / `friend_batch` / `friend_steal` / `mystery_shop_buy` / `sell_harvest` / `rpc_call` / `delay`），1 次调用在 daemon 内并发完成，**严禁用底层 `*_call` 做多轮循环**！
    - **周期/定时/条件自动化** → **严禁用 Agent 自己的定时任务做高频轮询**！与用户敲定规则后，调用 `workflows_upsert` 将流程持久化写入 `/data/workflows.json`（0 Token、脱离 Agent 独立后台运行），用 `workflows_run { "id": "...", "dry_run": true }` 试跑确认，后续用 `workflows_logs` 查阅战报与告警，随时可用 `workflows_upsert` 增量修改。
 3. **底层 `*_call` 仅用于细分/长尾操作**：如查特定活动、买特定道具、看门狗/升级建筑等；多账号时务必显式传 `account_id`（支持 ID / 昵称 / GID）。
 4. **自动断线重连与节流离场**：daemon 内置 30 秒退避重连守护、按需重连与单账号写节流；手工调用 `social_call(Enter)` / `EnterHomestead` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
@@ -47,6 +47,8 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | 指定好友批量**清除草和虫子** | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "clean", "friend_name": "好友昵称" }] }` |
 | **双号循环互刷**（A 放满 → B 清净至额度耗尽） | `workflows_run` | `{ "steps": [{ "action": "friend_batch", "mode": "loop", "friend_name": "目标好友", "put_account": "账号A", "clean_account": "账号B" }] }` |
 | 对**指定好友**使用小兔子 / 发疯大葱（每次 1 个） | `workflows_run` | `{ "steps": [{ "action": "friend_item", "friend_name": "好友昵称", "item": "发疯大葱" }] }`（也可 `item_id: 6011/6012`） |
+| 预览金豆豆藏品礼包 | `workflows_run` | `{ "account_id": "目标账号", "dry_run": true, "steps": [{ "action": "gold_bean_gift" }] }`，用户明确要求开启后去掉 dry_run |
+| 查仓鼠驿站 | `shop_call` | `{ "action": "RotationShopInfo", "params": { "shop_id": 7 } }` |
 | 按背包与容器余量自动填充化肥 | `workflows_run` | `{ "steps": [{ "action": "fertilizer_refill" }] }`（每次只提交一个堆叠，回执核对后继续） |
 | 宠物游历一站式自动巡检/轮班出发 | `workflows_run` | `{ "steps": [{ "action": "pet_travel", "op": "cycle", "params": { "auto_depart": true, "food_id": 8010011, "food_count": 9, "auto_buy_food": true } }] }`（自动领初始行囊/来信/结算/川蜀纪行可领档位，避开看门狗与疲劳狗自动轮班；其余底层 `op` 可选 `info` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_*`） |
 | 商城安全下单（含 `slot_type=5` 限时特惠） | `workflows_run` | `{ "steps": [{ "action": "mall_buy", "slot_type": 5, "goods_id": 9001, "count": 1 }] }`（付费商品需显式 `allow_paid: true`） |
@@ -64,15 +66,16 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
   - `daily`：`{ "type": "daily", "time": "23:20", "days": [1,2,3,4,5,6,7] }`（`days` 可省略）
   - `cron`：`{ "type": "cron", "expr": "*/10 * * * *" }`（标准 5 段，周日支持 0 或 7）
   - `once`：`{ "type": "once", "at": "2026-12-13 18:15" }`（触发一次后自动停用）
-- **18 种动作（`action`）**：
+- **19 种动作（`action`）**：
   - `farm_maintain`、`farm_fertilize`、`farm_plant`
+  - `gold_bean_gift` 只开背包里的金豆豆藏品礼包 101619，每账号每天最多提交一次，每次一个。按北京时间去重，回执不明时当天不重试。
   - `ranch_maintain`、`ranch_feed`（`bucket_type: 1` 高级罐头 / `2` 普通罐头）、`ranch_stock`
   - `daily_claim`、`daily_routine`
   - `friend_batch`（`put` / `clean` / `loop`）、`friend_steal`
   - `friend_item`（必须显式指定 `host_gid` / `friend_name`，仅 6011 小兔子 / 6012 发疯大葱，每次 1 个）
   - `fertilizer_refill`（按背包实际堆叠与 1011/1012 容器余量逐次填充，带回执核对与防重复）
   - `pet_travel`（`op`：`cycle` 一站式状态感知巡检与空闲犬自动轮班出发；底层 `info` / `panel` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_inbox` / `card_quota` / `card_unlock` / `card_gift` / `card_request` / `card_claim` / `card_agree` / `card_reject` / `card_clear` / `card_book_reward`）
-  - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，金豆豆商品重读背包 1005）
+  - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，钻石和金豆豆商品重读背包 1004 和 1005）
   - `mystery_shop_buy`（农场神秘商人检查购买，支持 `allow_currencies: ["gold"] | ["all"]` 与 `max_price`）
   - `sell_harvest`（出售背包普通农场果实与普通牧场产物，默认排除黄金果实、巨大化产物、便便与幼崽，支持 `farm` / `ranch` 独立开关）
   - `rpc_call`（任意 `category` + `method` + `params`）、`delay`（`seconds: 1..300`）
@@ -105,6 +108,14 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 }
 ```
 
+### 牧草补给与集市
+
+- 新装时仅默认关闭的 `builtin-ripen-and-restock` 在策略补种 `farm_plant` 步骤带有 `"forage": {"low":100,"target":300,"max_plots":4,"daily_gold":0}`。旧工作流保持原配置。需要调整时先读 `workflows_list`，保留其余步骤，修改该步骤后用 `workflows_upsert` 提交完整 steps。若需每轮检查牧草机，去掉该步农田空位守卫。
+- 只用库存 7001 按容量加草。仓库与机器合计低于 low 后补种，达到 target 停止，在田牧草计入 max_plots。先用背包 20040，购种另需 auto_buy、允许购买的策略和正数 daily_gold，按北京时间限制每日金币支出。仅接受道具店 4 的 2129，每粒 20 金币。普通补种的购种开关独立生效。
+- `overview` 的账号行含 `ranch_market`（closed / open / unknown）、`diamond` 和 `gold_bean`。余额缺失或堆叠有歧义时返回 null。只在用户明确要求兑换时调 `shop_call` 的 `RotationBuyGoods`，传本轮 `goods_id`、`count`（1～99）、`period_day`、`round_index`，建议将 `max_price` 设为已确认的单价。不可通过工作流兑换。回执不明时先查库存。
+- `ranch_call` 的 `PlaceAnimal` 可显式指定与 animal_id 匹配的 `giant_cub_item_id`。回执未确认巨大化时先核对栏舍。普通补栏不主动消耗巨大幼崽。
+- 游历 `buy` 和自动补粮只接受五种金币食物，重新核对单价、限购、有效期、余额和回执。`cycle` 仅按缺口补粮。`diaries` 的 cursor 为非负整数。
+
 ### 默认安全约定
 - **日常维护不主动种菜/养殖**：`builtin-care` 中 `replant` 为 `false`，牧场不自动放养幼崽也不消耗加速罐头。
 - **每日任务随机好友互动仅帮忙清理**：缺「在1个好友农场进行互动」时，随机挑好友帮忙除虫或除草，**绝不放虫子和草**，离场自动调用 `Leave`。
@@ -119,6 +130,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 ```
 1. login_start { "channel": "wechat" }
    → 把图片展示给用户，并务必用等宽代码块（```）原样输出 ascii 字符画（不要删改空格或换行）
+   → 微信注册连接保持到授权回调。若提示连接已断开，重新调用 login_start 获取新码。
    → 扫码完成前不要重复调用 login_start，否则会覆盖当前二维码
 2. login_poll（每 2~3 秒轮询一次，直到 terminal: true）
    → state == "waiting" / "scanned"：继续轮询

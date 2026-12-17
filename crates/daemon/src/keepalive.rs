@@ -140,6 +140,7 @@ async fn notify_loop(client: GameClient) {
                     let Some(item) = chg.item else { continue };
                     let current = client.user();
                     match item.id {
+                        1004 | 1005 => client.invalidate_wallet(item.id),
                         1101 => {
                             let exp = if item.count > 0 {
                                 item.count

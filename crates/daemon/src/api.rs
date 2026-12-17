@@ -138,7 +138,10 @@ pub fn status(state: &Arc<ApiState>) -> Value {
         .into_iter()
         .filter_map(|id| state.manager.session(&id))
         .map(|session| {
+            let user = session.client.user();
             json!({
+                "diamond":user.diamond,
+                "gold_bean":user.gold_bean,
                 "account_id": session.account_id,
                 "nickname": session.nickname,
                 "gid": session.gid,

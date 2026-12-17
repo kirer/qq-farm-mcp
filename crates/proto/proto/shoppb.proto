@@ -113,3 +113,25 @@ message RefreshShopBuyReply {
     corepb.Item paid = 3;
     RefreshShopRotation rotation = 4;
 }
+
+// 仓鼠驿站（牧场集市），ShopProfile.rotation_state 以 MarketPeriod 解码。
+message ShowCond { string type = 1; string params = 2; }
+
+message MarketPeriod {
+    int64 shop_id = 1; bool present = 2; int64 period_day = 3; int32 round_index = 4;
+    int64 shop_start_time = 6; int64 shop_end_time = 7;
+}
+message MarketCard {
+    int32 shelf_id = 1; int32 slot = 2; int64 item_id = 3; int64 item_count = 4;
+    int64 cost_item_id = 5; int64 cost_count = 6; int64 discount_price = 7;
+    int64 discount_start_time = 8; int64 discount_end_time = 9;
+    int64 limit_count = 10; int64 limit_used = 11; repeated ShowCond buy_conds = 12; int64 goods_id = 13;
+}
+message MarketShelf { int32 shelf_id = 1; string shelf_name = 2; }
+message RotationShopInfoRequest { int64 shop_id = 1; }
+message RotationShopInfoReply {
+    bool opened = 1; bool present = 2; int64 period_day = 3; int32 round_index = 4;
+    repeated MarketShelf shelves = 5; repeated MarketCard goods = 6;
+}
+message RotationBuyGoodsRequest { int64 goods_id = 1; int32 count = 2; int64 period_day = 3; int32 round_index = 4; }
+message RotationBuyGoodsReply { MarketCard card = 1; repeated corepb.Item awards = 2; }

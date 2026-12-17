@@ -1,11 +1,11 @@
 //! 游戏接口层
 //!
-//! 覆盖农场与牧场全部 100 个接口，按服务分组：
+//! 覆盖农场与牧场接口，按服务分组：
 //!
 //! | 模块 | 服务 | 方法数 |
 //! |---|---|---|
 //! | [`farm`] | PlantService / UserService / ItemService | 25 |
-//! | [`shop`] | ShopService / MallService | 7 |
+//! | [`shop`] | ShopService / MallService | 11 |
 //! | [`social`] | FriendService / VisitService / InteractService | 11 |
 //! | [`task`] | TaskService / EmailService / CareerService | 9 |
 //! | [`activity`] | ActivityService / SeasonService / SolarTerms / Share | 14 |
@@ -42,6 +42,7 @@ pub struct UserState {
     pub gold: i64,
     /// 金豆豆余额（背包物品 1005 的唯一有效堆叠；未知时为 `None`）。
     pub gold_bean: Option<i64>,
+    pub diamond: Option<i64>,
     pub exp: i64,
     pub open_id: String,
 }
@@ -51,6 +52,7 @@ pub struct UserState {
 pub struct GameClient {
     gateway: Arc<Gateway>,
     user: Arc<Mutex<UserState>>,
+    wallet_epoch: Arc<Mutex<[u64; 2]>>,
     /// 连接级别的设备信息，登录时上报。
     device: DeviceProfile,
 }
@@ -104,6 +106,7 @@ impl GameClient {
         Self {
             gateway: Arc::new(gateway),
             user: Arc::new(Mutex::new(UserState::default())),
+            wallet_epoch: Default::default(),
             device,
         }
     }
@@ -125,12 +128,44 @@ impl GameClient {
     }
 
     pub(crate) fn set_user(&self, state: UserState) {
+        self.begin_wallet_read();
         *self.user.lock() = state;
     }
 
-    /// 更新金豆豆余额（只由背包 1005 的权威读取结果调用）。
-    pub(crate) fn set_gold_bean(&self, amount: i64) {
-        self.user.lock().gold_bean = Some(amount);
+    fn begin_wallet_read(&self) -> [u64; 2] {
+        let mut epoch = self.wallet_epoch.lock();
+        for v in epoch.iter_mut() {
+            *v = v.wrapping_add(1);
+        }
+        *epoch
+    }
+
+    // 每种货币独立失效，旧背包响应不可覆盖后到的通知或新查询。
+    pub fn invalidate_wallet(&self, id: i64) {
+        let index = match id {
+            1004 => 0,
+            1005 => 1,
+            _ => return,
+        };
+        let mut epoch = self.wallet_epoch.lock();
+        epoch[index] = epoch[index].wrapping_add(1);
+        let mut user = self.user.lock();
+        if index == 0 {
+            user.diamond = None;
+        } else {
+            user.gold_bean = None;
+        }
+    }
+
+    fn finish_wallet_read(&self, serial: [u64; 2], amounts: [Option<i64>; 2]) {
+        let epoch = self.wallet_epoch.lock();
+        let mut user = self.user.lock();
+        if epoch[0] == serial[0] {
+            user.diamond = amounts[0];
+        }
+        if epoch[1] == serial[1] {
+            user.gold_bean = amounts[1];
+        }
     }
 
     /// 按服务器推送增量更新等级、金币与经验。
@@ -186,7 +221,7 @@ pub struct Endpoint {
     pub writes: bool,
 }
 
-/// 完整接口清单（100 条）。
+/// 完整接口清单。
 pub fn catalog() -> &'static [Endpoint] {
     use qqfarm_proto::service as svc;
     &[
@@ -407,7 +442,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "ShopInfo",
             category: "shop",
             summary: "查商店详情（自动附中文名与窝/棚类型）",
-            params: "shop_id: int64（2种子/3看门狗/5牧场动物/6牧草）, detail?: bool",
+            params: "shop_id: int64（2种子/3看门狗/4道具及牧草种子/5牧场动物/6牧草）, detail?: bool",
             writes: false,
         },
         Endpoint {
@@ -416,6 +451,22 @@ pub fn catalog() -> &'static [Endpoint] {
             category: "shop",
             summary: "购买商品",
             params: "goods_id: int64, num?: int64, price?: int64",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::SHOP,
+            method: "RotationShopInfo",
+            category: "shop",
+            summary: "查看仓鼠驿站牧场集市本轮商品",
+            params: "shop_id?: int64（默认 7）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::SHOP,
+            method: "RotationBuyGoods",
+            category: "shop",
+            summary: "按指定期次和轮次兑换牧场集市商品",
+            params: "goods_id: int64, count: int32 (1..99), period_day: int64, round_index: int32, max_price?: int64（单价上限）",
             writes: true,
         },
         Endpoint {
@@ -1211,8 +1262,8 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            125,
-            "接口清单应为 125 条（含宠物游历/明信片），实际 {}",
+            127,
+            "接口清单应为 127 条（含宠物游历/明信片），实际 {}",
             entries.len()
         );
 

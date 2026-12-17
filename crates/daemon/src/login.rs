@@ -6,8 +6,9 @@
 //! 流程：start 出二维码 → poll 轮询状态 → confirm 换凭证并存盘。
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use base64::Engine as _;
@@ -40,25 +41,32 @@ impl Channel {
 /// 登录管理器。
 pub struct LoginFlow {
     /// 进行中的登录会话。
-    session: Mutex<Option<LoginSession>>,
+    session: Mutex<(CancellationToken, Option<LoginSession>)>,
 }
 
 impl LoginFlow {
     pub fn new() -> Self {
         Self {
-            session: Mutex::new(None),
+            session: Mutex::default(),
         }
     }
 
     /// 开始登录，返回二维码。
     pub async fn start(&self, channel: Channel) -> Result<Value> {
-        let (session, qr) = match channel {
-            Channel::Wechat => LoginSession::wechat().await?,
-            Channel::Qq => LoginSession::qq(QqChannel::Qzone).await?,
+        let token = self.replace_session();
+        let create = async {
+            match channel {
+                Channel::Wechat => LoginSession::wechat().await,
+                Channel::Qq => LoginSession::qq(QqChannel::Qzone).await,
+            }
+        };
+        let (session, qr) = tokio::select! {
+            _ = token.cancelled() => anyhow::bail!("二维码已被新会话替换"),
+            result = create => result?,
         };
         let channel_name = channel.as_str();
 
-        *self.session.lock().await = Some(session);
+        self.restore(&token, session)?;
 
         info!(target: "login", "已生成{channel_name}二维码");
 
@@ -76,13 +84,36 @@ impl LoginFlow {
         }))
     }
 
-    /// 轮询扫码状态。
+    fn replace_session(&self) -> CancellationToken {
+        let mut slot = self.session.lock();
+        slot.0.cancel();
+        *slot = Default::default();
+        slot.0.clone()
+    }
+
+    fn take(&self) -> Result<(CancellationToken, LoginSession)> {
+        let mut slot = self.session.lock();
+        let session = slot.1.take().context("尚未开始登录或请求正在处理中")?;
+        Ok((slot.0.clone(), session))
+    }
+
+    fn restore(&self, token: &CancellationToken, session: LoginSession) -> Result<()> {
+        let mut slot = self.session.lock();
+        anyhow::ensure!(!token.is_cancelled(), "二维码已被新会话替换");
+        slot.1 = Some(session);
+        Ok(())
+    }
+
+    /// 轮询期间让出锁，新会话可以立即取消旧的长轮询。
     pub async fn poll(&self) -> Result<Value> {
-        let mut guard = self.session.lock().await;
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 login_start"))?;
-        let state = session.poll().await?;
+        let (token, mut session) = self.take()?;
+        let state = tokio::select! {
+            _ = token.cancelled() => anyhow::bail!("二维码已被新会话替换"),
+            result = session.poll() => result?,
+        };
+        if !matches!(state, ScanState::Cancelled | ScanState::Expired) {
+            self.restore(&token, session)?;
+        }
         Ok(json!({
             "state": state,
             "terminal": state.is_terminal(),
@@ -96,13 +127,12 @@ impl LoginFlow {
 
     /// 确认登录，换凭证。
     pub async fn confirm(&self) -> Result<qqfarm_login::Credentials> {
-        let mut guard = self.session.lock().await;
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("尚未开始登录，请先调用 login_start"))?;
-        let credentials = session.confirm().await.context("换取凭证失败")?;
-        // 用完清掉，避免重复 confirm
-        *guard = None;
+        let (token, mut session) = self.take()?;
+        let credentials = tokio::select! {
+            biased;
+            _ = token.cancelled() => anyhow::bail!("二维码已被新会话替换"),
+            result = session.confirm() => result.context("换取凭证失败")?,
+        };
         info!(target: "login", "登录凭证已获取");
         Ok(credentials)
     }
@@ -151,6 +181,15 @@ mod tests {
         for channel in [Channel::Wechat, Channel::Qq] {
             assert_eq!(Channel::parse(channel.as_str()), Some(channel));
         }
+    }
+
+    #[test]
+    fn replacement_cancels_only_previous_login() {
+        let flow = LoginFlow::new();
+        let old = flow.replace_session();
+        let new = flow.replace_session();
+        assert!(old.is_cancelled());
+        assert!(!new.is_cancelled());
     }
 
     #[tokio::test]

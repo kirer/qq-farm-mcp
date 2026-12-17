@@ -5,7 +5,7 @@
 
 ## 当前上游对齐基线（每次完成同步后务必更新）
 
-- last_synced_main: `d60cb430da22c0a7b46daa1393d34d74badbfe4f`（2026-12-15，`v2.3.88`，`fix: reconcile gold bean offers against current inventory in v2.3.88`）
+- last_synced_main: `c8934a08a0f57e6edd24b808553fa615b67cb296`（2026-12-16，`v2.3.94`，`feat: apply reviewed activity evolution in v2.3.94`）
 - Submodule 路径：`upstream/`（追踪 `https://github.com/Xb-Fishing/qq-farm-evolution.git` 的 `main` 分支）
 - 一键巡检命令：`bash scripts/check-upstream-sync.sh`（自动比对 `last_synced_main` 与 `upstream/` 当前 HEAD 或 `origin/main`）
 
@@ -48,6 +48,7 @@ bash scripts/check-upstream-sync.sh
 - `crates/proto/proto/ranchpb.proto`：Rust 专有文件，提取自 `ranch-codec.js` 内联牧场协议。
 - `crates/proto/proto/plantpb.proto`：`FertilizeReply.fertilizer` 修正为 `bytes`（解决 LengthDelimited 解码失败）。
 - `crates/proto/proto/shop-travel.proto`：从上游 `shop-travel.proto` 导入的宠物游历/明信片/纪行协议（`farm.panel` 包），`InviteOrder.gids` 保持 `int64` 以匹配游戏 GID。
+- `crates/proto/proto/shoppb.proto`：保留 RefreshShop 系列，牧场集市 RotationShopInfo / RotationBuyGoods 与 MarketPeriod 取自 `ranch-market.js` 内联定义。
 - `crates/proto/proto/userpb.proto`：保留 `protoc` 所需的显式 `import`。
 
 ---
@@ -63,11 +64,12 @@ bash scripts/check-upstream-sync.sh
    - `Manager` 内置 30s 退避重连守护与按需重连（尊重手动 `disconnect`），所有工具支持传账号 ID / 昵称 / GID。
 3. **默认日常安全约定（不可擅自改回）**：
    - **收菜与牧场收获后不主动种菜/养殖**：内置 `builtin-care` 的 `farm_maintain.replant` 默认 `false`；`ranch_maintain` 不自动放养幼崽、不自动消耗加速罐头；含主动催熟与补种补栏的 `builtin-ripen-and-restock` 默认 `enabled: false`。
+   - **新增消费**：集市兑换只走显式 `shop_call`，牧草补给只接 `builtin-ripen-and-restock`（购种预算默认零），101619 只通过显式 `gold_bean_gift` 步骤开启。
    - **每日任务随机好友互动仅帮忙清理**：缺「好友互动」任务时随机帮好友清虫/清草，**绝不放虫放草**，完成后必调 `Leave`。
    - **每日福利过滤**：过滤 `ad_only` / `ad_id > 0` / `share_only` / `is_owned` / 今日限购已满项；每日分享结合 `DailyTracker` 当日去重。
    - **BasicNotify 防归零**：`keepalive.rs` 仅在 `level > 0`、`gold > 0`、`exp > 0` 时更新内存快照。
 4. **工具与技能文档同步**：
-   - 新增/修改 MCP 工具时同步更新 `crates/daemon/src/mcp.rs`（含单测 `tool_list_is_complete`）、`skills/qqfarm/SKILL.md` 及本机已安装副本 `~/.config/magpie/library/skills/qqfarm/SKILL.md`。
+   - 新增/修改 MCP 工具时同步更新 `crates/daemon/src/mcp.rs`（含单测 `tool_list_is_complete`）、`skills/qqfarm/SKILL.md` 及本机已安装副本 `~/.config/magpie/library/skills/qqfarm/SKILL.md` 和 `~/.agents/skills/qqfarm/SKILL.md`。
 5. **版本管理与更新日志（SemVer）**：
    - 唯一版本号真源为根目录 `Cargo.toml` 的 `[workspace.package].version`（所有子 crate 通过 `version.workspace = true` 继承，运行时经 `/health`、`status`、`initialize` 与启动日志对外暴露）。
    - 遵循语义化版本：`PATCH`（修复/小同步）、`MINOR`（新增向后兼容功能或重大架构迭代，0.x 阶段工具面调整亦升 MINOR）、`MAJOR`（1.0+ 破坏性变更）。

@@ -103,8 +103,7 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
     };
 
     let client = session.client.clone();
-    refresh_gold_bean(&client).await;
-    let user = client.user();
+
     let account_id = session.account_id.clone();
     let tracker = state.daily_tracker.clone();
 
@@ -113,18 +112,21 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
     if crate::routine::ensure_scene(&session, 1).await.is_err() {
         tracing::debug!(target: "overview", "切换到农场场景失败，继续只读查询");
     }
+    let _ = farm::bag(&client).await;
     let farm_res = summarize_farm(&client).await;
     let task_res = summarize_tasks(&client).await;
     if crate::routine::ensure_scene(&session, 2).await.is_err() {
         tracing::debug!(target: "overview", "切换到牧场场景失败，继续只读查询");
     }
     let ranch_res = summarize_ranch(&session).await;
+    let market = crate::market::snapshot(&client).await;
     let ranch_task_res = summarize_ranch_tasks(&session).await;
     let (benefits_res, travel_res) = tokio::join!(
         summarize_benefits(&client, &account_id, &tracker),
         summarize_travel(&client),
     );
 
+    let user = client.user();
     json!({
         "account_id": session.account_id,
         "nickname": if user.name.is_empty() { session.nickname.clone() } else { user.name },
@@ -133,6 +135,8 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
         "level": user.level,
         "gold": user.gold,
         "gold_bean": user.gold_bean,
+        "diamond": user.diamond,
+        "ranch_market": market,
         "exp": user.exp,
         "connected_seconds": now_secs() - session.connected_at,
         "keepalive": {
@@ -147,10 +151,6 @@ async fn collect_one(state: &Arc<ApiState>, account: &Account) -> Value {
         "daily_benefits": benefits_res,
         "travel": travel_res,
     })
-}
-
-async fn refresh_gold_bean(client: &GameClient) {
-    let _ = farm::refresh_gold_bean(client).await;
 }
 
 use crate::catalog::normalize_sec;

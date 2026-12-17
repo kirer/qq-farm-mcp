@@ -16,6 +16,8 @@ pub struct PlantEntry {
     pub id: i64,
     pub seed_id: i64,
     pub fruit_id: i64,
+    #[serde(default)]
+    pub fruit_count: i64,
     pub name: String,
     pub size: i32,
     pub grow_secs: i64,
@@ -25,6 +27,8 @@ pub struct PlantEntry {
 pub struct AnimalEntry {
     pub id: i64,
     pub cub_item_id: i64,
+    #[serde(default)]
+    pub giant_cub_item_id: Option<i64>,
     pub name: String,
     /// `1` = 窝，`2` = 棚。
     pub husbandry_type: i32,
@@ -78,6 +82,9 @@ pub fn catalog() -> &'static GameCatalog {
         for (i, a) in raw.animals.iter().enumerate() {
             animals_by_id.insert(a.id, i);
             animals_by_id.insert(a.cub_item_id, i);
+            if let Some(id) = a.giant_cub_item_id {
+                animals_by_id.insert(id, i);
+            }
         }
         GameCatalog {
             items,
@@ -259,6 +266,18 @@ pub fn format_beijing_time(unix_secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giant_cubs_are_optional_and_resolve_to_the_same_animal() {
+        let old: AnimalEntry =
+            serde_json::from_str(r#"{"id":1,"cub_item_id":2,"name":"鸡","husbandry_type":1}"#)
+                .unwrap();
+        assert_eq!(old.giant_cub_item_id, None);
+        assert_eq!(animal_by_id(65002).unwrap().id, 60002);
+        assert_eq!(animal_by_id(70012).unwrap().giant_cub_item_id, Some(75012));
+        assert!(!is_ordinary_ranch_product(65002));
+        assert_eq!(plant_by_seed_id(20040).unwrap().fruit_count, 20);
+    }
 
     #[test]
     fn resolves_sweet_potato_by_name_and_ids() {

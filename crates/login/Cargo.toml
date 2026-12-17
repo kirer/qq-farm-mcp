@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

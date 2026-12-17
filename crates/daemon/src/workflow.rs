@@ -54,8 +54,16 @@ fn parse_friend_item_name(raw: &str) -> Option<i64> {
 
 fn validate_pet_travel_action(action: &str, params: &Value) -> Result<()> {
     match action {
-        "info" | "panel" | "initial" | "settle" | "diaries" | "cards" | "album" | "pass"
-        | "map" => Ok(()),
+        "info" | "panel" | "initial" | "settle" | "cards" | "album" | "pass" | "map" => Ok(()),
+        "diaries" => {
+            if params
+                .get("cursor")
+                .is_some_and(|v| v.as_i64().is_none_or(|n| n < 0))
+            {
+                bail!("游历日记游标需为非负整数");
+            }
+            Ok(())
+        }
         "cycle" => {
             if let Some(cnt) = params.get("food_count").and_then(Value::as_i64) {
                 if !(1..=9).contains(&cnt) {
@@ -151,11 +159,19 @@ fn validate_pet_travel_action(action: &str, params: &Value) -> Result<()> {
             }
             Ok(())
         }
-        "buy" => params
-            .get("goods")
-            .and_then(Value::as_i64)
-            .map(|_| ())
-            .ok_or_else(|| anyhow!("pet_travel buy 需要 goods 参数")),
+        "buy" => {
+            if params
+                .get("goods")
+                .and_then(Value::as_i64)
+                .is_none_or(|v| v <= 0)
+                || params
+                    .get("quantity")
+                    .is_some_and(|v| v.as_i64().is_none_or(|n| !(1..=99).contains(&n)))
+            {
+                bail!("pet_travel buy 需要正整数 goods，quantity 为 1～99");
+            }
+            Ok(())
+        }
         "card_unlock" | "card_gift" => {
             if params.get("id").and_then(Value::as_i64).is_none() {
                 bail!("pet_travel {action} 需要 id 参数");
@@ -763,6 +779,8 @@ pub enum StepAction {
         harvest_after: bool,
     },
     FarmPlant {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forage: Option<crate::forage::Policy>,
         /// 指定单个作物中文名/ID（与 `strategy`/`prefer_crops` 二选一）。
         #[serde(default)]
         crop: Option<String>,
@@ -876,6 +894,7 @@ pub enum StepAction {
     },
     /// 按背包实际堆叠与容器余量逐次填充化肥。
     FertilizerRefill,
+    GoldBeanGift,
     /// 宠物游历：info / initial / letter / settle / start / invite / buy / diaries / cards / album / pass / card_*。
     PetTravel {
         op: String,
@@ -922,7 +941,9 @@ pub enum StepAction {
         params: Value,
     },
     /// 步骤间延时（秒，上限 300）。
-    Delay { seconds: u64 },
+    Delay {
+        seconds: u64,
+    },
 }
 
 impl StepAction {
@@ -939,6 +960,7 @@ impl StepAction {
             Self::FriendBatch { .. } => "friend_batch",
             Self::FriendSteal { .. } => "friend_steal",
             Self::FriendItem { .. } => "friend_item",
+            Self::GoldBeanGift => "gold_bean_gift",
             Self::FertilizerRefill => "fertilizer_refill",
             Self::PetTravel { .. } => "pet_travel",
             Self::MallBuy { .. } => "mall_buy",
@@ -955,11 +977,18 @@ impl StepAction {
                 actions::parse_fertilizer_id(Some(&Value::String(fertilizer.clone())))?;
             }
             Self::FarmPlant {
+                forage,
                 crop,
                 prefer_crops,
                 strategy,
                 ..
             } => {
+                if let Some(policy) = forage {
+                    policy.validate()?;
+                    if crop.is_some() {
+                        bail!("牧草补给仅适用于策略补种");
+                    }
+                }
                 if let Some(c) = crop.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     let p = catalog::resolve_plant(c)?;
                     if p.size >= 2 {
@@ -1107,6 +1136,9 @@ impl StepAction {
             Self::RpcCall {
                 category, method, ..
             } => {
+                if method == "RotationBuyGoods" {
+                    bail!("集市兑换仅支持显式 shop_call");
+                }
                 let exists = qqfarm_api::catalog()
                     .iter()
                     .any(|e| e.category == category && e.method == method);
@@ -1235,6 +1267,16 @@ impl WorkflowDef {
         }
         self.trigger.validate()?;
         for (i, step) in self.steps.iter().enumerate() {
+            if matches!(
+                step.action,
+                StepAction::FarmPlant {
+                    forage: Some(_),
+                    ..
+                }
+            ) && self.id != "builtin-ripen-and-restock"
+            {
+                bail!("牧草补给仅支持 builtin-ripen-and-restock");
+            }
             if let Some(cond) = &step.when {
                 cond.validate()
                     .with_context(|| format!("第 {} 步条件配置非法", i + 1))?;
@@ -1394,7 +1436,7 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
         WorkflowDef {
             id: "builtin-ripen-and-restock".to_string(),
             name: "临近成熟催熟抢收与自动补种补栏".to_string(),
-            description: "【默认关闭】每 10 分钟按单号检查：农场剩余 1~25 分钟时普通化肥催熟抢收并按策略补种（优先背包余种→商店最高档单格种子）；牧场剩余 1~25 分钟时普通罐头催产收获并买最高档解锁动物补栏。如需启用或指定优先作物，请通过 workflows_upsert 修改。".to_string(),
+            description: "【默认关闭】每 10 分钟按单号检查：农场剩余 1~25 分钟时普通化肥催熟抢收，按库存补草与补种（牧草购种预算默认零）（优先背包余种→商店最高档单格种子）；牧场剩余 1~25 分钟时普通罐头催产收获并买最高档解锁动物补栏。如需启用或指定优先作物，请通过 workflows_upsert 修改。".to_string(),
             builtin: true,
             enabled: false,
             accounts: Vec::new(),
@@ -1418,13 +1460,11 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
                     },
                 },
                 WorkflowStep {
-                    name: Some("农场空地/枯茬策略补种".to_string()),
+                    name: Some("牧草补给与农场空地/枯茬策略补种".to_string()),
                     accounts: Vec::new(),
-                    when: Some(StepCondition {
-                        farm_empty_or_dead_gte: Some(1),
-                        ..Default::default()
-                    }),
+                    when: None,
                     action: StepAction::FarmPlant {
+                        forage:Some(crate::forage::Policy::default()),
                         crop: None,
                         prefer_crops: Vec::new(),
                         strategy: Some("prefer_then_highest".to_string()),
@@ -1655,6 +1695,15 @@ impl WorkflowEngine {
         })
     }
 
+    pub fn builtin_ids(&self) -> Vec<String> {
+        self.workflows
+            .lock()
+            .iter()
+            .filter(|wf| wf.builtin)
+            .map(|wf| wf.id.clone())
+            .collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<WorkflowDef> {
         self.workflows.lock().iter().find(|w| w.id == id).cloned()
     }
@@ -1877,6 +1926,8 @@ impl WorkflowEngine {
         trigger: &str,
         dry_run: bool,
     ) -> Result<WorkflowRunLog> {
+        // 旧版或手工编辑的持久化步骤也需要遵守本版的消费边界。
+        wf.validate()?;
         let _running_guard = if !dry_run {
             let mut running = self.running.lock();
             if running.contains(&wf.id) {
@@ -2558,6 +2609,7 @@ async fn dispatch_step_action(
             actions::run_farm_fertilize(state, accounts, fid, *harvest_after, dry_run).await
         }
         StepAction::FarmPlant {
+            forage,
             crop,
             prefer_crops,
             strategy,
@@ -2573,6 +2625,7 @@ async fn dispatch_step_action(
                     accounts,
                     prefer_crops,
                     strat,
+                    *forage,
                     *auto_buy,
                     *remove_dead,
                     dry_run,
@@ -2759,6 +2812,7 @@ async fn dispatch_step_action(
             )
             .await
         }
+        StepAction::GoldBeanGift => actions::run_gold_bean_gift(state, accounts, dry_run).await,
         StepAction::FertilizerRefill => {
             actions::run_fertilizer_refill(state, accounts, dry_run).await
         }
@@ -3007,10 +3061,11 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
             let planted = sum_u64("planted") + sum_u64("would_plant");
             let bought = sum_u64("bought_seeds") + sum_u64("planned_buy");
             let cost = sum_u64("cost_gold") + sum_u64("estimated_cost_gold");
-            let did = planted + bought > 0;
+            let filled = sum_u64("grass_filled");
+            let did = planted + bought + filled > 0;
             (
                 did,
-                format!("农场补种：种{planted}块/买{bought}粒(花费{cost}金币)"),
+                format!("农场补种：补草{filled}/种{planted}块/买{bought}粒(花费{cost}金币)"),
                 errs,
             )
         }
@@ -3119,6 +3174,10 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
                 errs,
             )
         }
+        StepAction::GoldBeanGift => {
+            let opened = sum_u64("opened");
+            (opened > 0, format!("金豆豆藏品礼包开启{opened}个"), errs)
+        }
         StepAction::FertilizerRefill => {
             let used = sum_u64("used");
             (used > 0, format!("化肥填充：使用{used}个"), errs)
@@ -3145,10 +3204,14 @@ fn summarize_step_result(action: &StepAction, value: &Value) -> (bool, String, V
                     parts.push(format!("补粮{bought}"));
                 }
                 if departed > 0 {
-                    if let Some(label) = value
-                        .get("accounts")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.iter().find_map(|a| a.get("departed_dog").and_then(Value::as_str)))
+                    if let Some(label) =
+                        value
+                            .get("accounts")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find_map(|a| a.get("departed_dog").and_then(Value::as_str))
+                            })
                     {
                         parts.push(format!("出发:{label}"));
                     } else {
@@ -3543,6 +3606,44 @@ mod tests {
         assert!(msg_sell.contains("2种共30个"));
         assert!(msg_sell.contains("5000金币"));
         assert!(msg_sell.contains("120金券"));
+    }
+
+    #[test]
+    fn restock_only_forage_and_explicit_spending() {
+        let builtins = default_builtin_workflows(1);
+        for wf in &builtins {
+            wf.validate().unwrap();
+            if wf.id == "builtin-ripen-and-restock" {
+                assert!(!wf.enabled);
+                assert!(wf.steps.iter().any(|s| matches!(
+                    s.action,
+                    StepAction::FarmPlant {
+                        forage: Some(_),
+                        ..
+                    }
+                )));
+                let mut other = wf.clone();
+                other.id = "other".into();
+                assert!(other.validate().is_err());
+            } else {
+                assert!(!wf.steps.iter().any(|s| matches!(
+                    s.action,
+                    StepAction::FarmPlant { .. }
+                        | StepAction::GoldBeanGift
+                        | StepAction::MallBuy { .. }
+                        | StepAction::RanchStock { .. }
+                        | StepAction::FarmMaintain { replant: true, .. }
+                )));
+            }
+        }
+        let gift: WorkflowStep =
+            serde_json::from_value(json!({"action":"gold_bean_gift"})).unwrap();
+        assert_eq!(gift.action.label(), "gold_bean_gift");
+        let market: WorkflowStep = serde_json::from_value(
+            json!({"action":"rpc_call","category":"shop","method":"RotationBuyGoods"}),
+        )
+        .unwrap();
+        assert!(market.action.validate().is_err());
     }
 
     #[test]

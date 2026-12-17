@@ -531,9 +531,31 @@ fn validate_cookie_value(label: &str, value: &str) -> Result<()> {
 
 // ==================== 微信扫码 ====================
 
+struct QrRegistration {
+    active: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl QrRegistration {
+    fn check(&self) -> Result<()> {
+        if self.task.is_finished() || !*self.active.borrow() {
+            bail!("微信扫码连接已断开，请重新获取二维码");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for QrRegistration {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 /// 向应用宝会话注册端点预注册一次性微信扫码会话（16 字节随机 hex `guid`），
 /// 对应上游 `core/src/services/wx-login/qr-registration.js`（修复 #89）。
-async fn register_wx_qr_session() -> Result<String> {
+async fn register_wx_qr_session(url: &str) -> Result<(String, QrRegistration)> {
     use futures_util::{SinkExt, StreamExt};
     use rand::RngCore;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -547,9 +569,17 @@ async fn register_wx_qr_session() -> Result<String> {
         .into_bytes();
 
     let fut = async {
-        let (mut stream, _) = tokio_tungstenite::connect_async(WX_QR_SESSION_REGISTRY)
-            .await
-            .context("连接微信扫码会话注册服务失败")?;
+        let (mut stream, _) = tokio_tungstenite::connect_async_with_config(
+            url,
+            Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+                max_message_size: Some(8192),
+                max_frame_size: Some(8192),
+                ..Default::default()
+            }),
+            false,
+        )
+        .await
+        .context("连接微信扫码会话注册服务失败")?;
         stream
             .send(WsMessage::Ping(payload))
             .await
@@ -557,8 +587,7 @@ async fn register_wx_qr_session() -> Result<String> {
         while let Some(frame) = stream.next().await {
             match frame {
                 Ok(WsMessage::Pong(_)) => {
-                    let _ = stream.close(None).await;
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok(stream);
                 }
                 Ok(WsMessage::Close(_)) => {
                     bail!("微信扫码会话注册连接提前关闭");
@@ -570,16 +599,40 @@ async fn register_wx_qr_session() -> Result<String> {
         bail!("微信扫码会话注册未收到 Pong 响应")
     };
 
-    tokio::time::timeout(Duration::from_secs(12), fut)
+    let mut stream = tokio::time::timeout(Duration::from_secs(12), fut)
         .await
         .map_err(|_| anyhow!("微信扫码会话注册超时，请检查网络后重新获取二维码"))?
         .context("微信扫码会话注册失败，请检查网络后重新获取二维码")?;
 
-    Ok(guid)
+    // 首个 Pong 只确认注册。持续读取以响应服务端 Ping，并及时感知断线。
+    let (tx, active) = tokio::sync::watch::channel(true);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                frame = stream.next() => match frame {
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        }
+        tx.send_replace(false);
+    });
+    Ok((
+        guid,
+        QrRegistration {
+            active,
+            cancel,
+            task,
+        },
+    ))
 }
 
 /// 微信扫码会话。
 pub struct WechatLogin {
+    registration: Option<QrRegistration>,
     client: reqwest::Client,
     jar: CookieJar,
     uuid: String,
@@ -603,7 +656,7 @@ impl std::fmt::Debug for WechatLogin {
 impl WechatLogin {
     /// 第一步：预注册一次性 `guid` 会话并取二维码图片。
     pub async fn create() -> Result<(Self, QrCode)> {
-        let guid = register_wx_qr_session().await?;
+        let (guid, registration) = register_wx_qr_session(WX_QR_SESSION_REGISTRY).await?;
         let client = client()?;
         let jar = CookieJar::new();
 
@@ -642,8 +695,10 @@ impl WechatLogin {
             bail!("下载微信二维码失败（HTTP {status}）");
         }
 
+        registration.check()?;
         info!(target: "login", "微信扫码会话已创建");
         let session = Self {
+            registration: Some(registration),
             client,
             jar,
             uuid,
@@ -664,6 +719,28 @@ impl WechatLogin {
 
     /// 第二步：轮询扫码状态。
     pub async fn poll(&mut self) -> Result<ScanState> {
+        let mut registration = self.take_registration()?;
+        let result = tokio::select! {
+            _ = registration.active.changed() => bail!("微信扫码连接已断开，请重新获取二维码"),
+            result = self.poll_state() => result?,
+        };
+        registration.check()?;
+        if !matches!(result, ScanState::Cancelled | ScanState::Expired) {
+            self.registration = Some(registration);
+        }
+        Ok(result)
+    }
+
+    fn take_registration(&mut self) -> Result<QrRegistration> {
+        let registration = self
+            .registration
+            .take()
+            .context("微信扫码会话已结束，请重新获取二维码")?;
+        registration.check()?;
+        Ok(registration)
+    }
+
+    async fn poll_state(&mut self) -> Result<ScanState> {
         if self.oauth_code.is_some() || self.oauth_callback_done {
             return Ok(ScanState::Authorized);
         }
@@ -702,6 +779,7 @@ impl WechatLogin {
             return Ok(credentials.clone());
         }
         if !self.oauth_callback_done {
+            let _registration = self.take_registration()?;
             // OAuth code 是一次性的：已经尝试过或 guid 失效就不能重放。
             if self.oauth_callback_attempted || self.guid.len() != 32 {
                 bail!("扫码授权会话已失效，请重新获取二维码");
@@ -1327,6 +1405,93 @@ fn pick_login_buffer(data: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn local_registration() -> (WechatLogin, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Ping(_)))));
+            ws.flush().await.unwrap();
+            ws.send(Message::Ping(vec![42])).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::Pong(vec![42]));
+            ready.send(()).unwrap();
+            assert!(!matches!(ws.next().await, Some(Ok(_))));
+        });
+        let (guid, registration) = register_wx_qr_session(&url).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = WechatLogin {
+            registration: Some(registration),
+            client: client().unwrap(),
+            guid,
+            uuid: String::new(),
+            jar: CookieJar::new(),
+            oauth_code: Some("test".into()),
+            oauth_callback_done: false,
+            oauth_callback_attempted: false,
+            credentials: None,
+        };
+        (session, peer)
+    }
+
+    #[tokio::test]
+    async fn qr_authorized_keeps_registration_until_drop_or_failed_confirm() {
+        for confirm in [false, true] {
+            let (mut session, peer) = local_registration().await;
+            assert_eq!(session.poll().await.unwrap(), ScanState::Authorized);
+            if confirm {
+                session.oauth_code = None;
+                assert!(session.confirm().await.is_err());
+                assert!(session.registration.is_none());
+            } else {
+                drop(session);
+            }
+            tokio::time::timeout(Duration::from_secs(3), peer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn qr_close_before_first_pong_rejects_registration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.close(None).await.unwrap();
+        });
+        assert!(register_wx_qr_session(&url).await.is_err());
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qr_disconnect_blocks_poll_and_confirm() {
+        for confirm in [false, true] {
+            let (mut session, peer) = local_registration().await;
+            peer.abort();
+            let active = &mut session.registration.as_mut().unwrap().active;
+            tokio::time::timeout(Duration::from_secs(3), active.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let error = if confirm {
+                session.confirm().await.unwrap_err()
+            } else {
+                session.poll().await.unwrap_err()
+            };
+            assert!(error.to_string().contains("重新获取二维码"));
+            assert!(!session.oauth_callback_attempted);
+        }
+    }
 
     #[test]
     fn picks_login_buffer_from_nested_camel_case() {

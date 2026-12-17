@@ -76,6 +76,7 @@ for (const file of ['Plant.json', 'EventPlants.json']) {
       id,
       seed_id: seedId,
       fruit_id: fruitId,
+      fruit_count: Number(row?.fruit?.count || row?.fruit_count || 0),
       name,
       size,
       grow_secs: growSecs,
@@ -111,9 +112,12 @@ if (ranchManual && Array.isArray(ranchManual.animals)) {
     if (id <= 0 || !name) continue;
     const productItemId = Number(row?.product_item?.id || 0);
     const byproductItemId = Number(row?.byproduct_item?.id || 0);
+    const giantCub = Number(row?.giant_cub_item_id || 0);
+    if (giantCub > 0) items[giantCub] ??= `巨大化${name}幼崽`;
     animals.push({
       id,
       cub_item_id: cubItemId,
+      giant_cub_item_id: giantCub > 0 ? giantCub : undefined,
       name,
       husbandry_type: husbandryType,
       product_item_id: productItemId,

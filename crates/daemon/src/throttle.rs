@@ -100,6 +100,7 @@ pub struct DailyTracker {
 #[derive(Debug, Default, Clone)]
 struct DailyRecord {
     date_key: String,
+    gift_reserved: bool,
     share_claimed: bool,
     farm_mall_claimed: bool,
     ranch_mall_claimed: bool,
@@ -108,6 +109,13 @@ struct DailyRecord {
 impl DailyTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 在提交前原子占用今天的名额，网络结果不明也不重放。
+    pub fn reserve_gift(&self, account_id: &str) -> bool {
+        self.mutate(account_id, |rec| {
+            !std::mem::replace(&mut rec.gift_reserved, true)
+        })
     }
 
     pub fn is_share_claimed(&self, account_id: &str) -> bool {
@@ -146,7 +154,7 @@ impl DailyTracker {
         self.mutate(account_id, |rec| rec.ranch_mall_claimed = true);
     }
 
-    fn mutate(&self, account_id: &str, f: impl FnOnce(&mut DailyRecord)) {
+    fn mutate<T>(&self, account_id: &str, f: impl FnOnce(&mut DailyRecord) -> T) -> T {
         let today = beijing_date_key();
         let mut map = self.entries.lock();
         let entry = map
@@ -161,7 +169,7 @@ impl DailyTracker {
                 ..Default::default()
             };
         }
-        f(entry);
+        f(entry)
     }
 }
 
@@ -184,6 +192,14 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn gift_reservation_is_per_account() {
+        let tracker = DailyTracker::new();
+        assert!(tracker.reserve_gift("a"));
+        assert!(!tracker.reserve_gift("a"));
+        assert!(tracker.reserve_gift("b"));
+    }
 
     #[test]
     fn formats_known_unix_dates_correctly() {

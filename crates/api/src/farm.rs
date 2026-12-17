@@ -93,6 +93,7 @@ pub async fn login(client: &GameClient) -> Result<UserState> {
         level: i32::try_from(basic.level).unwrap_or(i32::MAX),
         gold: basic.gold,
         gold_bean: None,
+        diamond: None,
         exp: basic.exp,
         open_id: basic.open_id.clone(),
     };
@@ -419,16 +420,24 @@ pub async fn farming_for(
 
 // ==================== 背包 ====================
 
+async fn read_bag(client: &GameClient, method: &str) -> Result<itempb::BagReply> {
+    let serial = client.begin_wallet_read();
+    let reply: Result<itempb::BagReply> = client
+        .call(service::ITEM, method, &itempb::BagRequest {})
+        .await;
+    let values = [1004, 1005].map(|id| reply.as_ref().ok().and_then(|r| wallet_amount(r, id)));
+    client.finish_wallet_read(serial, values);
+    reply
+}
+
 /// 查背包。
 pub async fn bag(client: &GameClient) -> Result<itempb::BagReply> {
-    let request = itempb::BagRequest {};
-    client.call(service::ITEM, "Bag", &request).await
+    read_bag(client, "Bag").await
 }
 
 /// 查背包（GetBag 别名，默认农场场景）。
 pub async fn get_bag(client: &GameClient) -> Result<itempb::BagReply> {
-    let request = itempb::BagRequest {};
-    client.call(service::ITEM, "GetBag", &request).await
+    read_bag(client, "GetBag").await
 }
 
 /// 查牧场背包（`global_scene_id = 2`：幼崽、产物、罐头等）。
@@ -462,9 +471,13 @@ pub async fn use_item_on(
 
 /// 从背包解析金豆豆余额：必须恰好存在一条有效 `1005` 堆叠，否则返回 `None`。
 pub fn gold_bean_amount(reply: &itempb::BagReply) -> Option<i64> {
+    wallet_amount(reply, 1005)
+}
+
+pub fn wallet_amount(reply: &itempb::BagReply, id: i64) -> Option<i64> {
     let items = reply.item_bag.as_ref()?.items.as_slice();
     let mut found: Option<i64> = None;
-    for item in items.iter().filter(|item| item.id == 1005) {
+    for item in items.iter().filter(|item| item.id == id) {
         if item.is_locked || item.count < 0 || found.is_some() {
             return None;
         }
@@ -473,14 +486,10 @@ pub fn gold_bean_amount(reply: &itempb::BagReply) -> Option<i64> {
     found
 }
 
-/// 刷新会话中的金豆豆余额（背包中恰好一条有效 1005 记录时才会更新）。
+/// 刷新会话中两种余额，缺失或不唯一时清除旧值。
 pub async fn refresh_gold_bean(client: &GameClient) -> Result<Option<i64>> {
-    let reply = bag(client).await?;
-    let amount = gold_bean_amount(&reply);
-    if let Some(value) = amount {
-        client.set_gold_bean(value);
-    }
-    Ok(amount)
+    bag(client).await?;
+    Ok(client.user().gold_bean)
 }
 
 /// 批量使用道具。

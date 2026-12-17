@@ -9,6 +9,36 @@ use serde_json::{json, Value};
 
 use qqfarm_api::GameClient;
 
+fn verify_giant_placement(
+    items: &[qqfarm_proto::gamepb::ranchpb::PlaceAnimalItem],
+    reply: &qqfarm_proto::gamepb::ranchpb::PlaceAnimalReply,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for target in items.iter().filter(|t| t.giant_cub_item_id > 0) {
+        let verified = reply.op_results.iter().any(|row| {
+            row.kind == 1
+                && row.target_id > 0
+                && row.facility_inst_id == target.ranch_inst_id
+                && reply
+                    .ranches
+                    .iter()
+                    .filter(|r| r.ranch_inst_id == target.ranch_inst_id)
+                    .flat_map(|r| &r.animals)
+                    .any(|a| {
+                        i64::from(a.animal_inst_id) == row.target_id
+                            && a.animal_id == target.animal_id
+                            && a.mutation.as_ref().is_some_and(|m| m.mutation_type == 1)
+                    })
+                && seen.insert((row.facility_inst_id, row.target_id))
+        });
+        anyhow::ensure!(
+            verified,
+            "放养已提交，新增动物的巨大化状态未确认，请核对栏舍与幼崽库存"
+        );
+    }
+    Ok(())
+}
+
 fn parse_animal_refs(params: &Value) -> Result<Vec<qqfarm_proto::gamepb::ranchpb::AnimalRef>> {
     let items = params
         .get("animals")
@@ -848,7 +878,11 @@ async fn dispatch_inner(
             if i32_of("global_scene_id") == Some(2) {
                 json_of(farm::get_ranch_bag(client).await?)
             } else {
-                json_of(farm::bag(client).await?)
+                let mut value = json_of(farm::bag(client).await?)?;
+                let user = client.user();
+                value["diamond"] = json!(user.diamond);
+                value["gold_bean"] = json!(user.gold_bean);
+                Ok(value)
             }
         }
         ("farm", "Use") | ("farm", "BatchUse") | ("farm", "Sell") => {
@@ -892,6 +926,24 @@ async fn dispatch_inner(
             )
             .await?,
         ),
+        ("shop", "RotationShopInfo") => {
+            let id = i64_of("shop_id").unwrap_or(7);
+            anyhow::ensure!(id == 7, "牧场集市 shop_id 为 7");
+            json_of(shop::rotation_shop_info(client, id).await?)
+        }
+        ("shop", "RotationBuyGoods") => {
+            let request = qqfarm_proto::gamepb::shoppb::RotationBuyGoodsRequest {
+                goods_id: need_i64("goods_id")?,
+                count: i32::try_from(need_i64("count")?)?,
+                period_day: need_i64("period_day")?,
+                round_index: i32::try_from(need_i64("round_index")?)?,
+            };
+            let cap = params
+                .get("max_price")
+                .map(|_| need_i64("max_price"))
+                .transpose()?;
+            json_of(crate::market::exchange(client, request, cap).await?)
+        }
         ("shop", "RefreshShopInfo") => {
             let shop_id = need_i64("shop_id")?;
             let detail = params
@@ -1276,7 +1328,19 @@ async fn dispatch_inner(
                         .unwrap_or(0),
                 });
             }
-            json_of(ranch::place_animal(client, parsed).await?)
+            for target in &parsed {
+                if target.giant_cub_item_id != 0 {
+                    anyhow::ensure!(
+                        crate::catalog::animal_by_id(target.animal_id)
+                            .is_some_and(|a| a.id == target.animal_id
+                                && a.giant_cub_item_id == Some(target.giant_cub_item_id)),
+                        "巨大幼崽与动物不匹配"
+                    );
+                }
+            }
+            let reply = ranch::place_animal(client, parsed.clone()).await?;
+            verify_giant_placement(&parsed, &reply)?;
+            json_of(reply)
         }
         ("ranch", "FeedAnimal") => {
             let targets = parse_animal_refs(params)?;
@@ -1459,6 +1523,40 @@ async fn dispatch_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giant_placement_requires_matching_mutation_and_instance() {
+        use qqfarm_proto::gamepb::ranchpb::*;
+        let target = PlaceAnimalItem {
+            animal_id: 60002,
+            giant_cub_item_id: 65002,
+            ranch_inst_id: 1,
+        };
+        let mut reply = PlaceAnimalReply {
+            op_results: vec![FacilityOpResult {
+                target_id: 5,
+                kind: 1,
+                facility_inst_id: 1,
+                ..Default::default()
+            }],
+            ranches: vec![RanchDetail {
+                ranch_inst_id: 1,
+                animals: vec![AnimalDetail {
+                    animal_id: 60002,
+                    animal_inst_id: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(verify_giant_placement(&[target], &reply).is_err());
+        reply.ranches[0].animals[0].mutation = Some(AnimalMutationView {
+            mutation_type: 1,
+            ..Default::default()
+        });
+        assert!(verify_giant_placement(&[target], &reply).is_ok());
+        assert!(verify_giant_placement(&[target, target], &reply).is_err());
+    }
 
     #[test]
     fn parses_animal_and_shelf_targets() {

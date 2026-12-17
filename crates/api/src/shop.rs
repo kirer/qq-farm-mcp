@@ -1,4 +1,4 @@
-//! 商店接口：ShopService / MallService（7 个方法）
+//! 商店接口：ShopService / MallService
 
 use anyhow::Result;
 
@@ -41,6 +41,29 @@ pub async fn buy_goods(
         price,
     };
     client.call(service::SHOP, "BuyGoods", &request).await
+}
+
+/// 牧场集市与稀有种子商店使用不同协议。
+pub async fn rotation_shop_info(
+    client: &GameClient,
+    shop_id: i64,
+) -> Result<shoppb::RotationShopInfoReply> {
+    client
+        .call(
+            service::SHOP,
+            "RotationShopInfo",
+            &shoppb::RotationShopInfoRequest { shop_id },
+        )
+        .await
+}
+
+pub async fn rotation_buy_goods(
+    client: &GameClient,
+    request: &shoppb::RotationBuyGoodsRequest,
+) -> Result<shoppb::RotationBuyGoodsReply> {
+    client
+        .call(service::SHOP, "RotationBuyGoods", request)
+        .await
 }
 
 /// 查刷新/稀有商店货架原始字节与解码结果（如 `shop_id=8` 稀有种子商店）。

@@ -95,7 +95,7 @@ if [[ -z "$PROTO_DIFF" ]]; then
   echo "  状态 : 全部一致 ✓（已忽略 Rust 专有的 ranchpb.proto）"
 else
   printf '%s\n' "$PROTO_DIFF" | sed 's/^/  /'
-  echo "  提示 : userpb.proto 保留了 protoc 所需显式 import，plantpb.proto 保留了 FertilizeReply.fertilizer bytes 修复，shop-travel.proto 为新增游历/明信片协议，均属已知差异。"
+  echo "  提示 : userpb.proto 保留了 protoc 所需显式 import，plantpb.proto 保留了 FertilizeReply.fertilizer bytes 修复，shop-travel.proto 保留 int64 GID，shoppb.proto 补充 RefreshShop 与牧场集市协议，均属已知差异。"
 fi
 
 echo
@@ -103,6 +103,9 @@ echo "## 6. P1/P2 重点文件变动提醒"
 for path in \
   core/src/utils/tsdk-runtime.js \
   core/src/services/ranch-codec.js \
+  core/src/services/ranch-market.js \
+  core/src/services/ranch-forage.js \
+  core/src/gameConfig/RanchManual.json \
   core/src/services/ace-service.js \
   core/src/utils/network.js \
   core/src/services/wx-login/service.js \
