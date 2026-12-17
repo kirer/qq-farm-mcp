@@ -160,6 +160,8 @@ pub(crate) use plant::{
 };
 
 mod gift;
+#[cfg(test)]
+pub(crate) use gift::open_gift;
 pub(crate) use gift::run_gold_bean_gift;
 #[cfg(test)]
 use gift::{gift_receipt, gift_stack, GOLD_BEAN_GIFT};

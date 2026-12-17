@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -47,15 +47,68 @@ struct ReconnectBackoff {
 pub struct Manager {
     tsdk_path: PathBuf,
     data_dir: PathBuf,
-    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
-    /// 用户显式调用 `disconnect` 的账号集合，后台守护不自动重连它们。
-    manually_disconnected: Mutex<HashSet<String>>,
-    /// 每次 `disconnect` 递增的代际号，避免在途 `connect` 完成后把刚断开的账号重新拉起。
-    disconnect_gen: AtomicU64,
-    /// 单账号连接/续期串行锁，防止并发 `connect` 触发重复顶号或一次性 `refresh_token` 轮换竞态。
-    connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// 断线自动重连退避状态（避免被顶号或服务端维护时高频抢连）。
-    reconnect_backoff: Mutex<HashMap<String, ReconnectBackoff>>,
+    state: Mutex<ManagerState>,
+}
+
+/// 在同一临界区校验断开意图、发布会话和清除退避，所有 I/O 均在锁外执行。
+#[derive(Default)]
+struct ManagerState {
+    sessions: BTreeMap<String, Arc<Session>>,
+    manual: HashSet<String>,
+    connecting: HashMap<String, Attempt>,
+    backoff: HashMap<String, ReconnectBackoff>,
+}
+
+struct Attempt {
+    cancelled: bool,
+    done: watch::Sender<()>,
+}
+
+/// 仅持有登记凭据。成功、出错、任务取消时关闭通道，唤醒所有等待者。
+struct Flight<'a> {
+    manager: &'a Manager,
+    id: &'a str,
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let attempt = self.manager.state.lock().connecting.remove(self.id);
+        drop(attempt);
+    }
+}
+
+enum Connection<'a> {
+    Online(Arc<Session>),
+    Start(Flight<'a>),
+}
+
+impl Manager {
+    async fn acquire<'a>(&'a self, id: &'a str, explicit: bool) -> Result<Connection<'a>> {
+        loop {
+            let mut wait = {
+                let mut state = self.state.lock();
+                if let Some(s) = state.sessions.get(id) {
+                    return Ok(Connection::Online(s.clone()));
+                }
+                if !explicit && state.manual.contains(id) {
+                    anyhow::bail!("账号 {id} 已手动断开，请先调用 connect 上线");
+                }
+                if let Some(active) = state.connecting.get(id) {
+                    active.done.subscribe()
+                } else {
+                    let (done, _) = watch::channel(());
+                    state.connecting.insert(
+                        id.into(),
+                        Attempt {
+                            cancelled: false,
+                            done,
+                        },
+                    );
+                    return Ok(Connection::Start(Flight { manager: self, id }));
+                }
+            };
+            let _ = wait.changed().await;
+        }
+    }
 }
 
 impl Manager {
@@ -63,20 +116,8 @@ impl Manager {
         Self {
             tsdk_path,
             data_dir,
-            sessions: Mutex::new(BTreeMap::new()),
-            manually_disconnected: Mutex::new(HashSet::new()),
-            disconnect_gen: AtomicU64::new(0),
-            connect_locks: Mutex::new(HashMap::new()),
-            reconnect_backoff: Mutex::new(HashMap::new()),
+            state: Mutex::default(),
         }
-    }
-
-    fn account_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.connect_locks
-            .lock()
-            .entry(account_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 
     /// 将 ID / GID / 昵称解析为规范的 `account_id`（先查在线会话，再查磁盘账号库）。
@@ -86,7 +127,8 @@ impl Manager {
             anyhow::bail!("账号查询参数不能为空");
         }
         {
-            let sessions = self.sessions.lock();
+            let state = self.state.lock();
+            let sessions = &state.sessions;
             if sessions.contains_key(q) {
                 return Ok(q.to_string());
             }
@@ -134,33 +176,27 @@ impl Manager {
     }
 
     fn reap_closed_sessions(&self) {
-        let closed_ids: Vec<String> = self
-            .sessions
-            .lock()
-            .iter()
-            .filter(|(_, session)| !session.client.gateway().is_alive())
-            .map(|(id, _)| id.clone())
-            .collect();
-        if closed_ids.is_empty() {
-            return;
-        }
-        let now = crate::store::now_secs();
-        let mut sessions = self.sessions.lock();
-        let mut backoff = self.reconnect_backoff.lock();
-        for id in closed_ids {
-            if let Some(session) = sessions.remove(&id) {
-                warn!(
-                    target: "manager",
-                    "账号 {id} 网关已断开，已移除会话并排期 60 秒后自动重连"
-                );
-                session.keepalive.stop();
-                // 首次断线延后 60 秒再自动重连：既能快速从隔夜断网恢复，
-                // 也给用户手机微信临时登录留出缓冲窗口。
-                backoff.entry(id).or_insert(ReconnectBackoff {
+        let mut closed = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.sessions.retain(|id, s| {
+                let alive = s.client.gateway().is_alive();
+                if !alive {
+                    closed.push((id.clone(), s.clone()));
+                }
+                alive
+            });
+            let now = crate::store::now_secs();
+            for (id, _) in &closed {
+                state.backoff.entry(id.clone()).or_insert(ReconnectBackoff {
                     failures: 0,
                     next_retry_at: now + 60,
                 });
             }
+        }
+        for (id, session) in closed {
+            warn!(target:"manager","账号 {id} 网关已断开，已移除会话并排期 60 秒后自动重连");
+            session.keepalive.stop();
         }
     }
 
@@ -180,18 +216,18 @@ impl Manager {
             if let Some(session) = self.session(id) {
                 return Ok(session);
             }
-            if self.manually_disconnected.lock().contains(id) {
+            if self.state.lock().manual.contains(id) {
                 anyhow::bail!("账号 {id} 已手动断开，请先调用 connect 上线");
             }
             info!(target: "manager", "账号 {id} 当前离线，按需自动重连...");
-            return self.connect(Some(id)).await;
+            return self.connect_inner(Some(id), false).await;
         }
 
         if let Some(session) = self.first_session() {
             return Ok(session);
         }
         info!(target: "manager", "当前没有在线账号，尝试按需自动重连第一个可用账号...");
-        self.connect(None).await
+        self.connect_inner(None, false).await
     }
 
     /// 后台断线自动重连守护：每 30 秒巡检一次，把意外断线且有可用/可续期凭证的账号自动拉起。
@@ -216,11 +252,18 @@ impl Manager {
                 let now = crate::store::now_secs();
                 let mut due_ids = Vec::new();
                 {
-                    let sessions = self.sessions.lock();
-                    let manual = self.manually_disconnected.lock();
-                    let backoff = self.reconnect_backoff.lock();
+                    let state = self.state.lock();
+                    let ManagerState {
+                        sessions,
+                        manual,
+                        backoff,
+                        connecting,
+                    } = &*state;
                     for account in &store.accounts {
-                        if sessions.contains_key(&account.id) || manual.contains(&account.id) {
+                        if sessions.contains_key(&account.id)
+                            || manual.contains(&account.id)
+                            || connecting.contains_key(&account.id)
+                        {
                             continue;
                         }
                         if !account.is_usable() && !account.can_refresh() {
@@ -243,7 +286,7 @@ impl Manager {
                 for id in due_ids {
                     let manager = self.clone();
                     set.spawn(async move {
-                        let res = manager.connect(Some(&id)).await.map(|_| ());
+                        let res = manager.connect_inner(Some(&id), false).await.map(|_| ());
                         (id, res)
                     });
                 }
@@ -255,8 +298,11 @@ impl Manager {
                             info!(target: "manager", "账号 {id} 后台自动重连成功");
                         }
                         Err(error) => {
-                            let mut backoff = self.reconnect_backoff.lock();
-                            let entry = backoff.entry(id.clone()).or_default();
+                            let mut state = self.state.lock();
+                            if state.manual.contains(&id) || state.sessions.contains_key(&id) {
+                                continue;
+                            }
+                            let entry = state.backoff.entry(id.clone()).or_default();
                             entry.failures = entry.failures.saturating_add(1);
                             let wait = Self::next_backoff_secs(entry.failures);
                             entry.next_retry_at = crate::store::now_secs() + wait;
@@ -275,40 +321,47 @@ impl Manager {
     /// 当前在线账号 ID。
     pub fn online_ids(&self) -> Vec<String> {
         self.reap_closed_sessions();
-        self.sessions.lock().keys().cloned().collect()
+        self.state.lock().sessions.keys().cloned().collect()
     }
 
     /// 取指定账号的会话。
     pub fn session(&self, account_id: &str) -> Option<Arc<Session>> {
         self.reap_closed_sessions();
-        self.sessions.lock().get(account_id).cloned()
+        self.state.lock().sessions.get(account_id).cloned()
     }
 
     /// 取第一个在线账号（单账号场景用）。
     pub fn first_session(&self) -> Option<Arc<Session>> {
         self.reap_closed_sessions();
-        self.sessions.lock().values().next().cloned()
+        self.state.lock().sessions.values().next().cloned()
     }
 
     /// 连接一个已保存的账号（支持账号 ID / GID / 昵称）。
     ///
-    /// 已经在线时直接返回现有会话；同一账号并发连接经由 `connect_locks` 串行化，
+    /// 已经在线时直接返回现有会话；同一账号并发连接经由 `connecting` 串行化，
     /// 避免重复顶号或一次性 `refresh_token` 轮换竞态。
     pub async fn connect(&self, account_id: Option<&str>) -> Result<Arc<Session>> {
+        self.connect_inner(account_id, true).await
+    }
+    async fn connect_inner(
+        &self,
+        account_id: Option<&str>,
+        explicit: bool,
+    ) -> Result<Arc<Session>> {
         self.reap_closed_sessions();
         let resolved_id = match account_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => Some(self.resolve_account_id(q)?),
             None => None,
         };
 
-        // 确定锁键：指定账号锁该账号，未指定时先检查在线会话，否则从账号库解析目标 ID。
+        // 确定连接目标：优先指定账号，未指定时先检查在线会话，否则从账号库解析目标 ID。
         let target_id = if let Some(id) = resolved_id {
-            if let Some(existing) = self.sessions.lock().get(&id).cloned() {
+            if let Some(existing) = self.state.lock().sessions.get(&id).cloned() {
                 return Ok(existing);
             }
             id
         } else {
-            if let Some(existing) = self.sessions.lock().values().next().cloned() {
+            if let Some(existing) = self.state.lock().sessions.values().next().cloned() {
                 return Ok(existing);
             }
             let store = AccountStore::load(&self.data_dir)?;
@@ -319,26 +372,19 @@ impl Manager {
                 .ok_or_else(|| anyhow::anyhow!("没有可用账号，需要重新扫码"))?
         };
 
-        let lock = self.account_lock(&target_id);
-        let _guard = lock.lock().await;
-
-        // 拿锁后二次检查：可能前一个并发请求已经连上了。
-        self.reap_closed_sessions();
-        if let Some(existing) = self.sessions.lock().get(&target_id).cloned() {
-            return Ok(existing);
-        }
-
-        let gen_before = self.disconnect_gen.load(Ordering::Acquire);
+        let _flight = match self.acquire(&target_id, explicit).await? {
+            Connection::Online(s) => return Ok(s),
+            Connection::Start(flight) => flight,
+        };
         let (account, _refreshed) =
             crate::store::ensure_credentials(&self.data_dir, Some(&target_id))
                 .await
                 .context("没有可用凭证")?;
-        let session = self.connect_account(account, gen_before).await?;
-        Ok(session)
+        self.connect_account(account).await
     }
 
-    /// 连接指定账号（内部用，已持有单账号连接锁并确认凭证可用）。
-    async fn connect_account(&self, mut account: Account, gen_before: u64) -> Result<Arc<Session>> {
+    /// 调用方已为该账号登记唯一连接任务。
+    async fn connect_account(&self, mut account: Account) -> Result<Arc<Session>> {
         let account_id = account.id.clone();
         let is_qq = account.login_type.eq_ignore_ascii_case("QQ");
         info!(target: "manager", "正在连接账号 {account_id}...");
@@ -451,24 +497,21 @@ impl Manager {
             connected_at: crate::store::now_secs(),
         });
 
-        // 若连接进行期间用户显式调用了 disconnect，中止并丢弃刚建立的会话。
-        if self.disconnect_gen.load(Ordering::Acquire) != gen_before
-            && self.manually_disconnected.lock().contains(&account_id)
         {
-            session.keepalive.stop();
-            anyhow::bail!("账号 {account_id} 在连接过程中已被手动断开");
+            let mut state = self.state.lock();
+            if state
+                .connecting
+                .get(&account_id)
+                .is_none_or(|a| a.cancelled)
+            {
+                drop(state);
+                session.keepalive.stop();
+                anyhow::bail!("账号 {account_id} 在连接过程中已被手动断开");
+            }
+            state.manual.remove(&account_id);
+            state.backoff.remove(&account_id);
+            state.sessions.insert(account_id.clone(), session.clone());
         }
-
-        // 同一账号重连时先停掉旧的，并清除手动断开与退避记录
-        if let Some(previous) = self
-            .sessions
-            .lock()
-            .insert(account_id.clone(), session.clone())
-        {
-            previous.keepalive.stop();
-        }
-        self.manually_disconnected.lock().remove(&account_id);
-        self.reconnect_backoff.lock().remove(&account_id);
 
         info!(
             target: "manager",
@@ -483,10 +526,16 @@ impl Manager {
         let account_id = self
             .resolve_account_id(query)
             .unwrap_or_else(|_| query.trim().to_string());
-        self.disconnect_gen.fetch_add(1, Ordering::Release);
-        self.manually_disconnected.lock().insert(account_id.clone());
-        self.reconnect_backoff.lock().remove(&account_id);
-        match self.sessions.lock().remove(&account_id) {
+        let previous = {
+            let mut state = self.state.lock();
+            state.manual.insert(account_id.clone());
+            if let Some(attempt) = state.connecting.get_mut(&account_id) {
+                attempt.cancelled = true;
+            }
+            state.backoff.remove(&account_id);
+            state.sessions.remove(&account_id)
+        };
+        match previous {
             Some(session) => {
                 session.keepalive.stop();
                 info!(target: "manager", "账号 {account_id} 已断开");
@@ -498,16 +547,27 @@ impl Manager {
 
     /// 断开全部账号（均标记为手动断开）。
     pub fn disconnect_all(&self) -> usize {
-        self.disconnect_gen.fetch_add(1, Ordering::Release);
-        let mut sessions = self.sessions.lock();
+        let sessions = {
+            let mut state = self.state.lock();
+            let ManagerState {
+                sessions,
+                manual,
+                connecting,
+                backoff,
+            } = &mut *state;
+            for (id, attempt) in connecting {
+                attempt.cancelled = true;
+                manual.insert(id.clone());
+            }
+            manual.extend(sessions.keys().cloned());
+            manual.extend(backoff.keys().cloned());
+            backoff.clear();
+            std::mem::take(sessions)
+        };
         let count = sessions.len();
-        let mut manual = self.manually_disconnected.lock();
-        for (id, session) in sessions.iter() {
-            manual.insert(id.clone());
+        for session in sessions.values() {
             session.keepalive.stop();
         }
-        sessions.clear();
-        self.reconnect_backoff.lock().clear();
         info!(target: "manager", "已断开全部 {count} 个账号");
         count
     }
@@ -516,7 +576,7 @@ impl Manager {
     ///
     /// 单个账号失败不影响其他账号，失败会记日志；`accounts.json` 写入受
     /// `store::STORE_IO_LOCK` 保护，多账号并发续期/回写 gid 安全无竞态。
-    pub async fn connect_all_saved(self: &Arc<Self>) -> Vec<(String, Result<()>)> {
+    pub async fn connect_all_saved(self: &Arc<Self>, explicit: bool) -> Vec<(String, Result<()>)> {
         let store = match AccountStore::load(&self.data_dir) {
             Ok(store) => store,
             Err(error) => {
@@ -539,7 +599,7 @@ impl Manager {
             let id = account.id;
             set.spawn(async move {
                 let result = manager
-                    .connect(Some(&id))
+                    .connect_inner(Some(&id), explicit)
                     .await
                     .map(|_| ())
                     .map_err(|error| anyhow::anyhow!("{error:#}"));
@@ -643,5 +703,64 @@ mod tests {
         let manager = Manager::new(PathBuf::from("tsdk.wasm"), dir.path().to_path_buf());
         assert!(!manager.disconnect("nobody"));
         assert_eq!(manager.disconnect_all(), 0);
+    }
+
+    #[tokio::test]
+    async fn single_flight_releases_on_cancellation_without_blocking_other_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(Manager::new("x".into(), dir.path().into()));
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        let m = manager.clone();
+        let task = tokio::spawn(async move {
+            let _flight = m.acquire("a", false).await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        rx.await.unwrap();
+        let _other = manager.acquire("b", false).await.unwrap();
+        let wait = manager.acquire("a", false);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait)
+            .await
+            .is_err());
+        task.abort();
+        let next = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(next);
+        assert!(!manager.state.lock().connecting.contains_key("a"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_only_matching_attempt_and_blocks_automatic_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::new("x".into(), dir.path().into());
+        let a = manager.acquire("a", false).await.unwrap();
+        let b = manager.acquire("b", false).await.unwrap();
+        manager
+            .state
+            .lock()
+            .backoff
+            .insert("a".into(), ReconnectBackoff::default());
+        manager.disconnect("a");
+        {
+            let state = manager.state.lock();
+            assert!(state.connecting["a"].cancelled);
+            assert!(!state.connecting["b"].cancelled);
+            assert!(state.backoff.is_empty());
+        }
+        drop(a);
+        assert!(manager.acquire("a", false).await.is_err());
+        let _explicit = manager.acquire("a", true).await.unwrap();
+        manager.disconnect_all();
+        assert!(manager
+            .state
+            .lock()
+            .connecting
+            .values()
+            .all(|a| a.cancelled));
+        drop(b);
+        assert!(manager.acquire("b", false).await.is_err());
     }
 }

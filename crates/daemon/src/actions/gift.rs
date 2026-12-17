@@ -30,37 +30,36 @@ pub(super) fn gift_receipt(reply: &itempb::UseReply, uid: i64) -> bool {
     matches!(reply.used_items.as_slice(),[i] if i.id==GOLD_BEAN_GIFT && i.count==1 && (i.uid==0 || i.uid==uid))
 }
 
-async fn open_gift(state: &ApiState, session: &Session, dry_run: bool) -> Result<Value> {
-    routine::ensure_scene(session, 1).await?;
-    let client = &session.client;
-    anyhow::ensure!(client.gid() > 0, "账号未确认");
-    let path = state
-        .manager
-        .data_dir()
-        .join(format!("gold-bean-gift-{}.day", client.gid()));
+pub(crate) async fn open_gift(
+    dir: &std::path::Path,
+    tracker: &crate::throttle::DailyTracker,
+    session: &impl crate::rpc::GiftRpc,
+    dry_run: bool,
+) -> Result<Value> {
+    session.scene(1).await?;
+    let gid = session.gid();
+    anyhow::ensure!(gid > 0, "账号未确认");
+    let path = dir.join(format!("gold-bean-gift-{gid}.day"));
     let today = crate::throttle::beijing_date_key();
     if path.try_exists()? && std::fs::read_to_string(&path)? == today {
         return Ok(json!({"duplicate_skipped":true}));
     }
-    let Some(item) = gift_stack(&farm::bag(client).await?, now_secs())? else {
+    let Some(item) = gift_stack(&session.bag().await?, now_secs())? else {
         return Ok(json!({"skipped":"无可用金豆豆藏品礼包"}));
     };
     if dry_run {
         return Ok(json!({"would_open":1}));
     }
-    if !state.daily_tracker.reserve_gift(&session.account_id) {
+    if !tracker.reserve_gift(session.account_id()) {
         return Ok(json!({"duplicate_skipped":true}));
     }
     // 先落盘，进程重启或回执丢失也不重复消耗。
     crate::store::write_private_atomic(&path, today.as_bytes())?;
-    let reply = session
-        .write_throttle
-        .run(|| farm::use_item(client, item.clone()))
-        .await?;
+    let reply = session.use_item(&item).await?;
     if !gift_receipt(&reply, item.uid) {
         bail!("礼包回执不完整，请核对库存，今日不再重复开启");
     }
-    client.invalidate_wallet(1005);
+    session.invalidate_wallet(1005);
     Ok(json!({"opened":1,"item_id":GOLD_BEAN_GIFT}))
 }
 
@@ -72,9 +71,14 @@ pub async fn run_gold_bean_gift(
     let results = fanout_accounts(state, accounts, Collection::Completion, |session| {
         let state = state.clone();
         async move {
-            let mut row = open_gift(&state, &session, dry_run)
-                .await
-                .unwrap_or_else(|e| json!({"errors":[format!("{e:#}")]}));
+            let mut row = open_gift(
+                state.manager.data_dir(),
+                &state.daily_tracker,
+                session.as_ref(),
+                dry_run,
+            )
+            .await
+            .unwrap_or_else(|e| json!({"errors":[format!("{e:#}")]}));
             row["account_id"] = json!(session.account_id);
             row
         }

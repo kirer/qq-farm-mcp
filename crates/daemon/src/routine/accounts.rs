@@ -107,7 +107,7 @@ pub async fn ensure_target_sessions(
         }
         _ => {
             if state.manager.online_ids().is_empty() {
-                let _ = state.manager.connect_all_saved().await;
+                let _ = state.manager.connect_all_saved(false).await;
             }
             resolve_target_sessions(state, None)
         }
@@ -133,7 +133,7 @@ pub async fn run_routine_all(
                 Some(farm_opts) => {
                     let mut f = farm_opts.clone();
                     f.dry_run = f.dry_run || opts.dry_run;
-                    Some(maintain_farm(&session, &f).await)
+                    Some(maintain_farm(session.as_ref(), &f).await)
                 }
                 None => None,
             };
@@ -142,7 +142,7 @@ pub async fn run_routine_all(
                 Some(ranch_opts) => {
                     let mut r = ranch_opts.clone();
                     r.dry_run = r.dry_run || opts.dry_run;
-                    Some(maintain_ranch(&session, &r).await)
+                    Some(maintain_ranch(session.as_ref(), &r).await)
                 }
                 None => None,
             };

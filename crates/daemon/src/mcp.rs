@@ -110,7 +110,7 @@ async fn call_tool(name: &str, args: Value, state: &Arc<ApiState>) -> anyhow::Re
         "connect" => {
             let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             if all {
-                let results = state.manager.connect_all_saved().await;
+                let results = state.manager.connect_all_saved(true).await;
                 let items: Vec<Value> = results
                     .into_iter()
                     .map(|(id, res)| match res {

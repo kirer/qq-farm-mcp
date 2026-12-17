@@ -12,6 +12,7 @@ mod catalog;
 mod dispatch;
 mod fanout;
 mod forage;
+mod http;
 mod keepalive;
 mod login;
 mod mall_wire;
@@ -21,6 +22,9 @@ mod mcp;
 mod overview;
 mod persistence;
 mod routine;
+mod rpc;
+#[cfg(test)]
+mod rpc_tests;
 mod store;
 mod throttle;
 mod workflow;
@@ -76,7 +80,7 @@ async fn main() -> Result<()> {
     let restored_workflows = workflows.clone();
     tokio::spawn(async move {
         info!(target: "daemon", "正在后台并发恢复已保存的账号...");
-        let results = restore_manager.connect_all_saved().await;
+        let results = restore_manager.connect_all_saved(false).await;
         if results.is_empty() {
             info!(target: "daemon", "没有已保存的账号，请通过接口或 MCP 扫码登录");
         }

@@ -24,9 +24,9 @@ pub async fn collect_overview(
 ) -> Result<Value> {
     if auto_connect {
         if let Some(id) = account_id {
-            let _ = state.manager.connect(Some(id)).await;
+            let _ = state.manager.ensure_session(Some(id)).await;
         } else {
-            let _ = state.manager.connect_all_saved().await;
+            let _ = state.manager.connect_all_saved(false).await;
         }
     }
 

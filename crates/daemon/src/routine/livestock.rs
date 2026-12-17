@@ -2,18 +2,18 @@ use super::*;
 
 // ==================== 2. 牧场清理、触发产出与正常收获 ====================
 
-async fn fetch_ranch_detail(session: &Session) -> Result<ranchpb::GetRanchDetailReply> {
-    let client = &session.client;
-    ensure_scene(session, 2).await?;
-    ranch::get_ranch_detail(client, client.gid(), &[]).await
+async fn fetch_ranch_detail(
+    session: &impl crate::rpc::RanchRpc,
+) -> Result<ranchpb::GetRanchDetailReply> {
+    session.scene(2).await?;
+    session.detail().await
 }
 
 pub async fn maintain_ranch(
-    session: &Session,
+    session: &impl crate::rpc::RanchRpc,
     options: &RanchMaintainOptions,
 ) -> RanchMaintainReport {
     let mut report = RanchMaintainReport::default();
-    let client = &session.client;
 
     let detail = match fetch_ranch_detail(session).await {
         Ok(reply) => reply,
@@ -76,12 +76,7 @@ pub async fn maintain_ranch(
 
     // 先清理污物
     if options.clean && !dirty_ranch_ids.is_empty() {
-        let ids = dirty_ranch_ids.clone();
-        match session
-            .write_throttle
-            .run(|| ranch::clean_all_ranch(client, 0, &ids))
-            .await
-        {
+        match session.clean(&dirty_ranch_ids).await {
             Ok(_) => report.cleaned_hazards = hazard_total,
             Err(error) => report.errors.push(format!("清理牧场失败: {error:#}")),
         }
@@ -89,25 +84,15 @@ pub async fn maintain_ranch(
 
     // 触发待产动物产出
     if options.produce && !deliver_targets.is_empty() {
-        let count = deliver_targets.len();
-        match session
-            .write_throttle
-            .run(|| ranch::trigger_produce(client, 0, deliver_targets.clone()))
-            .await
-        {
-            Ok(_) => report.triggered_produce = count,
+        match session.produce(&deliver_targets).await {
+            Ok(_) => report.triggered_produce = deliver_targets.len(),
             Err(error) => report.errors.push(format!("触发产出失败: {error:#}")),
         }
     }
 
     // 正常收获货架与成熟动物（op = 1 同步收获成熟动物与货架产物，不自动放养幼崽、不耗罐头）
     if options.harvest && !harvest_ranch_ids.is_empty() {
-        let ids = harvest_ranch_ids.clone();
-        match session
-            .write_throttle
-            .run(|| ranch::harvest_ranch(client, &ids, 1, Vec::new(), Vec::new()))
-            .await
-        {
+        match session.collect(&harvest_ranch_ids).await {
             Ok(_) => {
                 report.harvested_ranches = harvest_ranch_ids.len();
                 report.harvested_shelves = shelf_count;
