@@ -69,20 +69,16 @@ pub async fn run_gold_bean_gift(
     accounts: Option<&[String]>,
     dry_run: bool,
 ) -> Result<Value> {
-    let mut set = JoinSet::new();
-    for session in routine::ensure_target_sessions(state, accounts).await? {
+    let results = fanout_accounts(state, accounts, Collection::Completion, |session| {
         let state = state.clone();
-        set.spawn(async move {
+        async move {
             let mut row = open_gift(&state, &session, dry_run)
                 .await
                 .unwrap_or_else(|e| json!({"errors":[format!("{e:#}")]}));
             row["account_id"] = json!(session.account_id);
             row
-        });
-    }
-    let mut results = Vec::new();
-    while let Some(row) = set.join_next().await {
-        results.push(row?);
-    }
+        }
+    })
+    .await?;
     Ok(json!({"dry_run":dry_run,"accounts":results}))
 }

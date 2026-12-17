@@ -121,13 +121,10 @@ pub async fn run_routine_all(
     options: RoutineOptions,
 ) -> Result<Value> {
     let started = Instant::now();
-    let sessions = ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-
-    for (idx, session) in sessions.into_iter().enumerate() {
+    let results = fanout_accounts(state, account_ids, Collection::Ordered, |session| {
         let tracker = state.daily_tracker.clone();
         let opts = options.clone();
-        set.spawn(async move {
+        async move {
             let nickname = session.nickname.clone();
             let account_id = session.account_id.clone();
             let gid = session.gid;
@@ -159,30 +156,17 @@ pub async fn run_routine_all(
                 None => None,
             };
 
-            (
-                idx,
-                json!({
-                    "account_id": account_id,
-                    "nickname": nickname,
-                    "gid": gid,
-                    "farm": farm_report,
-                    "ranch": ranch_report,
-                    "daily": daily_report,
-                }),
-            )
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "routine", "并发任务异常: {error}"),
+            RoutineReport {
+                account_id,
+                nickname,
+                gid,
+                farm: farm_report,
+                ranch: ranch_report,
+                daily: daily_report,
+            }
         }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let results: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
-
+    })
+    .await?;
     Ok(json!({
         "ok": true,
         "dry_run": options.dry_run,

@@ -63,10 +63,14 @@ fn parses_mall_price_and_limit_strictly() {
     assert!(parse_mall_price(&[0x08, 0xed]).is_none());
     assert!(parse_mall_price(&[0x10, 0x01, 0x08, 0x01]).is_some());
 
-    let (limit_type, bought, limit) =
-        parse_mall_limit(&[0x08, 0x01, 0x10, 0x01, 0x18, 0x03]).unwrap();
+    use crate::mall_wire::MallLimit;
+    let MallLimit {
+        limit_type,
+        bought,
+        limit,
+    } = MallLimit::strict(&[0x08, 0x01, 0x10, 0x01, 0x18, 0x03]).unwrap();
     assert_eq!((limit_type, bought, limit), (1, 1, 3));
-    assert!(parse_mall_limit(&[0x08, 0x01, 0x08, 0x02]).is_none());
+    assert!(MallLimit::strict(&[0x08, 0x01, 0x08, 0x02]).is_none());
 }
 
 #[test]
@@ -835,4 +839,18 @@ fn counts_claimable_travel_pass_tiers_accurately() {
         }],
     };
     assert_eq!(count_claimable_travel_pass_tiers(&list, now), 1);
+}
+
+#[test]
+fn concurrent_travel_events_do_not_lose_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for id in 1..=8 {
+            let path = dir.path();
+            scope.spawn(move || assert!(record_travel_event(path, id, "claim").unwrap()));
+        }
+    });
+    for id in 1..=8 {
+        assert!(!record_travel_event(dir.path(), id, "claim").unwrap());
+    }
 }

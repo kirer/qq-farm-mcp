@@ -164,22 +164,7 @@ impl AccountStore {
     /// 从磁盘读取。文件不存在时返回空库。
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = store_path(data_dir);
-        if !path.exists() {
-            return Ok(Self {
-                version: 1,
-                accounts: Vec::new(),
-            });
-        }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("读取账号库失败: {}", path.display()))?;
-        if text.trim().is_empty() {
-            return Ok(Self {
-                version: 1,
-                accounts: Vec::new(),
-            });
-        }
-        let mut store: Self = serde_json::from_str(&text)
-            .with_context(|| format!("解析账号库失败（文件可能损坏）: {}", path.display()))?;
+        let mut store: Self = crate::persistence::read_json(&path)?.unwrap_or_default();
         if store.version == 0 {
             store.version = 1;
         }
@@ -190,8 +175,7 @@ impl AccountStore {
     /// 原子写入磁盘，权限 0600（先以 0600 创建临时文件并 sync_all，再 rename）。
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = store_path(data_dir);
-        let text = serde_json::to_string_pretty(self).context("序列化账号库失败")?;
-        write_private_atomic(&path, text.as_bytes())?;
+        crate::persistence::write_json(&path, self)?;
         debug!(target: "store", "账号库已保存: {}", path.display());
         Ok(())
     }
@@ -316,56 +300,7 @@ pub fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join("accounts.json")
 }
 
-/// 原子写入敏感文件：Unix 下创建时直接设为 0600 并 `sync_all`，消除权限 TOCTOU 窗口。
-pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!("{e}.tmp"))
-        .unwrap_or_else(|| "tmp".to_string());
-    let temp = path.with_extension(ext);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&temp)
-        .with_context(|| format!("打开临时文件失败: {}", temp.display()))?;
-    file.write_all(content)
-        .with_context(|| format!("写入临时文件失败: {}", temp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("刷盘临时文件失败: {}", temp.display()))?;
-    drop(file);
-    set_private_permissions(&temp)?;
-    std::fs::rename(&temp, path)
-        .with_context(|| format!("原子替换文件失败: {}", path.display()))?;
-    Ok(())
-}
-
-/// 限制为仅本人可读写。
-fn set_private_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, permissions)
-            .with_context(|| format!("设置文件权限失败: {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
+pub use crate::persistence::write_private_atomic;
 
 /// 拿一个可用的登录凭证：优先用现有凭证，过期就续期。
 ///

@@ -10,13 +10,16 @@ mod actions;
 mod api;
 mod catalog;
 mod dispatch;
+mod fanout;
 mod forage;
 mod keepalive;
 mod login;
+mod mall_wire;
 mod manager;
 mod market;
 mod mcp;
 mod overview;
+mod persistence;
 mod routine;
 mod store;
 mod throttle;
@@ -65,7 +68,7 @@ async fn main() -> Result<()> {
     let token = load_or_create_token(&data_dir)?;
 
     let manager = Arc::new(Manager::new(tsdk_path, data_dir.clone()));
-    let daily_tracker = Arc::new(throttle::DailyTracker::new());
+    let daily_tracker = Arc::new(throttle::DailyTracker::load(&data_dir)?);
     let workflows = Arc::new(workflow::WorkflowEngine::load(&data_dir)?);
 
     // 后台并发恢复已保存账号，不阻塞 HTTP 控制端口监听（/health 与 /mcp 秒级就绪）

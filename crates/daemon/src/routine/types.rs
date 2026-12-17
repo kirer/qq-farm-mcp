@@ -25,7 +25,8 @@ impl Default for FarmMaintainOptions {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct FarmMaintainReport {
     pub cared: usize,
     pub harvested: usize,
@@ -61,7 +62,8 @@ impl Default for RanchMaintainOptions {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RanchMaintainReport {
     pub cleaned_hazards: usize,
     pub triggered_produce: usize,
@@ -116,7 +118,8 @@ impl Default for DailyClaimOptions {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DailyClaimReport {
     pub friend_interacted: Option<String>,
     pub farm_tasks_claimed: usize,
@@ -199,4 +202,36 @@ pub struct FriendBatchRequest {
     pub bug: bool,
     pub water: bool,
     pub dry_run: bool,
+}
+
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RoutineReport {
+    pub account_id: String,
+    pub nickname: String,
+    pub gid: i64,
+    pub farm: Option<FarmMaintainReport>,
+    pub ranch: Option<RanchMaintainReport>,
+    pub daily: Option<DailyClaimReport>,
+}
+impl DailyClaimReport {
+    pub fn total(&self) -> usize {
+        self.farm_tasks_claimed
+            + self.farm_actives_claimed
+            + self.ranch_tasks_claimed
+            + self.ranch_actives_claimed
+            + self.farm_mall_claimed
+            + self.ranch_mall_claimed
+            + self.emails_claimed
+            + self.red_packets_claimed
+            + self.illustrated_claimed
+            + self.dog_gifts_claimed
+            + self.month_cards_claimed
+            + usize::from(self.share_claimed)
+            + usize::from(
+                self.friend_interacted
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty()),
+            )
+    }
 }

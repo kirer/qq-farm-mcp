@@ -40,7 +40,7 @@ const MIN_INTERVAL_SECS: u64 = 60;
 const MAX_INTERVAL_SECS: u64 = 365 * 86_400;
 const MAX_JITTER_SECS: u64 = 600;
 const MAX_DELAY_SECS: u64 = 300;
-const MAX_STAGGER_SECS: u64 = 300;
+use crate::fanout::MAX_STAGGER_SECS;
 const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
 const ADHOC_WORKFLOW_ID: &str = "_adhoc";
 

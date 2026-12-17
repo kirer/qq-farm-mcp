@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::task::JoinSet;
 
 use qqfarm_api::{activity, farm, misc, ranch, shop, task, GameClient};
 
@@ -62,21 +61,11 @@ pub async fn collect_overview(
     }
 
     // 跨账号并发查询，按原顺序组装结果
-    let mut set = JoinSet::new();
-    for (idx, account) in targets.into_iter().enumerate() {
+    let rows = crate::fanout::collect(targets, crate::fanout::Collection::Ordered, |account| {
         let state = state.clone();
-        set.spawn(async move { (idx, collect_one(&state, &account).await) });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(item) = joined {
-            ordered.push(item);
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let rows: Vec<Value> = ordered.into_iter().map(|(_, row)| row).collect();
-
+        async move { collect_one(&state, &account).await }
+    })
+    .await?;
     let markdown_table = build_markdown_table(&rows);
     Ok(json!({
         "count": rows.len(),

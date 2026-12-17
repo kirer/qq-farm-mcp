@@ -43,21 +43,9 @@ pub struct WorkflowEngine {
 impl WorkflowEngine {
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(WORKFLOWS_FILE);
-        let (mut workflows, needs_seed) = if path.exists() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("读取工作流文件失败: {}", path.display()))?;
-            if text.trim().is_empty() {
-                (Vec::new(), true)
-            } else {
-                let file: WorkflowStoreFile = serde_json::from_str(&text)
-                    .with_context(|| format!("解析工作流文件失败: {}", path.display()))?;
-                let seed = !file.seeded_builtins && file.workflows.is_empty();
-                (file.workflows, seed)
-            }
-        } else {
-            (Vec::new(), true)
-        };
-
+        let file: WorkflowStoreFile = crate::persistence::read_json(&path)?.unwrap_or_default();
+        let needs_seed = !file.seeded_builtins && file.workflows.is_empty();
+        let mut workflows = file.workflows;
         let log_path = data_dir.join(WORKFLOW_LOGS_FILE);
         let initial_lines = std::fs::read_to_string(&log_path)
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
@@ -90,12 +78,14 @@ impl WorkflowEngine {
     pub(super) fn save_locked(&self, list: &[WorkflowDef]) -> Result<()> {
         let _guard = self.io_lock.lock();
         let path = self.data_dir.join(WORKFLOWS_FILE);
-        let payload = serde_json::to_string_pretty(&WorkflowStoreFile {
-            version: 1,
-            seeded_builtins: true,
-            workflows: list.to_vec(),
-        })?;
-        crate::store::write_private_atomic(&path, payload.as_bytes())
+        crate::persistence::write_json(
+            &path,
+            &WorkflowStoreFile {
+                version: 1,
+                seeded_builtins: true,
+                workflows: list.to_vec(),
+            },
+        )
     }
 
     pub(super) fn append_log(&self, entry: &WorkflowRunLog) -> Result<()> {

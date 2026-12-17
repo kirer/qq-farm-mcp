@@ -484,3 +484,59 @@ fn new_sync_actions_validate_and_serialize() {
     .unwrap();
     assert!(bad_cycle.action.validate().is_err());
 }
+
+#[test]
+fn typed_reports_preserve_nulls_omissions_and_preview_summary() {
+    let report = routine::RoutineReport {
+        account_id: "a".into(),
+        nickname: "n".into(),
+        gid: 7,
+        farm: Some(routine::FarmMaintainReport {
+            pending_harvest_ids: vec![3, 5],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let row = json!(report);
+    assert_eq!(
+        row,
+        json!({"account_id":"a","nickname":"n","gid":7,"farm":{"cared":0,"harvested":0,"planted":0,"pending_harvest_ids":[3,5]},"ranch":null,"daily":null})
+    );
+    let act = StepAction::FarmMaintain {
+        care: true,
+        harvest: true,
+        replant: false,
+    };
+    let (did, msg, errs) = summarize_step_result(
+        &act,
+        &json!({"accounts":[row,{"nickname":"b","farm":{"errors":["bad"],"cared":1}}]}),
+    );
+    assert!(did);
+    assert_eq!(msg, "农场维护：务农1/收2/种0");
+    assert_eq!(errs, ["[b/farm] bad"]);
+}
+#[test]
+fn typed_action_counts_keep_legacy_shapes() {
+    assert_eq!(
+        json!(actions::FertilizeReport::default()),
+        json!({"account_id":"","nickname":"","growing_lands":0,"fertilized":0,"harvested":0,"next_mature_in_seconds":null,"next_mature_at":null,"errors":[]})
+    );
+    assert_eq!(
+        json!(actions::RanchFeedReport::default()),
+        json!({"account_id":"","nickname":"","feedable":0,"fed":0,"harvest":null,"errors":[]})
+    );
+    let act = StepAction::RanchFeed {
+        bucket_type: 2,
+        harvest_after: true,
+    };
+    let (_, msg, _) = summarize_step_result(
+        &act,
+        &json!({"accounts":[{"fed":2,"harvest":{"harvested_animals":1,"harvested_shelves":3}},{"fed":1}]}),
+    );
+    assert_eq!(msg, "牧场罐头催产：喂3只/收4");
+    let daily: routine::DailyClaimReport = serde_json::from_value(
+        json!({"share_claimed":true,"friend_interacted":"ok","farm_mall_claimed":2}),
+    )
+    .unwrap();
+    assert_eq!(daily.total(), 4);
+}

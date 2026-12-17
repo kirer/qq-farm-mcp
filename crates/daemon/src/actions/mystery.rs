@@ -90,28 +90,12 @@ pub async fn run_mystery_shop_buy(
     if max_price < 0 {
         bail!("max_price 不能为负数");
     }
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
 
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
+    let results = fanout_accounts(state, account_ids, Collection::Ordered, |session| {
         let policy = policy.clone();
-        set.spawn(async move {
-            (
-                idx,
-                mystery_shop_buy_one(&session, &policy, max_price, dry_run).await,
-            )
-        });
-    }
-
-    let mut indexed = Vec::new();
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(pair) => indexed.push(pair),
-            Err(err) => warn!(target: "actions", "mystery_shop_buy 任务异常: {err}"),
-        }
-    }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    let results: Vec<Value> = indexed.into_iter().map(|(_, v)| v).collect();
+        async move { mystery_shop_buy_one(&session, &policy, max_price, dry_run).await }
+    })
+    .await?;
 
     Ok(json!({
         "ok": true,

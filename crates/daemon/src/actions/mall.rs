@@ -1,4 +1,5 @@
 use super::*;
+use crate::mall_wire::{read_wire_varint, MallLimit};
 
 /// 钻石或金豆豆商品下单前必须重新读取背包并确认余额。
 pub async fn ensure_wallet_balance(
@@ -80,56 +81,6 @@ pub fn parse_mall_price(raw: &[u8]) -> Option<MallPrice> {
         currency_id,
         amount,
     })
-}
-
-pub fn parse_mall_limit(raw: &[u8]) -> Option<(i64, i64, i64)> {
-    let mut limit_type = 0i64;
-    let mut bought = 0i64;
-    let mut limit = 0i64;
-    let mut seen = [false; 3];
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let (tag, next) = read_wire_varint(raw, pos)?;
-        pos = next;
-        let field = tag >> 3;
-        let wire = tag & 7;
-        if wire != 0 {
-            return None;
-        }
-        let (value, next) = read_wire_varint(raw, pos)?;
-        pos = next;
-        let index = match field {
-            1 => 0,
-            2 => 1,
-            3 => 2,
-            _ => continue,
-        };
-        if seen[index] || value > i64::MAX as u64 {
-            return None;
-        }
-        seen[index] = true;
-        match index {
-            0 => limit_type = value as i64,
-            1 => bought = value as i64,
-            _ => limit = value as i64,
-        }
-    }
-    Some((limit_type, bought, limit))
-}
-
-fn read_wire_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    while pos < buf.len() && shift < 64 {
-        let byte = buf[pos];
-        pos += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some((value, pos));
-        }
-        shift += 7;
-    }
-    None
 }
 
 /// 商城安全下单：下单前重读对应分区，核对报价、库存、奖励与限购。
@@ -223,7 +174,7 @@ async fn mall_buy_account(
             "errors": ["商城价格数据畸形，已停止下单"],
         });
     };
-    let Some((_, bought, limit)) = parse_mall_limit(&goods.limit) else {
+    let Some(MallLimit { bought, limit, .. }) = MallLimit::strict(&goods.limit) else {
         return json!({
             "account_id": session.account_id,
             "nickname": session.nickname,
@@ -305,7 +256,7 @@ async fn mall_buy_account(
             "reason": "商品已达限购上限",
         });
     }
-    if limit > 0 && bought + count > limit {
+    if limit > 0 && count as u64 > limit - bought {
         return json!({
             "account_id": session.account_id,
             "nickname": session.nickname,

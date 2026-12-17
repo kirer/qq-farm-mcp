@@ -20,24 +20,16 @@ pub async fn run_farm_plant(
         );
     }
 
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
-        set.spawn(async move {
-            let res = plant_account(&session, plant, auto_buy, remove_dead, dry_run).await;
-            (idx, res)
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "种植并发任务异常: {error}"),
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+    let accounts =
+        fanout_accounts(
+            state,
+            account_ids,
+            Collection::Ordered,
+            |session| async move {
+                plant_account(&session, plant, auto_buy, remove_dead, dry_run).await
+            },
+        )
+        .await?;
 
     Ok(json!({
         "ok": true,
@@ -384,13 +376,11 @@ pub async fn run_farm_plant_smart(
         }
     }
 
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
+    let accounts = fanout_accounts(state, account_ids, Collection::Ordered, |session| {
         let prefs = preferred_seeds.clone();
         let dir = state.manager.data_dir().to_owned();
-        set.spawn(async move {
-            let res = plant_account_smart(
+        async move {
+            plant_account_smart(
                 &session,
                 &prefs,
                 strategy,
@@ -399,20 +389,10 @@ pub async fn run_farm_plant_smart(
                 remove_dead,
                 dry_run,
             )
-            .await;
-            (idx, res)
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "策略补种并发任务异常: {error}"),
+            .await
         }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+    })
+    .await?;
 
     Ok(json!({
         "ok": true,

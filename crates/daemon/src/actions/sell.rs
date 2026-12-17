@@ -148,22 +148,14 @@ pub async fn run_sell_harvest(
     if !opts.farm && !opts.ranch {
         bail!("sell_harvest 的 farm 和 ranch 不能同时为 false");
     }
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
 
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
-        set.spawn(async move { (idx, sell_harvest_one(&session, opts).await) });
-    }
-
-    let mut indexed = Vec::new();
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(pair) => indexed.push(pair),
-            Err(err) => warn!(target: "actions", "sell_harvest 任务异常: {err}"),
-        }
-    }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    let results: Vec<Value> = indexed.into_iter().map(|(_, v)| v).collect();
+    let results = fanout_accounts(
+        state,
+        account_ids,
+        Collection::Ordered,
+        |session| async move { sell_harvest_one(&session, opts).await },
+    )
+    .await?;
 
     Ok(json!({
         "ok": true,

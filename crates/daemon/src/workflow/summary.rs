@@ -47,80 +47,51 @@ pub(super) fn summarize_step_result(
             })
             .unwrap_or(0)
     };
-    let sum_nested = |sub: &str, field: &str| -> u64 {
-        value
-            .get("accounts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| {
-                        a.get(sub)
-                            .and_then(|s| s.get(field))
-                            .and_then(Value::as_u64)
-                    })
-                    .sum()
-            })
-            .unwrap_or(0)
+    let rows = value
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let reports: Vec<_> = if matches!(
+        action,
+        StepAction::FarmMaintain { .. }
+            | StepAction::RanchMaintain { .. }
+            | StepAction::DailyClaim { .. }
+            | StepAction::DailyRoutine { .. }
+    ) {
+        rows.iter()
+            .filter_map(|row| routine::RoutineReport::deserialize(row).ok())
+            .collect()
+    } else {
+        Vec::new()
     };
-
-    let sum_nested_arr_len = |sub: &str, field: &str| -> u64 {
-        value
-            .get("accounts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| {
-                        a.get(sub)
-                            .and_then(|s| s.get(field))
-                            .and_then(Value::as_array)
-                            .map(|v| v.len() as u64)
-                    })
-                    .sum()
-            })
-            .unwrap_or(0)
+    let farm = |metric: fn(&routine::FarmMaintainReport) -> usize| {
+        reports
+            .iter()
+            .filter_map(|r| r.farm.as_ref())
+            .map(metric)
+            .sum::<usize>()
     };
-    let count_daily_claims = || -> u64 {
-        let mut total = sum_nested("daily", "farm_tasks_claimed")
-            + sum_nested("daily", "farm_actives_claimed")
-            + sum_nested("daily", "ranch_tasks_claimed")
-            + sum_nested("daily", "ranch_actives_claimed")
-            + sum_nested("daily", "farm_mall_claimed")
-            + sum_nested("daily", "ranch_mall_claimed")
-            + sum_nested("daily", "emails_claimed")
-            + sum_nested("daily", "red_packets_claimed")
-            + sum_nested("daily", "illustrated_claimed")
-            + sum_nested("daily", "dog_gifts_claimed")
-            + sum_nested("daily", "month_cards_claimed");
-        if let Some(arr) = value.get("accounts").and_then(Value::as_array) {
-            for acc in arr {
-                if let Some(daily) = acc.get("daily") {
-                    if daily
-                        .get("share_claimed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        total += 1;
-                    }
-                    if daily
-                        .get("friend_interacted")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    {
-                        total += 1;
-                    }
-                }
-            }
-        }
-        total
+    let ranch = |metric: fn(&routine::RanchMaintainReport) -> usize| {
+        reports
+            .iter()
+            .filter_map(|r| r.ranch.as_ref())
+            .map(metric)
+            .sum::<usize>()
+    };
+    let count_daily_claims = || {
+        reports
+            .iter()
+            .filter_map(|r| r.daily.as_ref())
+            .map(|r| r.total())
+            .sum::<usize>()
     };
 
     match action {
         StepAction::FarmMaintain { .. } => {
-            let cared =
-                sum_nested("farm", "cared") + sum_nested_arr_len("farm", "pending_care_ids");
-            let harvested =
-                sum_nested("farm", "harvested") + sum_nested_arr_len("farm", "pending_harvest_ids");
-            let planted = sum_nested("farm", "planted");
+            let cared = farm(|r| r.cared) + farm(|r| r.pending_care_ids.len());
+            let harvested = farm(|r| r.harvested) + farm(|r| r.pending_harvest_ids.len());
+            let planted = farm(|r| r.planted);
             let did = cared + harvested + planted > 0;
             (
                 did,
@@ -129,8 +100,10 @@ pub(super) fn summarize_step_result(
             )
         }
         StepAction::FarmFertilize { .. } => {
-            let fert = sum_u64("fertilized");
-            let harv = sum_u64("harvested");
+            let (fert, harv) = rows
+                .iter()
+                .filter_map(|row| actions::FertilizeReport::deserialize(row).ok())
+                .fold((0, 0), |(f, h), r| (f + r.fertilized, h + r.harvested));
             let did = fert + harv > 0;
             (did, format!("农场施肥：施{fert}块/收{harv}块"), errs)
         }
@@ -147,10 +120,9 @@ pub(super) fn summarize_step_result(
             )
         }
         StepAction::RanchMaintain { .. } => {
-            let clean = sum_nested("ranch", "cleaned_hazards");
-            let prod = sum_nested("ranch", "triggered_produce");
-            let harv =
-                sum_nested("ranch", "harvested_shelves") + sum_nested("ranch", "harvested_animals");
+            let clean = ranch(|r| r.cleaned_hazards);
+            let prod = ranch(|r| r.triggered_produce);
+            let harv = ranch(|r| r.harvested_shelves) + ranch(|r| r.harvested_animals);
             let did = clean + prod + harv > 0;
             (
                 did,
@@ -159,9 +131,18 @@ pub(super) fn summarize_step_result(
             )
         }
         StepAction::RanchFeed { .. } => {
-            let fed = sum_u64("fed");
-            let harv = sum_nested("harvest", "harvested_shelves")
-                + sum_nested("harvest", "harvested_animals");
+            let (fed, harv) = rows
+                .iter()
+                .filter_map(|row| actions::RanchFeedReport::deserialize(row).ok())
+                .fold((0, 0), |(f, h), r| {
+                    (
+                        f + r.fed,
+                        h + r
+                            .harvest
+                            .map(|a| a.harvested_shelves + a.harvested_animals)
+                            .unwrap_or_default(),
+                    )
+                });
             let did = fed + harv > 0;
             (did, format!("牧场罐头催产：喂{fed}只/收{harv}"), errs)
         }
@@ -376,13 +357,11 @@ pub(super) fn summarize_step_result(
             )
         }
         StepAction::DailyRoutine { .. } => {
-            let farm_work = sum_nested("farm", "cared")
-                + sum_nested("farm", "harvested")
-                + sum_nested("farm", "planted");
-            let ranch_work = sum_nested("ranch", "cleaned_hazards")
-                + sum_nested("ranch", "triggered_produce")
-                + sum_nested("ranch", "harvested_shelves")
-                + sum_nested("ranch", "harvested_animals");
+            let farm_work = farm(|r| r.cared) + farm(|r| r.harvested) + farm(|r| r.planted);
+            let ranch_work = ranch(|r| r.cleaned_hazards)
+                + ranch(|r| r.triggered_produce)
+                + ranch(|r| r.harvested_shelves)
+                + ranch(|r| r.harvested_animals);
             let daily_work = count_daily_claims();
             let did = farm_work + ranch_work + daily_work > 0;
             (

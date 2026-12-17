@@ -36,11 +36,9 @@ pub(super) fn record_travel_event(
     event_id: &str,
 ) -> Result<bool> {
     let path = data_dir.join("travel_events.json");
-    let mut store: TravelEventStore = if path.exists() {
-        serde_json::from_str(&std::fs::read_to_string(&path)?).unwrap_or_default()
-    } else {
-        TravelEventStore::default()
-    };
+    static UPDATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _transaction = UPDATE.lock();
+    let mut store: TravelEventStore = crate::persistence::read_json(&path)?.unwrap_or_default();
     let key = format!("{gid}:{event_id}");
     if store.events.iter().any(|existing| existing == &key) {
         return Ok(false);
@@ -50,18 +48,15 @@ pub(super) fn record_travel_event(
         let excess = store.events.len() - 2000;
         store.events.drain(0..excess);
     }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_vec(&store)?)?;
-    std::fs::rename(&temp, &path)?;
+    crate::persistence::write_json(&path, &store)?;
     Ok(true)
 }
 
 fn travel_event_exists(data_dir: &std::path::Path, gid: i64, event_id: &str) -> bool {
     let path = data_dir.join("travel_events.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(Some(store)) = crate::persistence::read_json::<TravelEventStore>(&path) else {
         return false;
     };
-    let store: TravelEventStore = serde_json::from_str(&raw).unwrap_or_default();
     let key = format!("{gid}:{event_id}");
     store.events.iter().any(|existing| existing == &key)
 }

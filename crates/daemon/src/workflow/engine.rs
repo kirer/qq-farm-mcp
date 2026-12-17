@@ -250,12 +250,7 @@ async fn run_workflow_steps(state: &Arc<ApiState>, wf: &WorkflowDef, dry_run: bo
         };
 
         for (acc_idx, session) in sessions.into_iter().enumerate() {
-            if acc_idx > 0 && wf.stagger_seconds > 0 && !dry_run {
-                tokio::time::sleep(Duration::from_secs(
-                    wf.stagger_seconds.min(MAX_STAGGER_SECS),
-                ))
-                .await;
-            }
+            crate::fanout::stagger(acc_idx, wf.stagger_seconds, dry_run).await;
             let scope_label = if !session.nickname.is_empty() {
                 session.nickname.clone()
             } else {

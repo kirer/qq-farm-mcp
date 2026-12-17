@@ -1,4 +1,14 @@
 use super::*;
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct RanchFeedReport {
+    account_id: String,
+    nickname: String,
+    feedable: usize,
+    pub fed: usize,
+    pub harvest: Option<routine::RanchMaintainReport>,
+    errors: Vec<String>,
+}
 
 /// 牧场补栏策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,24 +80,16 @@ pub async fn run_ranch_feed(
         bail!("无效的 bucket_type={bucket_type}（1=高级罐头，2=普通罐头）");
     }
     let started = Instant::now();
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
-        set.spawn(async move {
-            let res = feed_ranch_account(&session, bucket_type, harvest_after, dry_run).await;
-            (idx, res)
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "牧场罐头催产并发任务异常: {error}"),
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+    let accounts =
+        fanout_accounts(
+            state,
+            account_ids,
+            Collection::Ordered,
+            |session| async move {
+                feed_ranch_account(&session, bucket_type, harvest_after, dry_run).await
+            },
+        )
+        .await?;
 
     Ok(json!({
         "ok": true,
@@ -179,13 +181,13 @@ async fn feed_ranch_account(
         None
     };
 
-    json!({
-        "account_id": session.account_id,
-        "nickname": session.nickname,
-        "feedable": targets.len(),
-        "fed": fed,
-        "harvest": harvest_report,
-        "errors": errors,
+    json!(RanchFeedReport {
+        account_id: session.account_id.clone(),
+        nickname: session.nickname.clone(),
+        feedable: targets.len(),
+        fed,
+        harvest: harvest_report,
+        errors
     })
 }
 
@@ -205,25 +207,15 @@ pub async fn run_ranch_stock(
         None => None,
     };
 
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
-        set.spawn(async move {
-            let res =
-                stock_ranch_account(&session, target_animal, strategy, auto_buy, dry_run).await;
-            (idx, res)
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "牧场补栏并发任务异常: {error}"),
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+    let accounts = fanout_accounts(
+        state,
+        account_ids,
+        Collection::Ordered,
+        |session| async move {
+            stock_ranch_account(&session, target_animal, strategy, auto_buy, dry_run).await
+        },
+    )
+    .await?;
 
     Ok(json!({
         "ok": true,

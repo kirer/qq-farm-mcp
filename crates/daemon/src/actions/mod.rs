@@ -6,11 +6,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::fanout::{fanout_accounts, Collection};
 use anyhow::{bail, Result};
 use prost::Message as _;
 use serde_json::{json, Value};
-use tokio::task::JoinSet;
-use tracing::warn;
 
 use qqfarm_api::{farm, misc, ranch, shop, social};
 use qqfarm_proto::gamepb::mallpb;
@@ -127,6 +126,7 @@ pub(crate) use friend::{
 };
 
 mod fertilizer;
+pub(crate) use fertilizer::FertilizeReport;
 #[cfg(test)]
 use fertilizer::PendingRefill;
 #[cfg(test)]
@@ -137,15 +137,16 @@ use fertilizer::{
 pub(crate) use fertilizer::{run_farm_fertilize, run_fertilizer_refill, FertilizerRefillTracker};
 
 mod mall;
+#[cfg(test)]
+use mall::parse_mall_price;
 pub(crate) use mall::run_mall_buy;
 #[cfg(test)]
 use mall::{check_mall_receipt, find_mall_goods};
-#[cfg(test)]
-use mall::{parse_mall_limit, parse_mall_price};
 
 mod ranch_actions;
 #[cfg(test)]
 use ranch_actions::pick_ranch_shop_animal;
+pub(crate) use ranch_actions::RanchFeedReport;
 pub(crate) use ranch_actions::{
     fetch_own_ranch_detail, run_ranch_feed, run_ranch_stock, RanchStockStrategy,
 };

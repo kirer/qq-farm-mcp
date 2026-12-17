@@ -1,4 +1,16 @@
 use super::*;
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct FertilizeReport {
+    account_id: String,
+    nickname: String,
+    growing_lands: usize,
+    pub fertilized: usize,
+    pub harvested: usize,
+    next_mature_in_seconds: Option<i64>,
+    next_mature_at: Option<String>,
+    errors: Vec<String>,
+}
 
 /// 化肥容器物品 ID 与 990 小时上限。
 pub const FERTILIZER_CONTAINER_NORMAL: i64 = 1011;
@@ -106,24 +118,11 @@ pub async fn run_fertilizer_refill(
     dry_run: bool,
 ) -> Result<Value> {
     let started = Instant::now();
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
+    let accounts = fanout_accounts(state, account_ids, Collection::Ordered, |session| {
         let tracker = state.fertilizer_refills.clone();
-        set.spawn(async move {
-            let result = refill_account(&session, &tracker, dry_run).await;
-            (idx, result)
-        });
-    }
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "化肥填充并发任务异常: {error}"),
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, value)| value).collect();
+        async move { refill_account(&session, &tracker, dry_run).await }
+    })
+    .await?;
     Ok(json!({
         "ok": true,
         "dry_run": dry_run,
@@ -291,30 +290,21 @@ pub async fn run_farm_fertilize(
     dry_run: bool,
 ) -> Result<Value> {
     let started = Instant::now();
-    let sessions = routine::ensure_target_sessions(state, account_ids).await?;
     let fertilizer_name = catalog::item_name(fertilizer_id).unwrap_or(if fertilizer_id == 1012 {
         "有机化肥"
     } else {
         "普通化肥"
     });
 
-    let mut set = JoinSet::new();
-    for (idx, session) in sessions.into_iter().enumerate() {
-        set.spawn(async move {
-            let res = fertilize_account(&session, fertilizer_id, harvest_after, dry_run).await;
-            (idx, res)
-        });
-    }
-
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(item) => ordered.push(item),
-            Err(error) => warn!(target: "actions", "施肥并发任务异常: {error}"),
-        }
-    }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    let accounts: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
+    let accounts = fanout_accounts(
+        state,
+        account_ids,
+        Collection::Ordered,
+        |session| async move {
+            fertilize_account(&session, fertilizer_id, harvest_after, dry_run).await
+        },
+    )
+    .await?;
 
     Ok(json!({
         "ok": true,
@@ -453,14 +443,14 @@ async fn fertilize_account(
         .as_deref()
         .and_then(|lands| earliest_mature_sec(lands, now));
 
-    json!({
-        "account_id": session.account_id,
-        "nickname": session.nickname,
-        "growing_lands": growing_ids.len(),
-        "fertilized": fertilized,
-        "harvested": harvested,
-        "next_mature_in_seconds": next_ts.map(|ts| ts - now),
-        "next_mature_at": next_ts.map(catalog::format_beijing_time),
-        "errors": errors,
+    json!(FertilizeReport {
+        account_id: session.account_id.clone(),
+        nickname: session.nickname.clone(),
+        growing_lands: growing_ids.len(),
+        fertilized,
+        harvested,
+        next_mature_in_seconds: next_ts.map(|ts| ts - now),
+        next_mature_at: next_ts.map(catalog::format_beijing_time),
+        errors
     })
 }

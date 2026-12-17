@@ -10,13 +10,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::fanout::{fanout_accounts, Collection};
 use anyhow::{bail, Result};
 use prost::Message as _;
 use rand::seq::SliceRandom;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use qqfarm_api::{activity, farm, misc, ranch, shop, social, task, GameClient};
 use qqfarm_proto::gamepb::{mallpb, plantpb, ranchpb};
@@ -55,7 +55,7 @@ pub async fn mark_scene(session: &Session, scene_id: i32) {
 mod types;
 pub(crate) use types::{
     DailyClaimOptions, DailyClaimReport, FarmMaintainOptions, FarmMaintainReport, FriendBatchMode,
-    FriendBatchRequest, RanchMaintainOptions, RanchMaintainReport, RoutineOptions,
+    FriendBatchRequest, RanchMaintainOptions, RanchMaintainReport, RoutineOptions, RoutineReport,
 };
 
 mod lands;

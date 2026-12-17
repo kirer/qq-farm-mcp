@@ -94,10 +94,12 @@ pub fn is_transient_busy_error(error: &anyhow::Error) -> bool {
 /// 按账号和北京时间日期记录当日已确认完成的福利状态。
 #[derive(Default)]
 pub struct DailyTracker {
+    path: Option<std::path::PathBuf>,
     entries: SyncMutex<HashMap<String, DailyRecord>>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct DailyRecord {
     date_key: String,
     gift_reserved: bool,
@@ -107,6 +109,16 @@ struct DailyRecord {
 }
 
 impl DailyTracker {
+    pub fn load(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("daily_tracker.json");
+        let entries = crate::persistence::read_json(&path)?.unwrap_or_default();
+        Ok(Self {
+            entries: SyncMutex::new(entries),
+            path: Some(path),
+        })
+    }
+
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -169,7 +181,13 @@ impl DailyTracker {
                 ..Default::default()
             };
         }
-        f(entry)
+        let value = f(entry);
+        if let Some(path) = &self.path {
+            if let Err(error) = crate::persistence::write_json(path, &*map) {
+                tracing::warn!(target:"daily","每日状态保存失败，保留内存记录: {error:#}");
+            }
+        }
+        value
     }
 }
 
@@ -192,6 +210,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn tracker_restores_today_and_ignores_old_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || DailyTracker::load(dir.path()).unwrap();
+        let tracker = load();
+        tracker.mark_share_claimed("one");
+        assert!(tracker.reserve_gift("one"));
+        let tracker = load();
+        assert!(tracker.is_share_claimed("one"));
+        assert!(!tracker.reserve_gift("one"));
+        tracker
+            .entries
+            .lock()
+            .get_mut("one")
+            .unwrap()
+            .date_key
+            .clear();
+        assert!(!tracker.is_share_claimed("one"));
+        assert!(tracker.reserve_gift("one"));
+    }
 
     #[test]
     fn gift_reservation_is_per_account() {
