@@ -6,6 +6,22 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
+脱离上游同步依赖、转向独立自主维护：内置基于 Rust TSDK 与编译期 Protobuf 描述符的 Reqable 抓包协议分析器（`qqfarm-inspect`），补齐 `KickoutNotify` 版本过旧告警与重连熔断，同时完成工作区模块化重构与测试加固。
+
+### 新增
+- **Reqable 抓包协议分析与审计器（`crates/inspect` / `qqfarm-inspect`）**：
+  - 支持直接解析 Reqable MCP 记录 JSON、HAR（`_webSocketMessages`）、原始 `.bin` 帧文件/目录、单帧 `--base64`/`--hex`、标准输入与 `--url` 握手链接。
+  - 直接复用本仓库 `qqfarm-tsdk` WASM 运行时（支持 `wx` / `qq` / `auto` 自动识别）离线解密客户端加密 `Request` 帧，同时解析服务端明文 `Response` 与 `Notify`（`EventMessage`）。
+  - `qqfarm-proto` 新增编译期导出 `FILE_DESCRIPTOR_SET`（544 个 message 定义），`qqfarm-inspect` 据此执行字段级命名解码、枚举名映射与 `--shape` 紧凑线形状统计，并与 `qqfarm-api` 接口目录及 `DEFAULT_CLIENT_VERSION` 联动执行 `--audit` 审计：自动检出客户端版本漂移、未登记 RPC、未知推送、未知 protobuf 字段与 wire type 不匹配（发现差异时退出码为 `2`）。
+  - 默认自动脱敏 `code`、`openID`、`auth_token`、`cookie`、`token`、`session` 等敏感字段（可通过 `--show-sensitive` 显式放开）。
+- **`KickoutNotify` 实时告警与版本过期重连熔断**：`keepalive` 主动解码网关踢线推送，识别 `reason=10`（版本过旧）时输出 P0 `ERROR` 指引，暂停受影响账号的 30 秒后台重连循环（显式 `connect` 或重启容器后恢复），并在启动日志、`GET /health` 与 `status` 暴露 `client_version`、`tsdk_versions`、`version_outdated_alert` 与 `kickout_alerts`。
+
+### 变更
+- **客户端协议版本自主升级**：通过 Reqable 实测抓包与 `qqfarm-inspect` 验证，将客户端版本基线从 `1.18.1.14_20261210` 升级至 **`1.18.2.25_20261218`**（确认微信 TSDK `v3.9.0.1796372452` 完全兼容），并在内嵌字典补充活动种子 `20017`（黑布林种子）。
+- **停用上游同步流程**：移除 `scripts/check-upstream-sync.sh`，将 `AGENTS.md` 与 `README.md` 重写为以 Reqable 抓包 + `qqfarm-inspect` 为核心的独立自主维护工作流（`upstream/` 暂保留作历史只读归档）。
+
 ### 重构
 - 按业务域拆分动作、工作流、日常巡检、扫码登录与 MMTLS、TSDK 运行时。保留 21 个 MCP 工具、原有参数、紧凑输出与 `detail=true` 语义。
 - 统一多账号并发与错峰处理，农牧维护、每日福利、施肥和罐头催产使用类型化报告生成摘要。免费福利筛选和显式下单共用商城限购解码器，保留各自的校验规则。
@@ -13,6 +29,8 @@
 - 将会话、断开意图、在途连接与重连退避合并管理。连接取消时唤醒等待者，手动断开的账号须显式连接。HTTP 传输与业务路由分离。
 
 ### 测试
+- 新增 `qqfarm-inspect` 单测：覆盖编译期描述符加载与 127 项 API 目录映射、QQ/微信双端真实 TSDK WASM 加密请求往返解密、未知字段/线型不匹配/未登记 RPC/未知推送审计、HAR 与 Reqable JSON 解析、版本漂移与敏感字段脱敏。
+- 新增 `KickoutNotify` 分类与版本过旧重连熔断单测。
 - 新增原子写入、账号并发与取消、报告序列化与摘要、商城限购、HTTP 分帧和 chunked 边界测试。通过模拟 RPC 验证农场维护、牧场维护及 101619 礼包的完整调用顺序与失败处理。
 
 ## [0.6.0] - 2026-12-17
@@ -115,7 +133,9 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.2.1...v0.3.0

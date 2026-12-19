@@ -17,10 +17,52 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use serde::Serialize;
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use qqfarm_api::{farm, misc, GameClient};
+
+/// 服务端 `KickoutNotify` 被踢事件（用于告警展示与致命版本过旧时停止自动重连死循环）。
+#[derive(Debug, Clone, Serialize)]
+pub struct KickoutEvent {
+    pub reason: i64,
+    pub reason_message: String,
+    pub version_outdated: bool,
+    pub received_at: i64,
+    pub hint: String,
+}
+
+pub type KickoutCallback = Arc<dyn Fn(KickoutEvent) + Send + Sync>;
+
+/// 判断是否为 P0 客户端版本过旧踢线（如 `reason == 10`）。
+pub fn is_version_outdated_kickout(reason: i64, message: &str) -> bool {
+    reason == 10
+        || message.contains("版本过低")
+        || message.contains("版本过旧")
+        || message.contains("更新客户端")
+}
+
+pub fn classify_kickout(reason: i64, reason_message: String, received_at: i64) -> KickoutEvent {
+    let version_outdated = is_version_outdated_kickout(reason, &reason_message);
+    let hint = if version_outdated {
+        "P0 客户端版本过旧：已暂停该账号自动重连循环。请使用 Reqable 抓包 + qqfarm-inspect 提取最新客户端版本号，更新 DEFAULT_CLIENT_VERSION 后重新部署。".to_string()
+    } else if reason_message.contains("其他设备")
+        || reason_message.contains("顶号")
+        || reason == 1
+    {
+        "疑似其他设备登录挤下线，将在退避后自动尝试恢复。".to_string()
+    } else {
+        "收到服务端踢线通知，请关注日志并在必要时检查客户端版本或 TSDK 状态。".to_string()
+    };
+    KickoutEvent {
+        reason,
+        reason_message,
+        version_outdated,
+        received_at,
+        hint,
+    }
+}
 
 /// 反作弊上报间隔。官方客户端为 5 秒。
 pub const ACE_INTERVAL: Duration = Duration::from_secs(5);
@@ -45,7 +87,16 @@ pub struct Keepalive {
 
 impl Keepalive {
     /// 启动保活与校时后台循环。
+    #[allow(dead_code)]
     pub fn spawn(client: GameClient) -> Self {
+        Self::spawn_with_kickout(client, None)
+    }
+
+    /// 启动保活与校时后台循环，并在收到 `KickoutNotify` 时触发告警回调。
+    pub fn spawn_with_kickout(
+        client: GameClient,
+        on_kickout: Option<KickoutCallback>,
+    ) -> Self {
         let ace_uploads = Arc::new(AtomicU64::new(0));
         let heartbeats = Arc::new(AtomicU64::new(0));
 
@@ -56,7 +107,7 @@ impl Keepalive {
         ));
         let ace = tokio::spawn(ace_loop(client.clone(), ace_uploads.clone()));
         let heartbeat = tokio::spawn(heartbeat_loop(client.clone(), heartbeats.clone()));
-        let notify = tokio::spawn(notify_loop(client));
+        let notify = tokio::spawn(notify_loop(client, on_kickout));
 
         info!(
             target: "keepalive",
@@ -109,9 +160,10 @@ impl Drop for Keepalive {
     }
 }
 
-/// 订阅服务器推送，实时刷新内存里的等级、金币与经验快照。
-async fn notify_loop(client: GameClient) {
+/// 订阅服务器推送，实时刷新内存里的等级、金币与经验快照，并监听 `KickoutNotify` 发出 P0 告警。
+async fn notify_loop(client: GameClient, on_kickout: Option<KickoutCallback>) {
     use qqfarm_proto::gamepb::{itempb, userpb};
+    use qqfarm_proto::gatepb;
     use qqfarm_proto::Message as _;
 
     let mut rx = client.gateway().subscribe();
@@ -124,7 +176,31 @@ async fn notify_loop(client: GameClient) {
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         };
-        if event.message_type.contains("BasicNotify") {
+        if event.message_type.contains("KickoutNotify") {
+            let (reason, reason_message) =
+                match gatepb::KickoutNotify::decode(&event.body[..]) {
+                    Ok(notify) => (notify.reason, notify.reason_message),
+                    Err(err) => (0, format!("KickoutNotify 解码失败: {err}")),
+                };
+            let kickout = classify_kickout(reason, reason_message, crate::store::now_secs());
+            let user = client.user();
+            if kickout.version_outdated {
+                error!(
+                    target: "keepalive",
+                    "【P0告警】账号 {} (gid={}) 收到 KickoutNotify(reason={}, msg={}): {}",
+                    user.name, user.gid, kickout.reason, kickout.reason_message, kickout.hint
+                );
+            } else {
+                warn!(
+                    target: "keepalive",
+                    "账号 {} (gid={}) 收到 KickoutNotify(reason={}, msg={}): {}",
+                    user.name, user.gid, kickout.reason, kickout.reason_message, kickout.hint
+                );
+            }
+            if let Some(cb) = &on_kickout {
+                cb(kickout);
+            }
+        } else if event.message_type.contains("BasicNotify") {
             if let Ok(notify) = userpb::BasicNotify::decode(&event.body[..]) {
                 if let Some(basic) = notify.basic {
                     client.update_user_stats(
@@ -402,5 +478,15 @@ mod loop_tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let after = counter.load(Ordering::Relaxed);
         assert_eq!(after, before, "abort 后不应再增加");
+    }
+
+    #[test]
+    fn classifies_version_outdated_vs_other_kickouts() {
+        let outdated = classify_kickout(10, "客户端版本过低".to_string(), 1_800_000_000);
+        assert!(outdated.version_outdated);
+        assert!(outdated.hint.contains("qqfarm-inspect"));
+
+        let displaced = classify_kickout(1, "账号在其他设备登录".to_string(), 1_800_000_000);
+        assert!(!displaced.version_outdated);
     }
 }

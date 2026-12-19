@@ -18,9 +18,22 @@ use qqfarm_gateway::{Gateway, GatewayConfig};
 use qqfarm_login::Credentials;
 use qqfarm_tsdk::TsdkRuntime;
 
-use crate::keepalive::Keepalive;
+use crate::keepalive::{Keepalive, KickoutEvent};
 use crate::store::{Account, AccountStore};
 use crate::throttle::WriteThrottle;
+
+/// 账号最近一次收到服务端 `KickoutNotify` 的告警记录。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountKickout {
+    pub account_id: String,
+    pub nickname: String,
+    pub reason: i64,
+    pub reason_message: String,
+    pub version_outdated: bool,
+    pub received_at: i64,
+    pub received_at_bj: String,
+    pub hint: String,
+}
 
 /// 一个在线账号。
 pub struct Session {
@@ -47,16 +60,20 @@ struct ReconnectBackoff {
 pub struct Manager {
     tsdk_path: PathBuf,
     data_dir: PathBuf,
-    state: Mutex<ManagerState>,
+    state: Arc<Mutex<ManagerState>>,
 }
 
-/// 在同一临界区校验断开意图、发布会话和清除退避，所有 I/O 均在锁外执行。
+/// 在同一临界区校验断开意图、发布会话、清除退避与记录踢线告警，所有 I/O 均在锁外执行。
 #[derive(Default)]
 struct ManagerState {
     sessions: BTreeMap<String, Arc<Session>>,
     manual: HashSet<String>,
     connecting: HashMap<String, Attempt>,
     backoff: HashMap<String, ReconnectBackoff>,
+    /// 最近一次踢线告警（账号重新上线时清除）。
+    kickouts: BTreeMap<String, AccountKickout>,
+    /// 因客户端版本过旧（reason=10）暂停自动重连的账号（重启或手动 connect 解除）。
+    blocked_by_version: HashSet<String>,
 }
 
 struct Attempt {
@@ -92,6 +109,11 @@ impl Manager {
                 if !explicit && state.manual.contains(id) {
                     anyhow::bail!("账号 {id} 已手动断开，请先调用 connect 上线");
                 }
+                if !explicit && state.blocked_by_version.contains(id) {
+                    anyhow::bail!(
+                        "账号 {id} 因 KickoutNotify(reason=10 客户端版本过旧) 已暂停自动重连，请设置 QQFARM_CLIENT_VERSION 重启后重连"
+                    );
+                }
                 if let Some(active) = state.connecting.get(id) {
                     active.done.subscribe()
                 } else {
@@ -116,8 +138,22 @@ impl Manager {
         Self {
             tsdk_path,
             data_dir,
-            state: Mutex::default(),
+            state: Arc::new(Mutex::default()),
         }
+    }
+
+    /// 返回当前未解除的踢线告警列表。
+    pub fn kickout_alerts(&self) -> Vec<AccountKickout> {
+        self.state.lock().kickouts.values().cloned().collect()
+    }
+
+    /// 是否存在客户端版本过旧（reason=10）的 P0 告警。
+    pub fn has_version_outdated_alert(&self) -> bool {
+        self.state
+            .lock()
+            .kickouts
+            .values()
+            .any(|item| item.version_outdated)
     }
 
     /// 将 ID / GID / 昵称解析为规范的 `account_id`（先查在线会话，再查磁盘账号库）。
@@ -258,10 +294,13 @@ impl Manager {
                         manual,
                         backoff,
                         connecting,
+                        blocked_by_version,
+                        ..
                     } = &*state;
                     for account in &store.accounts {
                         if sessions.contains_key(&account.id)
                             || manual.contains(&account.id)
+                            || blocked_by_version.contains(&account.id)
                             || connecting.contains_key(&account.id)
                         {
                             continue;
@@ -472,12 +511,34 @@ impl Manager {
         let client = GameClient::new(gateway, DeviceProfile::default());
         let user = qqfarm_api::farm::login(&client).await?;
 
-        // 5. 启动保活（心跳 + 反作弊）
+        // 5. 启动保活（心跳 + 反作弊 + KickoutNotify 告警回调）
         //
-        // 只启动一次：`Keepalive::spawn` 内部会立即跑第一轮 ACE，那一帧会消耗
+        // 只启动一次：`Keepalive::spawn_with_kickout` 内部会立即跑第一轮 ACE，那一帧会消耗
         // TSDK 初始化 token（Node 里同样是一次 startAceService，network.js:865）。
         // 再手动补一轮会和后台循环并发抢同一份待上报数据。
-        let keepalive = Keepalive::spawn(client.clone());
+        let shared_state = Arc::clone(&self.state);
+        let kickout_account_id = account_id.clone();
+        let kickout_nickname = user.name.clone();
+        let on_kickout = Arc::new(move |event: KickoutEvent| {
+            let mut st = shared_state.lock();
+            if event.version_outdated {
+                st.blocked_by_version.insert(kickout_account_id.clone());
+            }
+            st.kickouts.insert(
+                kickout_account_id.clone(),
+                AccountKickout {
+                    account_id: kickout_account_id.clone(),
+                    nickname: kickout_nickname.clone(),
+                    reason: event.reason,
+                    reason_message: event.reason_message,
+                    version_outdated: event.version_outdated,
+                    received_at: event.received_at,
+                    received_at_bj: crate::workflow::format_beijing_full(event.received_at),
+                    hint: event.hint,
+                },
+            );
+        });
+        let keepalive = Keepalive::spawn_with_kickout(client.clone(), Some(on_kickout));
 
         // 6. 把游戏内 gid 回写账号库，`accounts` 列表和后续统计才有真实值
         if user.gid > 0 && user.gid != account.gid {
@@ -510,6 +571,8 @@ impl Manager {
             }
             state.manual.remove(&account_id);
             state.backoff.remove(&account_id);
+            state.blocked_by_version.remove(&account_id);
+            state.kickouts.remove(&account_id);
             state.sessions.insert(account_id.clone(), session.clone());
         }
 
@@ -554,6 +617,7 @@ impl Manager {
                 manual,
                 connecting,
                 backoff,
+                ..
             } = &mut *state;
             for (id, attempt) in connecting {
                 attempt.cancelled = true;
@@ -762,5 +826,34 @@ mod tests {
             .all(|a| a.cancelled));
         drop(b);
         assert!(manager.acquire("b", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn version_outdated_kickout_blocks_auto_reconnect_until_explicit_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::new("x".into(), dir.path().into());
+        {
+            let mut st = manager.state.lock();
+            st.blocked_by_version.insert("a".into());
+            st.kickouts.insert(
+                "a".into(),
+                AccountKickout {
+                    account_id: "a".into(),
+                    nickname: "Tester".into(),
+                    reason: 10,
+                    reason_message: "客户端版本过低".into(),
+                    version_outdated: true,
+                    received_at: 1_800_000_000,
+                    received_at_bj: crate::workflow::format_beijing_full(1_800_000_000),
+                    hint: "请设置 QQFARM_CLIENT_VERSION".into(),
+                },
+            );
+        }
+        assert!(manager.has_version_outdated_alert());
+        assert_eq!(manager.kickout_alerts().len(), 1);
+        // 自动重连应被拦截，避免死循环
+        assert!(manager.acquire("a", false).await.is_err());
+        // 显式手动 connect 仍允许尝试
+        let _explicit = manager.acquire("a", true).await.unwrap();
     }
 }

@@ -13,7 +13,7 @@ QQ 农场 & 牧场常驻守护服务与 Streamable HTTP **MCP（Model Context Pr
 - **精简统一的 21 个 MCP 工具**：
   - **观测与登录管理（9）**：`status`、`overview`（多账号并发汇总 + Markdown 表格）、`accounts`、`connect`、`disconnect`、`login_start`、`login_poll`、`login_confirm`、`endpoints`
   - **统一工作流引擎（5，0 Token 后台独立执行）**：`workflows_list`、`workflows_upsert`（支持 `interval` / `daily` / `cron` / `once` 触发器、实时条件守卫 `when`、多账号错峰与增量修改）、`workflows_delete`、`workflows_run`（支持触发内置/已保存工作流，也支持直接传 `steps` 现场即席执行农场施肥/补种、牧场催产/补栏、好友巡查偷菜、虫草批量放清与双号互刷，并提供 `dry_run` 安全预览）、`workflows_logs`（持久化执行战报与告警查询）
-  - **底层业务接口（7）**：`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`（覆盖 30 个服务共 100 个方法，默认紧凑输出并自动注入中文名与北京时间成熟预告）
+  - **底层业务接口（7）**：`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`（覆盖 30 个服务共 127 个方法，默认紧凑输出并自动注入中文名与北京时间成熟预告）
 - **开箱内置 3 条通用工作流**（首次启动自动生成到 `./data/workflows.json`，均可按需修改或停用）：
   - `builtin-care`（默认开启）：农场打理与收成熟菜（不主动补种）+ 牧场清理、触发产出与正常收获（不放养幼崽、不耗罐头）
   - `builtin-daily-claim`（默认开启）：每日任务（缺好友互动时仅随机帮清虫草，绝不放虫放草）与全量每日免费福利
@@ -54,26 +54,31 @@ cargo run --release -p qqfarm-daemon
 ## 目录结构
 
 ```text
-├── crates/                 # 协议、网关、登录、运行时、接口与守护进程核心模块
+├── crates/                 # 协议、网关、登录、TSDK 运行时、接口、守护进程与协议抓包分析器
 ├── skills/qqfarm/          # AI Agent 技能文档（SKILL.md）
-├── scripts/                # 上游同步巡检与中文字典提取脚本
+├── scripts/                # 中文字典生成脚本
 ├── CHANGELOG.md            # 版本更新日志（SemVer）
 ├── Dockerfile              # 容器镜像定义
 ├── docker-compose.yml      # 单机容器编排
-└── upstream/               # 上游参考项目（只读 Git Submodule，仅同步协议时使用）
+└── upstream/               # 历史只读归档（已停用同步流程）
 ```
 
-## 跟进上游更新
+## 自主协议抓包与审计（`qqfarm-inspect` + Reqable）
 
-本项目通过只读 Git Submodule 将上游挂载于 `upstream/`，以便快速核对游戏版本、协议、WASM 校验和与新增作物数据：
+本项目独立维护协议更新，内置 Rust 抓包协议分析器 [`crates/inspect`](crates/inspect)（`qqfarm-inspect`），直接复用本仓库的 `qqfarm-tsdk` WASM 解密客户端加密请求，并基于编译期 `qqfarm-proto::FILE_DESCRIPTOR_SET` 与 `qqfarm-api` 接口目录执行字段级解码与差异审计：
 
 ```bash
-git submodule update --init --depth 1 upstream
-git submodule update --remote upstream
-bash scripts/check-upstream-sync.sh
+# 解析 Reqable 导出的 HAR 或 Reqable MCP 记录 JSON 并执行协议审计
+cargo run -q -p qqfarm-inspect -- capture.har --audit --pretty
+
+# 仅查看异常帧并输出紧凑 protobuf 线形状（辅助编写/更新 .proto）
+cargo run -q -p qqfarm-inspect -- capture.json --only-issues --shape --pretty
+
+# 检查 WebSocket 握手 URL 版本是否漂移（默认自动脱敏 code/openID）
+cargo run -q -p qqfarm-inspect -- --url "<wss://gate-obt.nqf.qq.com/prod/ws?...>" --audit --pretty
 ```
 
-详细同步流程与开发约定见 [`AGENTS.md`](AGENTS.md)。
+详细自主维护 SOP 与开发约定见 [`AGENTS.md`](AGENTS.md)。
 
 ## 版本与更新日志
 

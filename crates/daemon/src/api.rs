@@ -66,7 +66,12 @@ async fn handle(mut stream: TcpStream, state: Arc<ApiState>) -> Result<()> {
             &mut stream,
             HttpResponse::Json(
                 200,
-                json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+                json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "client_version": qqfarm_gateway::DEFAULT_CLIENT_VERSION,
+                    "version_outdated_alert": state.manager.has_version_outdated_alert(),
+                }),
             ),
         )
         .await;
@@ -141,9 +146,18 @@ pub fn status(state: &Arc<ApiState>) -> Value {
         })
         .collect();
 
+    let kickout_alerts = state.manager.kickout_alerts();
+
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "client_version": qqfarm_gateway::DEFAULT_CLIENT_VERSION,
+        "tsdk_versions": {
+            "qq": qqfarm_tsdk::TsdkPlatform::Qq.version(),
+            "wx": qqfarm_tsdk::TsdkPlatform::Wx.version(),
+        },
+        "version_outdated_alert": state.manager.has_version_outdated_alert(),
+        "kickout_alerts": kickout_alerts,
         "online_count": sessions.len(),
         "sessions": sessions,
         "workflows": state.workflows.summary_for_status(),

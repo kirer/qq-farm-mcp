@@ -7,10 +7,11 @@ members = [
     "crates/login",
     "crates/api",
     "crates/daemon",
+    "crates/inspect",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"

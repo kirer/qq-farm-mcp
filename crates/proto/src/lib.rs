@@ -165,6 +165,10 @@ mod tests {
 
 pub use prost::Message;
 
+/// 编译期生成的全部 `.proto` 文件描述符集合（`google.protobuf.FileDescriptorSet` 编码字节），
+/// 供协议抓包分析与字段审计使用。
+pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.bin"));
+
 /// 服务名常量：与 Node 版 `sendMsgAsync(service, method, ...)` 完全一致。
 pub mod service {
     pub const USER: &str = "gamepb.userpb.UserService";

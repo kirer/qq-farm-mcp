@@ -58,6 +58,13 @@ async fn main() -> Result<()> {
         "QQ 农场常驻服务启动 v{}",
         env!("CARGO_PKG_VERSION")
     );
+    info!(
+        target: "daemon",
+        "客户端版本: {} | TSDK: qq={}, wx={}",
+        qqfarm_gateway::DEFAULT_CLIENT_VERSION,
+        qqfarm_tsdk::TsdkPlatform::Qq.version(),
+        qqfarm_tsdk::TsdkPlatform::Wx.version()
+    );
     info!(target: "daemon", "TSDK: {}", tsdk_path.display());
     info!(target: "daemon", "数据目录: {}", data_dir.display());
 

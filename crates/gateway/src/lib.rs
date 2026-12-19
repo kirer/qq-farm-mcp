@@ -36,7 +36,7 @@ use qqfarm_tsdk::TsdkRuntime;
 pub const DEFAULT_SERVER_URL: &str = "wss://gate-obt.nqf.qq.com/prod/ws";
 
 /// 已验证的官方客户端版本。握手 Referer 会取它的主版本号。
-pub const DEFAULT_CLIENT_VERSION: &str = "1.18.1.14_20261210";
+pub const DEFAULT_CLIENT_VERSION: &str = "1.18.2.25_20261218";
 
 /// QQ 农场小程序 AppID。
 pub const FARM_APP_ID: &str = "1112386029";
@@ -95,7 +95,7 @@ pub struct GatewayConfig {
     pub request_timeout: Duration,
     /// WebSocket 握手附带的 User-Agent。
     pub user_agent: Option<String>,
-    /// 官方客户端版本，格式 `1.18.1.14_20261210`。
+    /// 官方客户端版本，格式 `1.18.2.25_20261218`。
     pub client_version: String,
     /// 平台标识，官方为 `qq`。
     pub platform: String,
