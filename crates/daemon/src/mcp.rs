@@ -555,7 +555,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_upsert",
-            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600,jitter_seconds?:120}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / gold_bean_gift / pet_travel / mall_buy / mystery_shop_buy / sell_harvest / rpc_call / delay。friend_item 必须显式指定目标好友；pet_travel 的自动出发/邀请与 mall_buy 的付费购买默认不启用；pet_travel invite 仅支持显式 gids，可用 whitelist 二次校验。",
+            "description": "新建或修改后台工作流（持久化到 /data/workflows.json，由常驻服务 0 Token 独立执行；内置工作流也可直接按 id 增量修改开关、周期、账号或步骤）。触发器按北京时间：interval({type:'interval',seconds:600,jitter_seconds?:120}) / daily({type:'daily',time:'23:20',days?:[1..7]}) / cron({type:'cron',expr:'*/10 * * * *'}) / once({type:'once',at:'2026-12-13 18:15'})。steps 每步支持可选 when 条件守卫与动作：farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / gold_bean_gift / pet_travel / mall_buy（可用 allowed_account_ids 限定下单账号，10007 仅限 60 点券购 12 粒） / mystery_shop_buy / black_plum_seed_claim（每日免费领黑布林种子） / black_plum_wine（黑布林酿满后仅分享卖出） / sell_harvest / rpc_call / delay。friend_item 必须显式指定目标好友；pet_travel 的自动出发/邀请与 mall_buy 的付费购买默认不启用；pet_travel invite 仅支持显式 gids，可用 whitelist 二次校验。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -586,7 +586,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "workflows_run",
-            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / gold_bean_gift / pet_travel / mall_buy / mystery_shop_buy / sell_harvest / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。pet_travel 支持 card_request / card_claim / card_agree / card_reject / card_clear / card_book_reward。",
+            "description": "立即执行工作流或临时步骤（二选一）：传 id 立即触发已保存/内置工作流（如 builtin-care / builtin-daily-claim / builtin-ripen-and-restock）；或直接传 steps 数组现场即席执行任意单次/组合动作（farm_maintain / farm_fertilize / farm_plant / ranch_maintain / ranch_feed / ranch_stock / daily_claim / daily_routine / friend_batch / friend_steal / friend_item / fertilizer_refill / gold_bean_gift / pet_travel / mall_buy（可用 allowed_account_ids 限定下单账号，10007 仅限 60 点券购 12 粒） / mystery_shop_buy / black_plum_seed_claim（每日免费领黑布林种子） / black_plum_wine（黑布林酿满后仅分享卖出） / sell_harvest / rpc_call / delay），不写入 workflows.json。支持 dry_run=true 先安全试跑预览。pet_travel 支持 card_request / card_claim / card_agree / card_reject / card_clear / card_book_reward。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -640,7 +640,10 @@ fn tool_definitions() -> Vec<Value> {
         ),
         ("social", "社交：好友列表、好友申请、串门、互动记录"),
         ("task", "任务：任务列表、领奖励、邮件、生涯"),
-        ("activity", "活动：活动列表与操作、赛季、节气、分享"),
+        (
+            "activity",
+            "活动：活动列表与操作（Operate 支持琼酿换万金 qingmei 参数）、赛季、节气、分享",
+        ),
         ("ranch", "牧场：牧场详情、喂食、产出、收获、偷取、家园建筑"),
         ("misc", "其他：图鉴、QQ会员、狗、收集、神秘商店、公告、红包"),
     ] {
@@ -687,6 +690,19 @@ mod tests {
         // 14 个管理、概览与统一工作流工具 + 7 个底层业务分类
         assert_eq!(tools.len(), 21, "工具数应为 21，实际 {}", tools.len());
 
+        for name in ["workflows_run", "workflows_upsert"] {
+            let desc = tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap();
+            assert!(desc.contains("black_plum_wine"));
+            assert!(desc.contains("black_plum_seed_claim"));
+            assert!(desc.contains("allowed_account_ids"));
+        }
+        let activity = tools.iter().find(|t| t["name"] == "activity_call").unwrap();
+        assert!(activity["description"]
+            .as_str()
+            .unwrap()
+            .contains("qingmei"));
         let shop = tools.iter().find(|t| t["name"] == "shop_call").unwrap();
         let actions = shop["inputSchema"]["properties"]["action"]["enum"]
             .as_array()

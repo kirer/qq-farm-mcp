@@ -14,7 +14,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
    - 查在线会话、心跳与反作弊计数、工作流摘要 → `status {}`。
 2. **高频操作 & 自动化全部统一走工作流引擎（`workflows_*`）**：
    - **触发内置通用流程** → `workflows_run { "id": "builtin-care" }`（日常农场+牧场维护，不补种不养殖）、`workflows_run { "id": "builtin-daily-claim" }`（每日任务+随机好友清虫草+全量每日福利）、`workflows_run { "id": "builtin-ripen-and-restock" }`（临近成熟催熟抢收+策略补种+牧场罐头催产+自动补栏）。
-   - **单次口头指令（临时执行、不落盘）** → 直接调 `workflows_run { "steps": [ ... ] }` 现场即席执行任意动作或组合流程（`farm_maintain` / `farm_fertilize` / `farm_plant` / `ranch_maintain` / `ranch_feed` / `ranch_stock` / `gold_bean_gift` / `daily_claim` / `daily_routine` / `friend_batch` / `friend_steal` / `mystery_shop_buy` / `sell_harvest` / `rpc_call` / `delay`），1 次调用在 daemon 内并发完成，**严禁用底层 `*_call` 做多轮循环**！
+   - **单次口头指令（临时执行、不落盘）** → 直接调 `workflows_run { "steps": [ ... ] }` 现场即席执行任意动作或组合流程（`farm_maintain` / `farm_fertilize` / `farm_plant` / `ranch_maintain` / `ranch_feed` / `ranch_stock` / `gold_bean_gift` / `daily_claim` / `black_plum_seed_claim` / `daily_routine` / `friend_batch` / `friend_steal` / `mystery_shop_buy` / `sell_harvest` / `rpc_call` / `delay`），1 次调用在 daemon 内并发完成，**严禁用底层 `*_call` 做多轮循环**！
    - **周期/定时/条件自动化** → **严禁用 Agent 自己的定时任务做高频轮询**！与用户敲定规则后，调用 `workflows_upsert` 将流程持久化写入 `/data/workflows.json`（0 Token、脱离 Agent 独立后台运行），用 `workflows_run { "id": "...", "dry_run": true }` 试跑确认，后续用 `workflows_logs` 查阅战报与告警，随时可用 `workflows_upsert` 增量修改。
 3. **底层 `*_call` 仅用于细分/长尾操作**：如查特定活动、买特定道具、看门狗/升级建筑等；多账号时务必显式传 `account_id`（支持 ID / 昵称 / GID）。
 4. **自动断线重连与节流离场**：daemon 内置 30 秒退避重连守护、按需重连与单账号写节流；手工调用 `social_call(Enter)` / `EnterHomestead` 串门后务必调 `Leave` / `LeaveHomestead` 离场。
@@ -24,7 +24,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 | ID | 默认状态 | 默认触发 | 说明 |
 | --- | --- | --- | --- |
 | `builtin-care` | **开启** | 每 600 秒（账号错峰 20s） | 农场打理水/草/虫并收成熟菜（`replant: false` 不补种）+ 牧场清理/触发产出/正常收获（不放养幼崽、不耗罐头） |
-| `builtin-daily-claim` | **开启** | 每 1800 秒（账号错峰 20s） | 每日任务（缺好友互动时随机帮 1 位好友清虫/清草，**绝不放虫放草**）+ 每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡 |
+| `builtin-daily-claim` | **开启** | 每 1800 秒（账号错峰 20s） | 每日任务（缺好友互动时随机帮 1 位好友清虫/清草，**绝不放虫放草**）+ 每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼、月卡，活动期每日免费领黑布林种子 |
 | `builtin-ripen-and-restock` | **关闭** | 每 600 秒（账号错峰 5s） | 按单号独立判断：农场临近成熟（≤25 分钟）化肥催熟抢收 → 空地/枯茬策略补种（背包余种→商店最高档单格种子） → 牧场临近产出普通罐头催产抢收 → 牧场空位补栏（已解锁最贵动物） |
 
 > 修改内置工作流只需 `workflows_upsert` 传 `id` 和要改的字段即可，例如开启防偷催熟补种：`workflows_upsert { "id": "builtin-ripen-and-restock", "enabled": true }`；或调整巡检周期：`workflows_upsert { "id": "builtin-care", "trigger": { "type": "interval", "seconds": 300 } }`。
@@ -75,7 +75,7 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
   - `friend_item`（必须显式指定 `host_gid` / `friend_name`，仅 6011 小兔子 / 6012 发疯大葱，每次 1 个）
   - `fertilizer_refill`（按背包实际堆叠与 1011/1012 容器余量逐次填充，带回执核对与防重复）
   - `pet_travel`（`op`：`cycle` 一站式状态感知巡检与空闲犬自动轮班出发；底层 `info` / `panel` / `map` / `initial` / `letter` / `settle` / `start` / `invite` / `buy` / `diaries` / `cards` / `album` / `pass` / `card_inbox` / `card_quota` / `card_unlock` / `card_gift` / `card_request` / `card_claim` / `card_agree` / `card_reject` / `card_clear` / `card_book_reward`）
-  - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，钻石和金豆豆商品重读背包 1004 和 1005）
+  - `mall_buy`（`slot_type: 1` 普通礼包 / `5` 限时特惠；下单前重读分区核对价格、库存、奖励与限购，点券、钻石和金豆豆商品重读背包 1002、1004 和 1005。可用非空 `allowed_account_ids` 按账号 ID 限定购买范围，取当前执行账号与白名单的交集）
   - `mystery_shop_buy`（农场神秘商人检查购买，支持 `allow_currencies: ["gold"] | ["all"]` 与 `max_price`）
   - `sell_harvest`（出售背包普通农场果实与普通牧场产物，默认排除黄金果实、巨大化产物、便便与幼崽，支持 `farm` / `ranch` 独立开关）
   - `rpc_call`（任意 `category` + `method` + `params`）、`delay`（`seconds: 1..300`）
@@ -157,3 +157,23 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 - **自动中文名增强**：`Bag`/`GetBag`、`ShopInfo`（含牧场动物窝/棚类型）、`GetDogInfo`、`GetRanchDetail` 已自动注入中文名，无需手工查 ID。
 - **牧场商店与背包**：查牧场商店用 `shop_call(ShopProfiles, { "global_scene_id": 2 })` / `shop_call(ShopInfo, { "shop_id": 5 })`（动物）或 `shop_id: 6`（牧草）；查牧场背包用 `farm_call(GetBag, { "global_scene_id": 2 })`。
 - **邮件与紧凑响应**：`task_call(GetEmailList)` 省略 `box_type` 时自动合并收件箱 1+2；地块写操作、`AllLands`/`Enter`（附 `next_mature_at` 北京时间）、`AllCells`、`ShopInfo` 默认返回精简结构防上下文膨胀；排错需要完整原始字段时传 `"detail": true` / `"include_raw": true`。
+
+### 琼酿换万金（2026 年 12 月）
+
+- 每日黑布林点券礼包由用户明确授权后追加到运行中的每日福利工作流。使用 `mall_buy`，`slot_type=5`、`goods_id=10007`、`count=1`、`allow_paid=true`，并设置 `allowed_account_ids`。仅接受每日限购一份、60 点券兑换 12 粒 20017 的报价。已购、过期、奖励或报价不匹配时停止，不替换成钻石礼包 10008。新部署默认不开启付费购买。
+
+- `builtin-daily-claim` 在通用福利步骤之后执行 `{"action":"black_plum_seed_claim"}`。按账号及北京时间日期去重，先检查活动列表的已领状态，12 月 24 日结束后跳过。仅需领取活动种子时可以单独执行此步骤。已有容器通过 `workflows_upsert` 追加步骤，保留现有配置。
+
+- 用户明确要求酿造并分享卖出时，在收获后增加 `{"action":"black_plum_wine"}`。每次从活动列表读取进度，空闲时投入背包所有未锁定且未过期的黑布林果实，已有批次则续酿。完成三轮仅请求分享卖出（multiple=2）。不发社交消息、不模拟分享、不降级普通出售，拒绝或回执不符时停止本次处理。dry_run 只预览，活动到期跳过。
+- 若原来为固定作物，在固定补种之前加独立的 `{"action":"farm_plant","crop":"黑布林","auto_buy":false,"when":{"farm_empty_or_dead_gte":1}}`。种子耗尽或距本次活动结束不足一个生长周期时跳过，剩余地块仍按原设置补种。
+- 在现有 `farm_plant` 的 `prefer_crops` 首位加入 `"黑布林"` 可优先使用背包种子 20017。保留原有牧草策略、账号范围和购买预算。果实 40017 不参与批量出售。
+- `activity_call` 的 `action` 选 `Operate`，在 `params` 同时传 `id`、`cmd` 和下表的 `qingmei`。只按用户明确要求操作，先核对活动状态和库存。领取、投料、三次酿造和分享卖出已在线验证。投料的 count 由服务端工具按背包实例 UID 分配。
+
+| 操作 | id | cmd | qingmei |
+| --- | --- | --- | --- |
+| 领取种子 | 2026121701 | 4 | `{"action":"claim","claim_type":5}`（按活动列表中 20017 的奖励类型取值） |
+| 投入 40 个果实 | 2026121702 | 14 | `{"action":"start","count":40}` |
+| 酿造一轮 | 2026121702 | 15 | `{"action":"brew"}` |
+| 出售 | 2026121702 | 16 | `{"action":"sell","multiple":1}` |
+
+查看 `group.qingmei_wine` 判断进度。分享卖出回包的 `multiple` 为 2，实际价格按服务端结算。仅在用户明确选择分享卖出时使用该选项，若须手动分享则留待用户在游戏内完成。超时先核对进度，避免重复消耗。

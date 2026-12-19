@@ -100,6 +100,19 @@ for (const file of ['Plant.json', 'EventPlants.json']) {
   }
 }
 
+// 琼酿换万金：两次 Plant 回包均为单格、40 果、34560 秒。旧配置没有此作物。
+if (!plantsBySeed.has(20017)) {
+  plantsBySeed.set(20017, {
+    id: 1020017, seed_id: 20017, fruit_id: 40017, fruit_count: 40,
+    name: '黑布林', size: 1, grow_secs: 34560,
+  });
+}
+items[20017] ||= '黑布林种子';
+items[40017] ||= '黑布林';
+// 活动原料不能被批量出售，即使后续配置将其标识为可卖。
+ordinaryFruitIds.delete(40017);
+goldenFruitIds.delete(40017);
+
 const animals = [];
 const ordinaryRanchProductIds = new Set();
 const ranchManual = readJson('RanchManual.json');

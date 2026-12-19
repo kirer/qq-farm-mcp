@@ -449,6 +449,9 @@ pub enum StepAction {
         count: i64,
         #[serde(default)]
         allow_paid: bool,
+        /// 限定可下单的账号 ID，与工作流当前执行范围取交集。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_account_ids: Option<Vec<String>>,
     },
     /// 检查农场神秘商人并在营业且符合货币策略时自动购买。
     MysteryShopBuy {
@@ -459,6 +462,8 @@ pub enum StepAction {
         #[serde(default)]
         max_price: i64,
     },
+    BlackPlumSeedClaim,
+    BlackPlumWine,
     /// 批量出售背包中的普通农场果实与普通牧场产物（默认不卖黄金果实、巨大化产物、便便与幼崽）。
     SellHarvest {
         #[serde(default = "default_true")]
@@ -504,6 +509,8 @@ impl StepAction {
             Self::PetTravel { .. } => "pet_travel",
             Self::MallBuy { .. } => "mall_buy",
             Self::MysteryShopBuy { .. } => "mystery_shop_buy",
+            Self::BlackPlumSeedClaim => "black_plum_seed_claim",
+            Self::BlackPlumWine => "black_plum_wine",
             Self::SellHarvest { .. } => "sell_harvest",
             Self::RpcCall { .. } => "rpc_call",
             Self::Delay { .. } => "delay",
@@ -646,8 +653,14 @@ impl StepAction {
                 slot_type,
                 goods_id,
                 count,
+                allowed_account_ids,
                 ..
             } => {
+                if let Some(ids) = allowed_account_ids {
+                    if ids.is_empty() || ids.iter().any(|id| id.trim().is_empty()) {
+                        bail!("商城账号白名单不能为空");
+                    }
+                }
                 if !matches!(slot_type, 1 | 5) {
                     bail!("mall_buy.slot_type 仅支持 1（普通礼包）或 5（限时特惠）");
                 }

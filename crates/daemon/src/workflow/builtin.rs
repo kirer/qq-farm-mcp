@@ -50,7 +50,7 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
         WorkflowDef {
             id: "builtin-daily-claim".to_string(),
             name: "每日任务与全量每日福利".to_string(),
-            description: "每 30 分钟错峰巡检全部在线账号：缺好友互动任务时随机帮 1 位好友清虫/清草（绝不放虫草），领取农牧任务奖励与活跃宝箱、每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼与月卡。".to_string(),
+            description: "每 30 分钟错峰巡检全部在线账号：缺好友互动任务时随机帮 1 位好友清虫/清草（绝不放虫草），领取农牧任务奖励与活跃宝箱、每日分享、农场免费农药/化肥、牧场免费罐头、邮件、红包、图鉴、狗礼与月卡，活动期间每日免费领取黑布林种子。".to_string(),
             builtin: true,
             enabled: true,
             accounts: Vec::new(),
@@ -76,6 +76,11 @@ pub fn default_builtin_workflows(now: i64) -> Vec<WorkflowDef> {
                     dog_gifts: true,
                     month_card: true,
                 },
+            }, WorkflowStep {
+                name: Some("每日免费领取黑布林种子".to_string()),
+                accounts: Vec::new(),
+                when: None,
+                action: StepAction::BlackPlumSeedClaim,
             }],
             on_error: "continue".to_string(),
             created_at: now,

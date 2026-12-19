@@ -103,6 +103,7 @@ pub struct DailyTracker {
 struct DailyRecord {
     date_key: String,
     gift_reserved: bool,
+    plum_seed_claimed: bool,
     share_claimed: bool,
     farm_mall_claimed: bool,
     ranch_mall_claimed: bool,
@@ -128,6 +129,21 @@ impl DailyTracker {
         self.mutate(account_id, |rec| {
             !std::mem::replace(&mut rec.gift_reserved, true)
         })
+    }
+
+    pub fn plum_claimed(&self, id: &str, day: &str) -> bool {
+        self.entries
+            .lock()
+            .get(id)
+            .is_some_and(|r| r.date_key == day && r.plum_seed_claimed)
+    }
+
+    pub fn mark_plum_claimed(&self, id: &str, day: &str) {
+        self.mutate(id, |r| {
+            if r.date_key == day {
+                r.plum_seed_claimed = true
+            }
+        });
     }
 
     pub fn is_share_claimed(&self, account_id: &str) -> bool {
@@ -217,6 +233,11 @@ mod tests {
         let load = || DailyTracker::load(dir.path()).unwrap();
         let tracker = load();
         tracker.mark_share_claimed("one");
+        let day = beijing_date_key();
+        tracker.mark_plum_claimed("one", &day);
+        assert!(load().plum_claimed("one", &day));
+        assert!(!load().plum_claimed("two", &day));
+        assert!(!load().plum_claimed("one", "2000-01-01"));
         assert!(tracker.reserve_gift("one"));
         let tracker = load();
         assert!(tracker.is_share_claimed("one"));

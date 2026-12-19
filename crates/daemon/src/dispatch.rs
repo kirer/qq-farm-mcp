@@ -762,6 +762,80 @@ fn compact_single_land(land: &Value) -> Value {
     })
 }
 
+// 只有显式提供 qingmei 才附加活动参数。其他活动可能复用同一命令字。
+pub(crate) fn activity_request(
+    id: i64,
+    cmd: i64,
+    params: &Value,
+    inventory: &[qqfarm_proto::corepb::Item],
+) -> Result<qqfarm_proto::gamepb::activitypb::OperateRequest> {
+    use qqfarm_proto::corepb::Item;
+    use qqfarm_proto::gamepb::activitypb::*;
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+    enum Qingmei {
+        Claim { claim_type: i32 },
+        Start { count: i64 },
+        Brew {},
+        Sell { multiple: i32 },
+    }
+    let mut req = OperateRequest {
+        id,
+        cmd,
+        ..Default::default()
+    };
+    let Some(args) = params.get("qingmei") else {
+        return Ok(req);
+    };
+    match (
+        id,
+        cmd,
+        serde_json::from_value(args.clone()).context("qingmei 参数错误")?,
+    ) {
+        (2026121701, 4, Qingmei::Claim { claim_type }) if claim_type > 0 => {
+            req.qingmei_claim_params = Some(QingmeiClaimParams { r#type: claim_type });
+        }
+        (2026121702, 14, Qingmei::Start { count }) if count > 0 => {
+            // 此处 Item.id 是背包堆叠 UID，不能传物品模板 ID。
+            let mut left = count;
+            let mut items = Vec::new();
+            let now = crate::store::now_secs();
+            for stack in inventory.iter().filter(|i| {
+                i.id == 40017
+                    && i.uid > 0
+                    && crate::actions::is_bag_item_usable(i.count, i.is_locked, i.expire_time, now)
+            }) {
+                let take = left.min(stack.count);
+                items.push(Item {
+                    id: stack.uid,
+                    count: take,
+                    ..Default::default()
+                });
+                left -= take;
+                if left == 0 {
+                    break;
+                }
+            }
+            anyhow::ensure!(left == 0, "可用黑布林果实不足或缺少背包实例编号");
+            req.qingmei_wine_start = Some(QingmeiWineStartParams { items });
+        }
+        (2026121702, 15, Qingmei::Brew {}) => {
+            req.qingmei_wine_brew = Some(QingmeiWineBrewParams {})
+        }
+        (
+            2026121702,
+            16,
+            Qingmei::Sell {
+                multiple: multiple @ (1 | 2),
+            },
+        ) => {
+            req.qingmei_wine_sell = Some(QingmeiWineSellParams { multiple });
+        }
+        _ => anyhow::bail!("琼酿换万金活动 ID、命令或参数不匹配"),
+    }
+    Ok(req)
+}
+
 async fn dispatch_inner(
     client: &GameClient,
     category: &str,
@@ -1156,11 +1230,17 @@ async fn dispatch_inner(
             json_of(activity::activity_group(client, need_i64("id")?).await?)
         }
         ("activity", "Operate") => {
-            let request = qqfarm_proto::gamepb::activitypb::OperateRequest {
-                id: need_i64("id")?,
-                cmd: need_i64("cmd")?,
-                ..Default::default()
+            let (id, cmd) = (need_i64("id")?, need_i64("cmd")?);
+            let inventory = if id == 2026121702 && cmd == 14 && params.get("qingmei").is_some() {
+                farm::bag(client)
+                    .await?
+                    .item_bag
+                    .context("背包不完整")?
+                    .items
+            } else {
+                Vec::new()
             };
+            let request = activity_request(id, cmd, params, &inventory)?;
             json_of(activity::activity_operate(client, request).await?)
         }
         ("activity", "GetSeasonInfo") => {
@@ -1523,6 +1603,64 @@ async fn dispatch_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qingmei_params_are_explicit_and_command_specific() {
+        use prost::Message;
+        let stack = |uid, count, is_locked| qqfarm_proto::corepb::Item {
+            id: 40017,
+            uid,
+            count,
+            is_locked,
+            ..Default::default()
+        };
+        let inventory = [
+            stack(0, 90, false),
+            stack(1, 60, true),
+            stack(77, 30, false),
+            stack(78, 12, false),
+        ];
+        let build = |id, cmd, q| activity_request(id, cmd, &json!({"qingmei":q}), &inventory);
+        assert_eq!(
+            build(2026121701, 4, json!({"action":"claim","claim_type":5}))
+                .unwrap()
+                .qingmei_claim_params
+                .unwrap()
+                .r#type,
+            5
+        );
+        let start = json!({"action":"start","count":40});
+        let item = build(2026121702, 14, start.clone())
+            .unwrap()
+            .qingmei_wine_start
+            .unwrap()
+            .items;
+        assert_eq!(
+            item.iter().map(|i| (i.id, i.count)).collect::<Vec<_>>(),
+            [(77, 30), (78, 10)]
+        );
+        assert!(build(2026121702, 14, json!({"action":"start","count":43})).is_err());
+        assert!(build(2026121702, 15, start.clone()).is_err());
+        assert!(build(1, 14, start).is_err());
+        assert!(build(2026121702, 14, json!({"action":"start","count":0})).is_err());
+        assert!(build(2026121702, 15, json!({"action":"brew"}))
+            .unwrap()
+            .encode_to_vec()
+            .ends_with(&[0x8a, 0x07, 0]));
+        assert_eq!(
+            build(2026121702, 16, json!({"action":"sell","multiple":2}))
+                .unwrap()
+                .qingmei_wine_sell
+                .unwrap()
+                .multiple,
+            2
+        );
+        assert!(build(2026121702, 16, json!({"action":"sell","multiple":3})).is_err());
+        assert!(activity_request(1, 15, &json!({}), &[])
+            .unwrap()
+            .qingmei_wine_brew
+            .is_none());
+    }
 
     #[test]
     fn giant_placement_requires_matching_mutation_and_instance() {

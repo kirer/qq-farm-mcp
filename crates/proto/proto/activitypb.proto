@@ -253,7 +253,33 @@ message ShareRewardSummary {
 }
 message ActivityBodyShareReward { ShareRewardSummary summary = 1; }
 
+// QingMeiActivity 共用的酿造进度，倍率使用万分比。
+message QingmeiWineState {
+    int64 initial_price = 1;
+    int32 round = 2;
+    int32 max_rounds = 3;
+    repeated int64 rates = 4;
+    repeated int64 prices = 5;
+    bool can_double = 6;
+    int64 base_rate = 7;
+    repeated int64 material_ids = 8;
+    int64 share_rate = 9;
+    int64 reward_item_id = 10;
+}
+
+message QingmeiSeedReward {
+    int32 type = 1;
+    corepb.Item item = 3;
+}
+
+message QingmeiSeedState {
+    bool claimed = 1;
+    repeated QingmeiSeedReward rewards = 2;
+}
+
 message ActivityNode {
+    QingmeiSeedState qingmei_seed = 103;
+    QingmeiWineState qingmei_wine = 108;
     ActivityInfo activity = 1;
     repeated ActivityNode children = 2;
     RandomShopInfo random_shop = 101;

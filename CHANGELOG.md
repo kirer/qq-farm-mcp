@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
+### 新增
+- 支持「琼酿换万金」活动。`activity_call` 的 `Operate` 可通过 `qingmei` 参数领取种子、投料、酿造和出售。投料按背包物品实例 UID 分配，回包解析支持领取状态、酿造轮次和价格。
+- 内置每日福利模板新增 `black_plum_seed_claim`，按账号和北京时间日期记录领取结果，已手动领取或活动结束时跳过。已有部署可通过 `workflows_upsert` 将该步骤追加到原工作流。
+- 新增可选步骤 `black_plum_wine`，按服务端进度续酿至三轮，仅尝试分享卖出并核对金豆回执。普通批量出售会跳过黑布林果实。
+- `mall_buy` 新增 `allowed_account_ids`，限定可下单的账号。购买前核对点券余额，黑布林礼包 10007 还需满足活动有效、每日限购一份、60 点券兑换 12 粒种子的条件。付费购买默认关闭。
+
+### 修复
+- 补齐黑布林作物资料，解决背包能显示种子名、工作流却无法识别的问题。仅用库存补种时，种子耗尽或活动剩余时间不足以成熟会跳过该步骤，后续可按原策略补种。
+
+### 验证
+- 覆盖按账号去重、跨堆叠投料、酿造续跑、分享卖出回执和商城限购校验。在线验证了每日免费领取、点券购买，以及 40 个黑布林酿造三轮后分享卖出获得 118 金豆的流程。
+
 ## [0.7.0] - 2026-12-19
 
 脱离上游同步依赖、转向独立自主维护：内置基于 Rust TSDK 与编译期 Protobuf 描述符的 Reqable 抓包协议分析器（`qqfarm-inspect`），补齐 `KickoutNotify` 版本过旧告警与重连熔断，同时完成工作区模块化重构与测试加固。
@@ -133,7 +147,8 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.4.0...v0.5.0

@@ -141,6 +141,13 @@ async fn plant_account(
         }
     };
 
+    // 活动种子只用现货，耗尽或来不及成熟时保留地块给后续常规补种。
+    if plant.seed_id == 20017
+        && !auto_buy
+        && (have_seeds == 0 || now + plant.grow_secs >= super::wine::END)
+    {
+        return json!({"account_id":session.account_id,"nickname":session.nickname,"planted":0,"have_seeds":have_seeds,"errors":errors,"note":"活动种子耗尽或剩余时间不足"});
+    }
     let need_buy = (target_ids.len() as i64 - have_seeds).max(0);
     let mut planned_buy = 0i64;
     let mut bought_seeds = 0i64;

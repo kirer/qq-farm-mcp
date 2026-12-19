@@ -305,7 +305,12 @@ pub(super) fn summarize_step_result(
         }
         StepAction::MallBuy { .. } => {
             let bought = sum_u64("bought");
-            (bought > 0, format!("商城下单：购买{bought}份"), errs)
+            let preview = sum_u64("would_buy");
+            if value["dry_run"] == true {
+                (preview > 0, format!("商城预览：可购{preview}份"), errs)
+            } else {
+                (bought > 0, format!("商城下单：购买{bought}份"), errs)
+            }
         }
         StepAction::MysteryShopBuy { .. } => {
             let bought = sum_u64("bought");
@@ -319,6 +324,31 @@ pub(super) fn summarize_step_result(
                 "神秘商人：暂无可购".to_string()
             };
             (did, summary, errs)
+        }
+        StepAction::BlackPlumSeedClaim => {
+            let n = sum_u64("claimed_seeds");
+            let pending = rows.iter().filter(|r| r["would_claim"] == true).count();
+            let done = rows.iter().filter(|r| r["already_claimed"] == true).count();
+            (
+                n > 0 || pending > 0,
+                format!("黑布林种子领取 {n} 粒，已领 {done} 号，待领 {pending} 号"),
+                errs,
+            )
+        }
+        StepAction::BlackPlumWine => {
+            let beans = sum_u64("gold_beans");
+            let rounds = sum_u64("brewed");
+            let fruit = sum_u64("available");
+            let summary = if value["dry_run"] == true {
+                format!("黑布林可投料 {fruit} 个，按进度酿满后分享卖出")
+            } else {
+                format!("紫琼酿酿造 {rounds} 轮，分享卖出获 {beans} 金豆")
+            };
+            (
+                beans > 0 || rows.iter().any(|r| r["would_act"] == true),
+                summary,
+                errs,
+            )
         }
         StepAction::SellHarvest { .. } => {
             let sold = sum_u64("sold_count") + sum_u64("would_sell_count");

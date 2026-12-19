@@ -1,12 +1,23 @@
 use super::*;
 use crate::mall_wire::{read_wire_varint, MallLimit};
 
-/// 钻石或金豆豆商品下单前必须重新读取背包并确认余额。
+/// 点券、钻石或金豆豆商品下单前必须重新读取背包并确认余额。
 pub async fn ensure_wallet_balance(
     client: &qqfarm_api::GameClient,
     price: &MallPrice,
     count: i64,
 ) -> Result<()> {
+    if price.currency_id == 1002 {
+        let bag = farm::bag(client).await?;
+        let need = price
+            .amount
+            .checked_mul(count)
+            .ok_or_else(|| anyhow::anyhow!("点券金额溢出"))?;
+        if !farm::wallet_amount(&bag, 1002).is_some_and(|balance| balance >= need) {
+            bail!("点券余额不足或无法确认，停止下单");
+        }
+        return Ok(());
+    }
     let name = match price.currency_id {
         1004 => "钻石",
         1005 => "金豆豆",
@@ -83,6 +94,26 @@ pub fn parse_mall_price(raw: &[u8]) -> Option<MallPrice> {
     })
 }
 
+const PLUM_PACK: i64 = 10007;
+const PLUM_PACK_END: i64 = 1798127999;
+
+fn valid_plum_pack(goods: &mallpb::MallGoods, price: &MallPrice, count: i64) -> bool {
+    let Some(limit) = MallLimit::strict(&goods.limit) else {
+        return false;
+    };
+    goods.goods_id == PLUM_PACK
+        && goods.end_time == PLUM_PACK_END
+        && count == 1
+        && !goods.is_free
+        // 已购满的商品会省略字段 8，交由下方 bought >= limit 分支正常跳过。
+        && (goods.is_limited || limit.bought >= 1)
+        && limit.limit_type == 1
+        && limit.limit == 1
+        && price.currency_id == 1002
+        && price.amount == 60
+        && matches!(decode_mall_reward_items(&goods.item_ids).as_deref(), Some([i]) if i.id==20017 && i.count==12)
+}
+
 /// 商城安全下单：下单前重读对应分区，核对报价、库存、奖励与限购。
 pub async fn run_mall_buy(
     state: &Arc<ApiState>,
@@ -143,6 +174,15 @@ async fn mall_buy_account(
             "errors": ["mall_buy.slot_type 仅支持 1（普通礼包）或 5（限时特惠）"],
         });
     }
+    // 10007 与免费领种共用账号锁，避免定时巡检和手工触发同时读取未购状态。
+    let _guard = if goods_id == PLUM_PACK {
+        if now_secs() + 30 >= PLUM_PACK_END {
+            return json!({"nickname":session.nickname,"bought":0,"skipped":true,"reason":"黑布林礼包已结束"});
+        }
+        Some(session.plum_claim_gate.lock().await)
+    } else {
+        None
+    };
     let scene_id = if slot_type == 5 { 1 } else { 0 };
     let reply = match shop::mall_list_with(client, slot_type, slot_type == 5, scene_id).await {
         Ok(reply) => reply,
@@ -174,6 +214,9 @@ async fn mall_buy_account(
             "errors": ["商城价格数据畸形，已停止下单"],
         });
     };
+    if goods_id == PLUM_PACK && (slot_type != 5 || !valid_plum_pack(&goods, &price, count)) {
+        return json!({"account_id":session.account_id,"nickname":session.nickname,"bought":0,"errors":["黑布林礼包报价、奖励、活动时间或每日限购不符，已停止下单"]});
+    }
     let Some(MallLimit { bought, limit, .. }) = MallLimit::strict(&goods.limit) else {
         return json!({
             "account_id": session.account_id,
@@ -302,15 +345,23 @@ async fn mall_buy_account(
         goods_id: i32::try_from(goods_id).unwrap_or(0),
         count: i32::try_from(count).unwrap_or(0),
     };
+    let mut attempted = false;
     match session
         .write_throttle
-        .run(|| async {
-            if !is_free && price.amount > 0 {
-                ensure_wallet_balance(client, &price, count).await?;
+        .run(|| {
+            let repeated = std::mem::replace(&mut attempted, true);
+            let price = &price;
+            async move {
+                if goods_id == PLUM_PACK && repeated {
+                    bail!("黑布林订单未确认，等待下次巡检核对限购");
+                }
+                if !is_free && price.amount > 0 {
+                    ensure_wallet_balance(client, price, count).await?;
+                }
+                let result = shop::mall_purchase(client, request).await;
+                client.invalidate_wallet(price.currency_id);
+                result
             }
-            let result = shop::mall_purchase(client, request).await;
-            client.invalidate_wallet(price.currency_id);
-            result
         })
         .await
     {
@@ -413,4 +464,64 @@ pub(super) fn check_mall_receipt(
         return Err("商城回执奖励数量与商品定义不一致，已标记待人工核对".to_string());
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plum_pack_pins_coupon_reward_and_daily_limit() {
+        let item = |id, count| {
+            corepb::Item {
+                id,
+                count,
+                ..Default::default()
+            }
+            .encode_to_vec()
+            .into()
+        };
+        let mut g = mallpb::MallGoods {
+            goods_id: PLUM_PACK,
+            item_ids: vec![item(20017, 12)],
+            is_limited: true,
+            limit: vec![8, 1, 24, 1].into(),
+            end_time: PLUM_PACK_END,
+            ..Default::default()
+        };
+        let price = MallPrice {
+            currency_id: 1002,
+            amount: 60,
+        };
+        assert!(valid_plum_pack(&g, &price, 1));
+        g.is_limited = false;
+        assert!(!valid_plum_pack(&g, &price, 1));
+        g.limit = vec![8, 1, 16, 1, 24, 1].into();
+        assert!(valid_plum_pack(&g, &price, 1));
+        g.limit = vec![8, 1, 24, 1].into();
+        g.is_limited = true;
+        assert!(!valid_plum_pack(&g, &price, 2));
+        assert!(!valid_plum_pack(
+            &g,
+            &MallPrice {
+                currency_id: 1004,
+                amount: 60
+            },
+            1
+        ));
+        assert!(!valid_plum_pack(
+            &g,
+            &MallPrice {
+                currency_id: 1002,
+                amount: 61
+            },
+            1
+        ));
+        g.limit = vec![8, 4, 24, 6].into();
+        assert!(!valid_plum_pack(&g, &price, 1));
+        g.limit = vec![8, 1, 24, 1].into();
+        g.item_ids = vec![item(20017, 11)];
+        assert!(!valid_plum_pack(&g, &price, 1));
+        g.item_ids = vec![item(20018, 12)];
+        assert!(!valid_plum_pack(&g, &price, 1));
+    }
 }

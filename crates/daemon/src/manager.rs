@@ -43,6 +43,8 @@ pub struct Session {
     pub client: GameClient,
     pub keepalive: Keepalive,
     /// 单账号写操作节流器（串行化写请求 + 瞬态退避重试）。
+    pub plum_claim_gate: tokio::sync::Mutex<()>,
+    pub wine_gate: tokio::sync::Mutex<()>,
     pub write_throttle: WriteThrottle,
     /// 场景闸门：记录最近一次确认的 `global_scene_id`，串行执行场景切换。
     pub scene_gate: tokio::sync::Mutex<Option<i32>>,
@@ -553,6 +555,8 @@ impl Manager {
             gid: user.gid,
             client,
             keepalive,
+            plum_claim_gate: tokio::sync::Mutex::new(()),
+            wine_gate: tokio::sync::Mutex::new(()),
             write_throttle: WriteThrottle::default(),
             scene_gate: tokio::sync::Mutex::new(Some(1)),
             connected_at: crate::store::now_secs(),

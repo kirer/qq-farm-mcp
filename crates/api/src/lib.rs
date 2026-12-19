@@ -701,7 +701,7 @@ pub fn catalog() -> &'static [Endpoint] {
             method: "Operate",
             category: "activity",
             summary: "活动操作",
-            params: "id: int64, cmd: int64",
+            params: "id: int64, cmd: int64, qingmei?: {action: claim, claim_type: int32} | {action: start, count: int64} | {action: brew} | {action: sell, multiple: 1|2}",
             writes: true,
         },
         Endpoint {

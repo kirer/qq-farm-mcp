@@ -143,7 +143,12 @@ fn workflow_store_persists_validates_and_logs() {
     let engine = WorkflowEngine::load(dir.path()).unwrap();
     // 首次加载应自动预置 3 条内置工作流
     assert!(engine.get("builtin-care").is_some());
-    assert!(engine.get("builtin-daily-claim").is_some());
+    let daily = engine.get("builtin-daily-claim").unwrap();
+    assert!(matches!(
+        daily.steps[1].action,
+        StepAction::BlackPlumSeedClaim
+    ));
+    assert!(daily.steps[1].accounts.is_empty());
     assert!(engine.get("builtin-ripen-and-restock").is_some());
     assert!(engine.get("builtin-care").unwrap().enabled);
     assert!(!engine.get("builtin-ripen-and-restock").unwrap().enabled);
@@ -321,6 +326,24 @@ fn restock_only_forage_and_explicit_spending() {
     )
     .unwrap();
     assert!(market.action.validate().is_err());
+}
+
+#[test]
+fn black_plum_priority_resolves_without_enabling_bulk_sale() {
+    for query in ["黑布林", "黑布林种子", "20017", "40017", "1020017"] {
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "action":"farm_plant", "strategy":"prefer_then_highest", "prefer_crops":[query]
+        }))
+        .unwrap();
+        step.action.validate().unwrap();
+        let p = crate::catalog::resolve_plant(query).unwrap();
+        assert_eq!(
+            (p.seed_id, p.fruit_id, p.fruit_count, p.grow_secs, p.size),
+            (20017, 40017, 40, 34560, 1)
+        );
+    }
+    assert!(!crate::catalog::is_ordinary_fruit(40017));
+    assert!(!crate::catalog::is_golden_fruit(40017));
 }
 
 #[test]

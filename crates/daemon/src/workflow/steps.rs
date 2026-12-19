@@ -252,10 +252,26 @@ pub(super) async fn dispatch_step_action(
             goods_id,
             count,
             allow_paid,
+            allowed_account_ids,
         } => {
+            let scoped;
+            let targets = if let Some(ids) = allowed_account_ids {
+                scoped = routine::ensure_target_sessions(state, accounts)
+                    .await?
+                    .into_iter()
+                    .filter(|s| ids.contains(&s.account_id))
+                    .map(|s| s.account_id.clone())
+                    .collect::<Vec<_>>();
+                if scoped.is_empty() {
+                    return Ok(json!({"accounts":[],"skipped":"不在商城下单白名单"}));
+                }
+                Some(scoped.as_slice())
+            } else {
+                accounts
+            };
             actions::run_mall_buy(
                 state,
-                accounts,
+                targets,
                 *slot_type,
                 *goods_id,
                 *count,
@@ -271,6 +287,8 @@ pub(super) async fn dispatch_step_action(
             actions::run_mystery_shop_buy(state, accounts, allow_currencies, *max_price, dry_run)
                 .await
         }
+        StepAction::BlackPlumSeedClaim => actions::run_plum_claim(state, accounts, dry_run).await,
+        StepAction::BlackPlumWine => actions::run_wine(state, accounts, dry_run).await,
         StepAction::SellHarvest {
             farm,
             ranch,

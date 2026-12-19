@@ -180,6 +180,10 @@ mod mystery;
 use mystery::currency_display_name;
 pub(crate) use mystery::{run_mystery_shop_buy, MysteryCurrencyPolicy};
 
+mod plum_seed;
+pub(crate) use plum_seed::run_plum_claim;
+mod wine;
+pub(crate) use wine::run_wine;
 mod sell;
 pub(crate) use sell::{run_sell_harvest, SellHarvestOptions};
 #[cfg(test)]
