@@ -55,7 +55,7 @@ cargo run --release -p qqfarm-daemon
 
 ```text
 ├── crates/                 # 协议、网关、登录、TSDK 运行时、接口、守护进程与协议抓包分析器
-├── skills/qqfarm/          # AI Agent 技能文档（SKILL.md）
+├── skills/                 # AI Agent 技能包（qqfarm 日常操作 + qqfarm-maintain 自主维护升级）
 ├── scripts/                # 中文字典生成脚本
 ├── CHANGELOG.md            # 版本更新日志（SemVer）
 ├── Dockerfile              # 容器镜像定义
