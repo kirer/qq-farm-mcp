@@ -1406,6 +1406,11 @@ async fn dispatch_inner(
                         .and_then(|v| v.as_i64())
                         .or_else(|| i64_of("giant_cub_item_id"))
                         .unwrap_or(0),
+                    field_4: item
+                        .get("field_4")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| i64_of("field_4"))
+                        .unwrap_or(0),
                 });
             }
             for target in &parsed {
@@ -1421,6 +1426,33 @@ async fn dispatch_inner(
             let reply = ranch::place_animal(client, parsed.clone()).await?;
             verify_giant_placement(&parsed, &reply)?;
             json_of(reply)
+        }
+        ("ranch", "DonateAnimal") => {
+            let item_opt = params
+                .get("target")
+                .filter(|v| !v.is_null())
+                .or_else(|| params.get("animal").filter(|v| !v.is_null()));
+            let target = if let Some(item) = item_opt {
+                qqfarm_proto::gamepb::ranchpb::AnimalRef {
+                    ranch_inst_id: item
+                        .get("ranch_inst_id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow!("target 缺 ranch_inst_id"))?,
+                    animal_inst_id: i32::try_from(
+                        item.get("animal_inst_id")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| anyhow!("target 缺 animal_inst_id"))?,
+                    )
+                    .context("animal_inst_id 超出 int32 范围")?,
+                }
+            } else {
+                qqfarm_proto::gamepb::ranchpb::AnimalRef {
+                    ranch_inst_id: need_i64("ranch_inst_id")?,
+                    animal_inst_id: i32::try_from(need_i64("animal_inst_id")?)
+                        .context("animal_inst_id 超出 int32 范围")?,
+                }
+            };
+            json_of(ranch::donate_animal(client, target).await?)
         }
         ("ranch", "FeedAnimal") => {
             let targets = parse_animal_refs(params)?;
@@ -1466,6 +1498,7 @@ async fn dispatch_inner(
         ("ranch", "GetRanchOpTimes") => {
             json_of(ranch::get_ranch_op_times(client, &i64_list("op_ids")).await?)
         }
+        ("ranch", "GetLabInfo") => json_of(ranch::ranch_lab_info(client).await?),
         ("ranch", "CleanAllRanch") => json_of(
             ranch::clean_all_ranch(client, need_i64("host_gid")?, &i64_list("ranch_inst_ids"))
                 .await?,
@@ -1669,6 +1702,7 @@ mod tests {
             animal_id: 60002,
             giant_cub_item_id: 65002,
             ranch_inst_id: 1,
+            ..Default::default()
         };
         let mut reply = PlaceAnimalReply {
             op_results: vec![FacilityOpResult {

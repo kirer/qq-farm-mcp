@@ -78,6 +78,10 @@ pub mod gamepb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.ranchpb.rs"));
     }
 
+    pub mod ranchlabpb {
+        include!(concat!(env!("OUT_DIR"), "/gamepb.ranchlabpb.rs"));
+    }
+
     pub mod plantpb {
         include!(concat!(env!("OUT_DIR"), "/gamepb.plantpb.rs"));
     }
@@ -200,6 +204,7 @@ pub mod service {
     pub const ANIMAL: &str = "gamepb.animalpb.AnimalService";
     pub const RANCH: &str = "gamepb.animalpb.RanchService";
     pub const HOMESTEAD: &str = "gamepb.homesteadpb.HomesteadService";
+    pub const RANCH_LAB: &str = "gamepb.ranchlabpb.RanchLabService";
     pub const FEED_MACHINE: &str = "gamepb.homesteadpb.FeedMachineService";
     pub const GLOBAL_SCENE: &str = "gamepb.globalscenepb.GlobalSceneService";
 

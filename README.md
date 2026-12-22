@@ -13,7 +13,7 @@ QQ 农场 & 牧场常驻守护服务与 Streamable HTTP **MCP（Model Context Pr
 - **精简统一的 21 个 MCP 工具**：
   - **观测与登录管理（9）**：`status`、`overview`（多账号并发汇总 + Markdown 表格）、`accounts`、`connect`、`disconnect`、`login_start`、`login_poll`、`login_confirm`、`endpoints`
   - **统一工作流引擎（5，0 Token 后台独立执行）**：`workflows_list`、`workflows_upsert`（支持 `interval` / `daily` / `cron` / `once` 触发器、实时条件守卫 `when`、多账号错峰与增量修改）、`workflows_delete`、`workflows_run`（支持触发内置/已保存工作流，也支持直接传 `steps` 现场即席执行农场施肥/补种、牧场催产/补栏、好友巡查偷菜、虫草批量放清与双号互刷，并提供 `dry_run` 安全预览）、`workflows_logs`（持久化执行战报与告警查询）
-  - **底层业务接口（7）**：`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`（覆盖 30 个服务共 127 个方法，默认紧凑输出并自动注入中文名与北京时间成熟预告）
+  - **底层业务接口（7）**：`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`（覆盖 33 个服务共 129 个方法，默认紧凑输出并自动注入中文名与北京时间成熟预告）
 - **开箱内置 3 条通用工作流**（首次启动自动生成到 `./data/workflows.json`，均可按需修改或停用）：
   - `builtin-care`（默认开启）：农场打理与收成熟菜（不主动补种）+ 牧场清理、触发产出与正常收获（不放养幼崽、不耗罐头）
   - `builtin-daily-claim`（默认开启）：每日任务（缺好友互动时仅随机帮清虫草，绝不放虫放草）与全量每日免费福利

@@ -421,6 +421,7 @@ async fn stock_ranch_account(
                     ranch_inst_id: r.ranch_inst_id,
                     animal_id: animal.id,
                     giant_cub_item_id: 0,
+                    field_4: 0,
                 })
                 .collect();
             match session

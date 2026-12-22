@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 
+use qqfarm_proto::gamepb::ranchlabpb;
 use qqfarm_proto::gamepb::ranchpb;
 use qqfarm_proto::service;
 
@@ -31,6 +32,17 @@ pub async fn place_animal(
 ) -> Result<ranchpb::PlaceAnimalReply> {
     let request = ranchpb::PlaceAnimalRequest { items };
     client.call(service::ANIMAL, "PlaceAnimal", &request).await
+}
+
+/// 培育/捐献动物（动物培育所）。
+pub async fn donate_animal(
+    client: &GameClient,
+    target: ranchpb::AnimalRef,
+) -> Result<ranchpb::DonateAnimalReply> {
+    let request = ranchpb::DonateAnimalRequest {
+        target: Some(target),
+    };
+    client.call(service::ANIMAL, "DonateAnimal", &request).await
 }
 
 /// 喂食动物。
@@ -215,4 +227,11 @@ pub async fn player_scene_login(
     client
         .call(service::GLOBAL_SCENE, "PlayerSceneLogin", &request)
         .await
+}
+
+// ==================== 动物培育所 ====================
+
+/// 查动物培育所信息（2026-12-22 新服务，响应字段线形状见 ranchlabpb.proto）。
+pub async fn ranch_lab_info(client: &GameClient) -> Result<ranchlabpb::GetLabInfoReply> {
+    client.call_empty(service::RANCH_LAB, "GetLabInfo").await
 }

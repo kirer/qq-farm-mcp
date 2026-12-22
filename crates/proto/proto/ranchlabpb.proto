@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package gamepb.ranchlabpb;
+
+// 动物培育所（2026-12-22 抓包新增）。
+service RanchLabService {
+    rpc GetLabInfo(GetLabInfoRequest) returns (GetLabInfoReply);
+}
+
+message GetLabInfoRequest {}
+
+message GetLabInfoReply {
+    RanchLabInfo info = 1;
+}
+
+// 字段语义暂按抓包线形状占位；field_6 为 1798128000000（2026-12-25 00:00:00 +08:00），
+// 疑似培育所周期截止时间，其余字段待后续抓包确认。
+message RanchLabInfo {
+    int64 field_1 = 1;
+    int64 field_2 = 2;
+    int64 field_3 = 3;
+    int64 field_4 = 4;
+    int64 field_6 = 6;
+    int64 field_9 = 9;
+}

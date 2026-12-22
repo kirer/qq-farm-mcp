@@ -644,7 +644,7 @@ fn tool_definitions() -> Vec<Value> {
             "activity",
             "活动：活动列表与操作（Operate 支持琼酿换万金 qingmei 参数）、赛季、节气、分享",
         ),
-        ("ranch", "牧场：牧场详情、喂食、产出、收获、偷取、家园建筑"),
+        ("ranch", "牧场：牧场详情、喂食、产出、收获、偷取、家园建筑、动物培育所"),
         ("misc", "其他：图鉴、QQ会员、狗、收集、神秘商店、公告、红包"),
     ] {
         let actions: Vec<&str> = catalog()

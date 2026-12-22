@@ -76,6 +76,9 @@ message AnimalDetail {
     int64 expected_produce_exp = 23;
     repeated ItemEntry expected_produce_sells = 24;
     int64 mature_ready_at_ms = 25;
+    // 2026-12-22 抓包：养殖「闪耀的火鸡」后出现，field_26=1 / field_27=67005。
+    int32 field_26 = 26;
+    int64 field_27 = 27;
     AnimalMutationView mutation = 30;
 }
 message AnimalMutationView {
@@ -113,6 +116,8 @@ message PlaceAnimalItem {
     int64 ranch_inst_id = 1;
     int64 animal_id = 2;
     int64 giant_cub_item_id = 3;
+    // 2026-12-22 抓包：养殖 1 只「闪耀的火鸡」时该字段 = 67005。
+    int64 field_4 = 4;
 }
 message PlaceAnimalRequest {
     repeated PlaceAnimalItem items = 1;
@@ -120,6 +125,16 @@ message PlaceAnimalRequest {
 message PlaceAnimalReply {
     repeated RanchDetail ranches = 1;
     repeated FacilityOpResult op_results = 3;
+}
+
+// 2026-12-22 抓包（动物培育所）：培育/捐献动物。
+message DonateAnimalRequest {
+    AnimalRef target = 1;
+}
+
+message DonateAnimalReply {
+    RanchDetail ranch = 1;
+    FacilityOpResult op_result = 2;
 }
 message TriggerProduceRequest {
     int64 host_gid = 1;

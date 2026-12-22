@@ -155,6 +155,8 @@ description: 操作 QQ 农场与牧场。用于查询多账号概述、地块、
 7 个分类工具（`farm_call`、`shop_call`、`social_call`、`task_call`、`activity_call`、`ranch_call`、`misc_call`），用 `action` 选接口。
 - 查参数说明：`endpoints { "category": "farm", "detail": true }`。
 - **自动中文名增强**：`Bag`/`GetBag`、`ShopInfo`（含牧场动物窝/棚类型）、`GetDogInfo`、`GetRanchDetail` 已自动注入中文名，无需手工查 ID。
+- **动物培育所**：`ranch_call` 新增只读动作 `GetLabInfo`（2026-12-22 新服务 `gamepb.ranchlabpb.RanchLabService`），返回培育所信息。
+- **动物培育所培育**：`ranch_call` 新增 `DonateAnimal`（`params: { "target": { "ranch_inst_id": 10001, "animal_inst_id": 488 } }`）；`PlaceAnimal` 的 `items[].field_4` 用于「闪耀的火鸡」幼崽（67005）。
 - **牧场商店与背包**：查牧场商店用 `shop_call(ShopProfiles, { "global_scene_id": 2 })` / `shop_call(ShopInfo, { "shop_id": 5 })`（动物）或 `shop_id: 6`（牧草）；查牧场背包用 `farm_call(GetBag, { "global_scene_id": 2 })`。
 - **邮件与紧凑响应**：`task_call(GetEmailList)` 省略 `box_type` 时自动合并收件箱 1+2；地块写操作、`AllLands`/`Enter`（附 `next_mature_at` 北京时间）、`AllCells`、`ShopInfo` 默认返回精简结构防上下文膨胀；排错需要完整原始字段时传 `"detail": true` / `"include_raw": true`。
 

@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+### 新增
+- 适配「动物培育所」新服务：新增 `gamepb.ranchlabpb.RanchLabService.GetLabInfo` 的 proto 定义，并在 `ranch_call` 暴露只读动作 `GetLabInfo`（接口目录 128 项 / 33 个服务）。2026-12-22 抓包握手 `ver=1.18.2.25_20261218` 与当前一致，客户端版本与 TSDK 均未变。
+- 补全动物培育所「培育」接口 `gamepb.animalpb.AnimalService.DonateAnimal`（`ranch_call` 新增 `DonateAnimal`，请求 `target: { ranch_inst_id, animal_inst_id }`）；`AnimalDetail` 补充 26/27 字段，`PlaceAnimalItem` 补充 field_4（养殖「闪耀的火鸡」时为 67005），`game_catalog` 补 67005 中文名，接口目录 129 项。
+
 ## [0.8.0] - 2026-12-20
 
 ### 新增
@@ -147,7 +153,8 @@
 - **Streamable HTTP MCP 服务端与 Agent Skill**：覆盖 30 个游戏服务共 100 个底层方法（7 个 `*_call` 工具），内置物品/作物/动物中文字典（`game_catalog.json`）、紧凑响应裁剪与多账号 `overview` 汇总表格。
 - **单容器 Docker 部署**：提供 `Dockerfile`（含增量编译 `deploy` profile）与 `docker-compose.yml`。
 
-[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/kirer/qq-farm-mcp/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/kirer/qq-farm-mcp/compare/v0.5.0...v0.6.0

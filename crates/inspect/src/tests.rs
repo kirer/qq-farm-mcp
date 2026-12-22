@@ -72,6 +72,15 @@ fn schema_registry_loads_and_resolves_builtin_protos() {
         .expect("应解析 TravelService.GetTravelInfo Reply");
     assert_eq!(rep.full_name, "farm.panel.TravelReply");
 
+    let lab = reg
+        .resolve_rpc("gamepb.ranchlabpb.RanchLabService", "GetLabInfo", false)
+        .expect("应解析 RanchLabService.GetLabInfo Reply");
+    assert_eq!(lab.full_name, "gamepb.ranchlabpb.GetLabInfoReply");
+    let lab_req = reg
+        .resolve_rpc("gamepb.ranchlabpb.RanchLabService", "GetLabInfo", true)
+        .expect("应解析 RanchLabService.GetLabInfo Request");
+    assert_eq!(lab_req.full_name, "gamepb.ranchlabpb.GetLabInfoRequest");
+
     let notify = reg
         .resolve_notify("gatepb.KickoutNotify")
         .expect("应解析 gatepb.KickoutNotify");

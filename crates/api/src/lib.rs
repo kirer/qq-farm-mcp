@@ -9,7 +9,7 @@
 //! | [`social`] | FriendService / VisitService / InteractService | 11 |
 //! | [`task`] | TaskService / EmailService / CareerService | 9 |
 //! | [`activity`] | ActivityService / SeasonService / SolarTerms / Share | 14 |
-//! | [`ranch`] | AnimalService / RanchService / HomesteadService | 16 |
+//! | [`ranch`] | AnimalService / RanchService / HomesteadService / RanchLabService | 17 |
 //! | [`misc`] | Illustrated / QQVip / Dog / Collection / Mystery / Bulletin / RedPacket | 18 |
 //!
 //! 所有方法都走同一条通道：`GameClient::call(service, method, 请求结构)`，
@@ -995,6 +995,14 @@ pub fn catalog() -> &'static [Endpoint] {
         },
         Endpoint {
             service: svc::ANIMAL,
+            method: "DonateAnimal",
+            category: "ranch",
+            summary: "培育动物（动物培育所）",
+            params: "target: { ranch_inst_id: int64, animal_inst_id: int32 }",
+            writes: true,
+        },
+        Endpoint {
+            service: svc::ANIMAL,
             method: "FeedAnimal",
             category: "ranch",
             summary: "喂食动物",
@@ -1103,6 +1111,14 @@ pub fn catalog() -> &'static [Endpoint] {
             category: "ranch",
             summary: "场景登录",
             params: "global_scene_id?: int32（牧场为2）",
+            writes: false,
+        },
+        Endpoint {
+            service: svc::RANCH_LAB,
+            method: "GetLabInfo",
+            category: "ranch",
+            summary: "查动物培育所信息",
+            params: "（无）",
             writes: false,
         },
         // ── 其他 ──
@@ -1262,16 +1278,16 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            127,
-            "接口清单应为 127 条（含宠物游历/明信片），实际 {}",
+            129,
+            "接口清单应为 129 条（含宠物游历/明信片与动物培育所），实际 {}",
             entries.len()
         );
 
-        // 服务去重后应为 32 个（新增 TravelService / CardBookService）
+        // 服务去重后应为 33 个（新增 TravelService / CardBookService / RanchLabService）
         let mut services: Vec<_> = entries.iter().map(|e| e.service).collect();
         services.sort_unstable();
         services.dedup();
-        assert_eq!(services.len(), 32, "服务数应为 32，实际 {}", services.len());
+        assert_eq!(services.len(), 33, "服务数应为 33，实际 {}", services.len());
     }
 
     #[test]
